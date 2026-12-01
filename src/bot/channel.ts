@@ -30,6 +30,7 @@ import {
   type BridgePromptQuotedMessage,
 } from '../agent/prompt';
 import type { AgentAdapter, AgentEvent } from '../agent/types';
+import { ackThenRun, cardActionLagMs } from '../card/ack';
 import { handleCardAction } from '../card/dispatcher';
 import { CallbackAuth, operatorForAction } from '../card/callback-auth';
 import { CallbackNonceStore } from '../card/callback-store';
@@ -780,8 +781,13 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     reject: (evt) => {
       log.info('intake', 'reject', { chatId: evt.chatId, reason: evt.reason });
     },
-    cardAction: async (evt) => {
-      await withTrace({ chatId: evt.chatId, msgId: evt.messageId }, async () => {
+    // 先应答飞书、后台处理：见 card/ack.ts（3 秒超时弹 108002）。
+    cardAction: (evt) => {
+      const lagMs = cardActionLagMs((evt as { raw?: unknown }).raw);
+      if (lagMs !== undefined && lagMs > 2_000) {
+        log.warn('cardAction', 'late-delivery', { chatId: evt.chatId, msgId: evt.messageId, lagMs });
+      }
+      ackThenRun(() => withTrace({ chatId: evt.chatId, msgId: evt.messageId }, async () => {
         await handleCardAction({
           channel,
           evt,
@@ -799,7 +805,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           clearAgentHandoff,
           callbackPolicyFingerprintForScope: (scope) => activePolicyFingerprints.get(scope),
         });
-      }).catch((err) => log.fail('cardAction', err));
+      }), (err) => log.fail('cardAction', err));
     },
     comment: async (evt) => {
       await withTrace({ chatId: 'comment' }, async () => {
