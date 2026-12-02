@@ -167,6 +167,7 @@ import { formatUsageLine, UsageLedger } from '../runtime/usage-ledger';
 import { ApprovalBroker, type GateContext } from '../runtime/approvals';
 import { ApprovalSocketServer } from '../runtime/approval-socket';
 import { ToolBroker, ToolBrokerServer } from '../runtime/tool-broker';
+import { buildLarkChannelEnv } from '../agent/lark-channel-env';
 import { AuditLog } from '../runtime/audit-log';
 import { createApprovalNotifier } from './approval-notifier';
 import { ProcessPool } from './process-pool';
@@ -344,8 +345,25 @@ export interface StartChannelDeps {
         | 'userLockDir'
         | 'autoResumeFile'
         | 'kickoffDir'
+        | 'rootDir'
+        | 'profile'
+        | 'configFile'
+        | 'larkCliConfigDir'
+        | 'larkCliSourceConfigFile'
       >
     >;
+}
+
+/** lark-channel env for broker-run tools; empty context outside a profile. */
+export function brokerLarkChannelEnv(paths: StartChannelDeps['appPaths']): NodeJS.ProcessEnv {
+  if (!paths?.rootDir || !paths.profile) return {};
+  return buildLarkChannelEnv({
+    profile: paths.profile,
+    rootDir: paths.rootDir,
+    ...(paths.configFile ? { configPath: paths.configFile } : {}),
+    ...(paths.larkCliConfigDir ? { larkCliConfigDir: paths.larkCliConfigDir } : {}),
+    ...(paths.larkCliSourceConfigFile ? { larkCliSourceConfigFile: paths.larkCliSourceConfigFile } : {}),
+  });
 }
 
 export async function startChannel(deps: StartChannelDeps): Promise<BridgeChannel> {
@@ -482,6 +500,9 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         new ToolBroker({
           tools: () => controls.profileConfig.access.guestSandbox?.tools ?? [],
           ...(auditLog ? { audit: auditLog } : {}),
+          // Same lark-channel env as agent runs, so `bt lark-cli` and the
+          // scripts that shell out to it use this profile's lark-cli config.
+          env: { ...process.env, ...brokerLarkChannelEnv(deps.appPaths) },
         }),
         deps.appPaths.profileDir,
         controls.profile,

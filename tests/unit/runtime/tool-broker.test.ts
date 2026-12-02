@@ -60,6 +60,7 @@ describe('ToolBroker', () => {
   it('finds a tool by its script path, with or without the interpreter', async () => {
     expect(text((await call(guest, [script, 'x'])).stdout)).toContain('args:x');
     expect(text((await call(guest, ['python3', py, 'a', 'b'])).stdout)).toBe('py:a b\n');
+    expect(text((await call(guest, ['python3', '-I', '-u', py, 'z'])).stdout)).toBe('py:z\n');
     expect(text((await call(guest, ['./p.py', 'c'])).stdout)).toBe('py:c\n');
   });
 

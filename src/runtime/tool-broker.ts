@@ -121,7 +121,11 @@ export class ToolBroker {
     const byName = this.tools().find((t) => t.name === first);
     if (byName) return { tool: byName, args: rest };
     // `bt python3 /path/script.py …` and `bt /path/script.sh …` name a copy by path.
-    const [candidate, args] = INTERPRETERS.has(first) && rest[0] ? [rest[0], rest.slice(1)] : [first, rest];
+    // Interpreter options (`python3 -I script`) come before the script path.
+    let skip = 0;
+    if (INTERPRETERS.has(first)) while (rest[skip]?.startsWith('-')) skip++;
+    const [candidate, args] =
+      INTERPRETERS.has(first) && rest[skip] ? [rest[skip]!, rest.slice(skip + 1)] : [first, rest];
     const real = this.realpath(candidate, cwd);
     if (real) {
       for (const tool of this.tools()) {
