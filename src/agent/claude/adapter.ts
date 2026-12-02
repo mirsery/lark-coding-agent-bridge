@@ -130,13 +130,15 @@ export class ClaudeAdapter implements AgentAdapter {
     // argv (cmd.exe on Windows).
     const guard = opts.guard ? claudeGuardArgs(opts.guard) : undefined;
     if (guard) args.push(...guard.args);
-    const settings = mergeHookSettings(
+    const hooks = mergeHookSettings(
       guard?.settings,
       opts.approvals?.hookCommand
         ? approvalHookSettings(opts.approvals.hookCommand, opts.approvals.hookTimeoutSec ?? 330)
         : undefined,
       opts.readHook ? readHookSettings(opts.readHook) : undefined,
     );
+    // A sandboxed guest run (`access.guestSandbox`) carries its OS sandbox in the same file.
+    const settings = hooks && guard?.sandbox ? { ...hooks, sandbox: guard.sandbox } : hooks;
     const settingsFile = settings ? writeSettingsFile(settings) : undefined;
     if (settingsFile) args.push('--settings', settingsFile.path);
     if (opts.sessionId) args.push('--resume', opts.sessionId);

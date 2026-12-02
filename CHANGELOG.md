@@ -2,6 +2,14 @@
 
 本仓库是 [zarazhangrui/lark-coding-agent-bridge](https://github.com/zarazhangrui/lark-coding-agent-bridge) 的 fork，从 v0.8.0 起独立编号。每个版本的段落会原样作为 GitHub Release 的正文，发版步骤见 [`docs/dev/release.md`](docs/dev/release.md)。
 
+## 未发布
+
+### 访客任务的 OS 沙箱与凭据工具代理
+
+- **`access.guestSandbox`（Claude）**：访客任务的 shell 命令跑在 Claude Code 的 OS 沙箱里，主目录只放开对外目录、只读目录、技能库和工作目录，凭据目录和 bridge 源码由内核拦截；通配符读取、`grep -r`、脚本写入只读目录这类文本匹配漏掉的写法一并堵上。
+- **凭据工具代理 `bt`**：需要凭据的脚本登记后由 bridge 在沙箱外运行，按角色放行、凭据值自动打码、每次调用记审计；访客任务不再接触凭据本身。
+- 访客任务可以读本工作目录的长期记忆（管理员仍可写）、卡片模板，以及 Claude Code 自己存下的超长输出（tool-results）。
+
 ## v0.10.0 — 2026-10-23
 
 ### Poki（Codex）补齐与 Claude 一致的能力

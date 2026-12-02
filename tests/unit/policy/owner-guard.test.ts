@@ -9,6 +9,7 @@ import {
   guardRefusal,
   isOwnerBatch,
   ownerOnlyGuard,
+  readDenyPaths,
   restrictedChatGuard,
   restrictedChatInstruction,
   restrictedChatWorkspace,
@@ -359,10 +360,13 @@ describe('admin runs: long-term memory', () => {
     expect(run(admin, 'Write', { file_path: `${HOME}/.claude/projects/-Users-someone-x/memoryx/a.md` })).toBe(2);
   });
 
-  it('leaves memory closed to other guests', () => {
+  it('lets other guests read memory but not write it', () => {
     const plain = ownerOnlyGuard({ larkChannelHome: LC, workspace: WORKSPACE, home: HOME, root: ROOT });
-    expect(run(plain, 'Read', { file_path: `${MEM}/MEMORY.md` })).toBe(2);
+    expect(run(plain, 'Read', { file_path: `${MEM}/MEMORY.md` })).toBe(0);
+    expect(run(plain, 'Bash', { command: `grep -l x ${MEM}/*.md` })).toBe(0);
     expect(run(plain, 'Write', { file_path: `${MEM}/a.md` })).toBe(2);
+    expect(run(plain, 'Bash', { command: `echo x >> ${MEM}/MEMORY.md` })).toBe(2);
+    expect(run(plain, 'Read', { file_path: `${HOME}/.claude/projects/-Users-someone-x/s.jsonl` })).toBe(2);
     expect(claudeGuardArgs(plain).args).toContain(`Edit(/${HOME}/.claude/projects/**)`);
     // Claude's deny rules can't spare a sub-path: the hook fences projects alone.
     expect(claudeGuardArgs(admin).args).not.toContain(`Edit(/${HOME}/.claude/projects/**)`);
@@ -588,3 +592,124 @@ describe('restricted chats', () => {
   });
 });
 
+
+describe('guest runs: own tool output and templates', () => {
+  const plain = ownerOnlyGuard({ larkChannelHome: LC, workspace: WORKSPACE, home: HOME, root: ROOT });
+  const run = (toolName: string, toolInput: Record<string, unknown>) =>
+    spawnSync(process.execPath, [plain.hookScript], {
+      input: JSON.stringify({ tool_name: toolName, tool_input: toolInput, cwd: WORKSPACE }),
+      env: { ...process.env, ...claudeGuardArgs(plain).env },
+      encoding: 'utf8',
+    }).status;
+  const SESSION = `${HOME}/.claude/projects/-Users-someone-x/0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b`;
+
+  it('reads a session tool-results file back, nothing else of the session', () => {
+    expect(run('Read', { file_path: `${SESSION}/tool-results/b8gpk8276.txt` })).toBe(0);
+    expect(run('Read', { file_path: `${SESSION}.jsonl` })).toBe(2);
+    expect(run('Read', { file_path: `${HOME}/.claude/projects/-Users-someone-x/not-a-uuid/tool-results/a.txt` })).toBe(2);
+    expect(run('Write', { file_path: `${SESSION}/tool-results/x.txt`, content: 'x' })).toBe(2);
+  });
+
+  it('reads card templates but does not write them', () => {
+    expect(run('Read', { file_path: `${HOME}/.claude/templates/task-done-card.json` })).toBe(0);
+    expect(run('Write', { file_path: `${HOME}/.claude/templates/task-done-card.json`, content: '{}' })).toBe(2);
+    expect(run('Bash', { command: `echo x > ${HOME}/.claude/rules/a.md` })).toBe(2);
+  });
+});
+
+describe('sandboxed guest runs (access.guestSandbox)', () => {
+  const caller = { role: 'guest' as const, scopeId: 'oc_x', chatId: 'oc_x', agent: 'claude' };
+  const sandboxed = ownerOnlyGuard({
+    larkChannelHome: LC,
+    guestReadOnlyRoots: ['~/workspace'],
+    workspace: WORKSPACE,
+    home: HOME,
+    root: `${HOME}/workspace/lark-coding-agent-bridge`,
+    deniedCommands: ['\\.secrets\\b'],
+    sandbox: {
+      allowRead: ['~/.pyenv'],
+      deniedReads: readDenyPaths([`Read(/${HOME}/workspace/.secrets/**)`, `Read(/${HOME}/workspace/**/.env)`]),
+      broker: { socket: '/tmp/b.sock', binDir: `${LC}/profiles/claude/broker-bin`, token: 't0k', caller },
+      nodeBinary: `${HOME}/.nvm/versions/node/v24.0.0/bin/node`,
+    },
+  });
+  const args = claudeGuardArgs(sandboxed, process.execPath, '/usr/bin:/bin');
+  const fs = (args.sandbox as { filesystem: { denyRead: string[]; allowRead: string[]; allowWrite: string[]; denyWrite: string[] } })
+    .filesystem;
+  const run = (toolName: string, toolInput: Record<string, unknown>) =>
+    // `root` above is a made-up checkout; the hook script is this one.
+    spawnSync(process.execPath, [guard.hookScript], {
+      input: JSON.stringify({ tool_name: toolName, tool_input: toolInput, cwd: WORKSPACE }),
+      env: { ...process.env, ...args.env },
+      encoding: 'utf8',
+    }).status;
+
+  it('closes home and opens only what the run may read', () => {
+    expect(args.sandbox).toMatchObject({ enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false });
+    expect(fs.denyRead).toContain('~');
+    expect(fs.allowRead).toEqual(
+      expect.arrayContaining([
+        `${HOME}/workspace`,
+        WORKSPACE,
+        `${HOME}/.claude/templates`,
+        `${HOME}/.claude/projects/-Users-someone--lark-channel-workspaces-claude-default/memory`,
+        `${HOME}/.nvm/versions/node/v24.0.0`,
+        `${HOME}/.pyenv`,
+        `${LC}/profiles/claude/broker-bin`,
+      ]),
+    );
+    // Nested regions closed again inside the read-only workspace.
+    expect(fs.denyRead).toEqual(expect.arrayContaining([`${HOME}/workspace/lark-coding-agent-bridge`, `${HOME}/workspace/.secrets`]));
+    expect(fs.denyRead.some((p) => p.includes('*'))).toBe(false);
+    expect(fs.allowWrite).toEqual(expect.arrayContaining([WORKSPACE, '/tmp', '/private/tmp']));
+    expect(fs.allowWrite).not.toContain(`${HOME}/.claude/projects/-Users-someone--lark-channel-workspaces-claude-default/memory`);
+    expect(fs.denyWrite).toEqual(expect.arrayContaining([`${HOME}/workspace`, LC]));
+  });
+
+  it('reaches the broker and puts bt first on PATH', () => {
+    expect((args.sandbox as { network: Record<string, unknown> }).network).toEqual({
+      allowedDomains: ['*'],
+      allowUnixSockets: ['/tmp/b.sock'],
+    });
+    expect(args.env.PATH).toBe(`${LC}/profiles/claude/broker-bin:/usr/bin:/bin`);
+    expect(args.env.LARK_BROKER_TOKEN).toBe('t0k');
+    expect(JSON.parse(args.env.LARK_BROKER_CALLER!)).toEqual(caller);
+  });
+
+  it('opens the memory dir to writes for admin runs', () => {
+    const admin = ownerOnlyGuard({
+      larkChannelHome: LC,
+      workspace: WORKSPACE,
+      home: HOME,
+      root: ROOT,
+      memoryWritable: true,
+      sandbox: {},
+    });
+    expect(admin.sandbox?.allowWrite).toContain(
+      `${HOME}/.claude/projects/-Users-someone--lark-channel-workspaces-claude-default/memory`,
+    );
+  });
+
+  it('leaves shell paths to the sandbox and keeps the command rules', () => {
+    // Paths the text-matching guard used to refuse (or miss) are the kernel's call now.
+    expect(run('Bash', { command: 'ls ~/workspace; ls ~/.lark-channel/profiles/claude/' })).toBe(0);
+    expect(run('Bash', { command: 'find ~/workspace/antelope -name x -delete' })).toBe(0);
+    expect(run('Bash', { command: 'launchctl kickstart -k gui/501/x' })).toBe(2);
+    expect(run('Bash', { command: 'cat ~/workspace/.secrets/a.cred' })).toBe(2);
+    // File tools run in Claude's own process, outside the sandbox: the hook still fences them.
+    expect(run('Read', { file_path: `${LC}/config.json` })).toBe(2);
+    expect(run('Edit', { file_path: `${HOME}/workspace/antelope/pom.xml` })).toBe(2);
+  });
+
+  it('closes a restricted chat\'s denied paths in the sandbox too', () => {
+    const restricted = restrictedChatGuard(sandboxed, { deniedCommands: ['kubectl'], deniedPaths: ['~/.kube'] }, { home: HOME });
+    expect(restricted.sandbox?.denyRead).toContain(`${HOME}/.kube`);
+    expect(restricted.sandbox?.denyWrite).toContain(`${HOME}/.kube`);
+  });
+
+  it('is off without the option', () => {
+    expect(guard.sandbox).toBeUndefined();
+    expect(claudeGuardArgs(guard).sandbox).toBeUndefined();
+    expect(JSON.parse(claudeGuardArgs(guard).env.LARK_CHANNEL_GUARD ?? '{}').sandboxed).toBeUndefined();
+  });
+});

@@ -1,0 +1,173 @@
+import { execFile } from 'node:child_process';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
+import type { BrokerTool } from '../../../src/config/profile-schema';
+import { normalizeGuestSandbox } from '../../../src/config/profile-schema';
+import {
+  ToolBroker,
+  ToolBrokerServer,
+  mask,
+  secretValuesIn,
+  type BrokerCaller,
+} from '../../../src/runtime/tool-broker';
+
+const dir = mkdtempSync(join(tmpdir(), 'lcb-broker-'));
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+const cred = join(dir, 'db.cred');
+writeFileSync(cred, 'url: https://db.example\nuser: reader\npassword: "s3cr3t-pass"\n');
+// A tool that prints its args and, like a careless script, the credential.
+const script = join(dir, 'q.sh');
+writeFileSync(script, `#!/bin/sh\necho "args:$*"\ngrep password ${cred}\ncat >/dev/null\n`);
+chmodSync(script, 0o755);
+const py = join(dir, 'p.py');
+writeFileSync(py, 'import sys\nprint("py:" + " ".join(sys.argv[1:]))\n');
+
+const tools: BrokerTool[] = [
+  { name: 'q', command: script, secretFiles: [cred], deniedArgs: ['^--as=?user$'] },
+  { name: 'p', command: py, interpreter: 'python3' },
+  { name: 'unbind', command: script, adminOnly: true },
+];
+const audit: Record<string, unknown>[] = [];
+const broker = new ToolBroker({
+  tools: () => tools,
+  audit: { append: (e: Record<string, unknown>) => audit.push(e) } as never,
+  home: dir,
+});
+const guest: BrokerCaller = { role: 'guest', scopeId: 'oc_a', chatId: 'oc_a', agent: 'claude' };
+const admin: BrokerCaller = { ...guest, role: 'admin' };
+const call = (caller: BrokerCaller, argv: string[], extra: Partial<{ token: string; list: boolean; stdin: string }> = {}) =>
+  broker.handle({ token: broker.tokenFor(caller), caller, argv, cwd: dir, ...extra });
+const text = (b64?: string) => Buffer.from(b64 ?? '', 'base64').toString('utf8');
+
+describe('ToolBroker', () => {
+  it('runs a registered tool and masks credential values in its output', async () => {
+    const res = await call(guest, ['q', 'logs', '--region', 'eur']);
+    expect(res.exitCode).toBe(0);
+    expect(text(res.stdout)).toContain('args:logs --region eur');
+    expect(text(res.stdout)).not.toContain('s3cr3t-pass');
+    expect(text(res.stdout)).toContain('password: "******"');
+    expect(audit.at(-1)).toMatchObject({ event: 'broker', tool: 'bt', scopeId: 'oc_a', exitCode: 0 });
+  });
+
+  it('finds a tool by its script path, with or without the interpreter', async () => {
+    expect(text((await call(guest, [script, 'x'])).stdout)).toContain('args:x');
+    expect(text((await call(guest, ['python3', py, 'a', 'b'])).stdout)).toBe('py:a b\n');
+    expect(text((await call(guest, ['./p.py', 'c'])).stdout)).toBe('py:c\n');
+  });
+
+  it('refuses unregistered commands', async () => {
+    const res = await call(guest, ['cat', cred]);
+    expect(res.exitCode).toBe(127);
+    expect(res.error).toContain('不是已登记的凭据工具');
+    expect((await call(guest, ['bash', '-c', `cat ${cred}`])).error).toContain('不是已登记');
+    expect(audit.at(-1)).toHaveProperty('blocked');
+  });
+
+  it('keeps admin-only tools to admin runs', async () => {
+    expect((await call(guest, ['unbind', 'SN1'])).error).toContain('只对管理员开放');
+    expect((await call(admin, ['unbind', 'SN1'])).exitCode).toBe(0);
+    expect((await call(guest, [], { list: true })).tools).toEqual(['q', 'p']);
+    expect((await call(admin, [], { list: true })).tools).toEqual(['q', 'p', 'unbind']);
+  });
+
+  it('refuses denied arguments', async () => {
+    expect((await call(guest, ['q', '--as', 'bot'])).exitCode).toBe(0);
+    expect((await call(guest, ['q', '--as=user'])).error).toContain('不接受这个参数');
+  });
+
+  it('rejects a caller whose token does not match (a guest claiming admin)', async () => {
+    const res = await broker.handle({ token: broker.tokenFor(guest), caller: admin, argv: ['unbind'], cwd: dir });
+    expect(res).toEqual({ exitCode: 126, error: '工具代理拒绝：调用凭证无效' });
+    expect(broker.tokenFor(guest)).toBe(broker.tokenFor({ ...guest }));
+    expect(broker.tokenFor(guest)).not.toBe(broker.tokenFor({ ...guest, scopeId: 'oc_b' }));
+  });
+
+  it('forwards stdin when asked', async () => {
+    const echo = join(dir, 'cat.sh');
+    writeFileSync(echo, '#!/bin/sh\ncat\n');
+    chmodSync(echo, 0o755);
+    tools.push({ name: 'cat', command: echo });
+    const res = await call(guest, ['cat'], { stdin: Buffer.from('hello').toString('base64') });
+    expect(text(res.stdout)).toBe('hello');
+    tools.pop();
+  });
+});
+
+describe('secretValuesIn / mask', () => {
+  it('takes values of key lines and bare lines, skipping short ones and comments', () => {
+    expect(secretValuesIn('# c\nuser=ab\nTOKEN="abcdefgh"\nexport K=xyz12345\nrawsecretline\n')).toEqual([
+      'abcdefgh',
+      'xyz12345',
+      'rawsecretline',
+    ]);
+  });
+
+  it('masks every occurrence', () => {
+    expect(mask(Buffer.from('a abcdefgh b abcdefgh'), ['abcdefgh']).toString()).toBe('a ****** b ******');
+  });
+});
+
+describe('ToolBrokerServer + bt', () => {
+  it('serves bt over the socket and writes a shim per tool', async () => {
+    const profileDir = mkdtempSync(join('/tmp', 'lcb-p-'));
+    const server = await ToolBrokerServer.listen(broker, profileDir, 'test');
+    try {
+      expect(readFileSync(join(server.binDir, 'q'), 'utf8')).toContain('bt.mjs');
+      const env = {
+        ...process.env,
+        LARK_BROKER_SOCK: server.path,
+        LARK_BROKER_TOKEN: broker.tokenFor(guest),
+        LARK_BROKER_CALLER: JSON.stringify(guest),
+        PATH: `${server.binDir}:${process.env.PATH}`,
+      };
+      // The broker serves from this process: the clients must not block its event loop.
+      const run = (cmd: string, extraEnv: Record<string, string> = {}) =>
+        new Promise<{ status: number; stdout: string; stderr: string }>((done) => {
+          execFile('/bin/sh', ['-c', cmd], { env: { ...env, ...extraEnv }, cwd: dir }, (err, stdout, stderr) =>
+            done({ status: err ? Number((err as { code?: number }).code ?? 1) : 0, stdout, stderr }),
+          );
+        });
+      const viaShim = await run('q hello');
+      expect(viaShim.status).toBe(0);
+      expect(viaShim.stdout).toContain('args:hello');
+      expect(viaShim.stdout).not.toContain('s3cr3t');
+      expect((await run('bt --list')).stdout).toBe('q\np\n');
+      const refused = await run('bt unbind x');
+      expect(refused.status).toBe(126);
+      expect(refused.stderr).toContain('只对管理员开放');
+      expect((await run(`bt cat ${cred}`)).status).toBe(127);
+      const forged = await run('bt unbind x', { LARK_BROKER_CALLER: JSON.stringify(admin) });
+      expect(forged.stderr).toContain('调用凭证无效');
+    } finally {
+      await server.close();
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('normalizeGuestSandbox', () => {
+  it('keeps usable tools and drops malformed ones', () => {
+    const out = normalizeGuestSandbox({
+      enabled: true,
+      tools: [
+        { name: 'efk-query', command: '~/x/efk-query.sh', secretFiles: ['~/s/a.cred'], timeoutSec: 120 },
+        { name: 'bad name', command: '/x' },
+        { name: 'nocmd' },
+        { name: 'efk-query', command: '/dup' },
+        { name: 'lark-cli', command: ['/a/lark-cli', '/b/lark-cli'], deniedArgs: ['^--as=?user$', '('] },
+      ],
+    });
+    expect(out).toEqual({
+      enabled: true,
+      tools: [
+        { name: 'efk-query', command: '~/x/efk-query.sh', secretFiles: ['~/s/a.cred'], timeoutSec: 120 },
+        { name: 'lark-cli', command: ['/a/lark-cli', '/b/lark-cli'], deniedArgs: ['^--as=?user$'] },
+      ],
+    });
+    expect(normalizeGuestSandbox({ enabled: false })).toBeUndefined();
+    expect(normalizeGuestSandbox('x')).toBeUndefined();
+  });
+});

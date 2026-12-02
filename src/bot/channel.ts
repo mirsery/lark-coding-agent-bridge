@@ -128,10 +128,12 @@ import {
   grantedToolsFor,
   isOwnerBatch,
   ownerOnlyGuard,
+  readDenyPaths,
   restrictedChatGuard,
   restrictedChatInstruction,
   restrictedChatWorkspace,
 } from '../policy/owner-guard';
+import type { ProfileAccess } from '../config/profile-schema';
 import { paths } from '../config/paths';
 import type { RunRecord } from '../runtime/run-registry';
 import { CardPatchHealth, instrumentCardPatches } from './card-patch-health';
@@ -163,6 +165,7 @@ import { startTopicSessionRetention } from '../session/topic-retention';
 import { formatUsageLine, UsageLedger } from '../runtime/usage-ledger';
 import { ApprovalBroker, type GateContext } from '../runtime/approvals';
 import { ApprovalSocketServer } from '../runtime/approval-socket';
+import { ToolBroker, ToolBrokerServer } from '../runtime/tool-broker';
 import { AuditLog } from '../runtime/audit-log';
 import { createApprovalNotifier } from './approval-notifier';
 import { ProcessPool } from './process-pool';
@@ -471,6 +474,22 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         return undefined;
       })
     : undefined;
+  // Credentialed tools of sandboxed guest runs (`bt …`); the tool list is read
+  // per call, so editing `access.guestSandbox.tools` needs no restart.
+  const toolBroker = deps.appPaths?.profileDir
+    ? await ToolBrokerServer.listen(
+        new ToolBroker({
+          tools: () => controls.profileConfig.access.guestSandbox?.tools ?? [],
+          ...(auditLog ? { audit: auditLog } : {}),
+        }),
+        deps.appPaths.profileDir,
+        controls.profile,
+      ).catch((err: unknown) => {
+        log.warn('broker', 'socket-listen-failed', { err: String(err) });
+        return undefined;
+      })
+    : undefined;
+  controls.toolBroker = toolBroker;
   const approvalGates: RunApprovalGates = {
     open: (ctx) => {
       const gate = approvalBroker.openGate(ctx);
@@ -1181,6 +1200,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       controls.approvals = undefined;
       controls.audit = undefined;
       await approvalSocket?.close().catch(() => undefined);
+      await toolBroker?.close().catch(() => undefined);
       // Keep the durable copy: the next process (or the rebuilt channel after
       // /reconnect) picks the queued messages up again.
       if (!options?.agentSwitch) pending.stop();
@@ -1922,13 +1942,29 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         stub: promptSection('bridge_knowledge', knowledgeStub(knowledgeContext.version, knowledgeSnapshot)),
       }
     : undefined;
+  // A guest Claude run under the OS sandbox (`access.guestSandbox`): its
+  // shell cannot read credentials, so credentialed tools go through `bt`.
+  const guestSandboxConfig = controls.profileConfig.access.guestSandbox;
+  const sandboxRun =
+    !ownerRun &&
+    agentDescriptor(agentKind).guestOsSandbox === true &&
+    guestSandboxConfig?.enabled === true &&
+    Boolean(controls.toolBroker);
+  const runInstructions = sandboxRun
+    ? [
+        ...(extraInstructions ?? []),
+        guestSandboxInstruction(
+          (guestSandboxConfig?.tools ?? []).filter((t) => adminRun || !t.adminOnly).map((t) => t.name),
+        ),
+      ]
+    : extraInstructions;
   const prompt = buildPrompt(
     batch,
     attachments,
     quotes,
     chatContext,
     channel.botIdentity,
-    extraInstructions,
+    runInstructions,
     knowledgeContext,
     ownerRun,
     adminRun,
@@ -2029,6 +2065,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         deniedCommands: access.guestDeniedCommands ?? [],
         memoryWritable: adminRun,
         ...(guestWorkspace ? { workspace: guestWorkspace } : {}),
+        ...(sandboxRun && controls.toolBroker
+          ? { sandbox: guestRunSandbox(controls.toolBroker, access, adminRun, scope, chatId, agentKind) }
+          : {}),
       });
   const runGuard = restrictedChat ? restrictedChatGuard(guestGuard, restrictedChat) : guestGuard;
   // A process still serving this scope (background work) would be retired by
@@ -3790,4 +3829,38 @@ function usageLineOf(events: readonly AgentEvent[]): string | undefined {
     outputTokens: usages.reduce((n, u) => n + (u.outputTokens ?? 0), 0),
     costUsd: usages.reduce((n, u) => n + (u.costUsd ?? 0), 0),
   });
+}
+
+/** The OS sandbox and tool broker of a sandboxed guest run. */
+function guestRunSandbox(
+  server: ToolBrokerServer,
+  access: ProfileAccess,
+  adminRun: boolean,
+  scope: string,
+  chatId: string,
+  agent: string,
+): NonNullable<Parameters<typeof ownerOnlyGuard>[0]['sandbox']> {
+  // Tools added to the config since the last run get their PATH shim.
+  try {
+    server.writeShims();
+  } catch (err) {
+    log.warn('broker', 'shims-failed', { err: String(err) });
+  }
+  const caller = { role: adminRun ? ('admin' as const) : ('guest' as const), scopeId: scope, chatId, agent };
+  return {
+    allowRead: access.guestSandbox?.allowRead ?? [],
+    deniedReads: readDenyPaths(access.guestDeniedTools ?? []),
+    broker: { socket: server.path, binDir: server.binDir, token: server.broker.tokenFor(caller), caller },
+  };
+}
+
+/** What a sandboxed guest run is told about its shell and the tool broker. */
+export function guestSandboxInstruction(tools: readonly string[]): string {
+  const list = tools.length > 0 ? tools.map((t) => `\`${t}\``).join('、') : '（暂无）';
+  return (
+    '本轮的 shell 命令运行在操作系统沙箱里：主人主目录只开放对外目录、只读目录、技能库、本会话工作目录和 /tmp，凭据文件读不到，内网 IP 直连不通。' +
+    `需要凭据的工具（查日志、查库、飞书 CLI 等）一律经工具代理运行：在原命令前加 \`bt\`，例如 \`bt efk-query logs …\`、\`bt python3 <脚本路径> …\`；\`bt --list\` 列出本轮可用的工具。本轮可用：${list}。` +
+    '不要自己写脚本去读凭据，也不要设法绕过沙箱；工具代理拒绝或沙箱报 Operation not permitted 时，如实告诉用户这一步做不了。' +
+    '读 Claude Code 存下的超长输出（tool-results 文件）用 Read 工具。'
+  );
 }

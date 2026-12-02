@@ -26,6 +26,7 @@ import { emptyTotals, type UsageLedger, type UsageReportRow } from '../runtime/u
 import type { ApprovalBroker } from '../runtime/approvals';
 import { toolLabel } from '../card/approval-cards';
 import type { AuditLog } from '../runtime/audit-log';
+import type { ToolBrokerServer } from '../runtime/tool-broker';
 import { DEFAULT_MODEL, normalizeModelSelection, supportedEfforts, supportedModels } from '../agent/models';
 import type { AgentAdapter } from '../agent/types';
 import type { ActiveRuns } from '../bot/active-runs';
@@ -265,6 +266,8 @@ export interface Controls {
   approvals?: ApprovalBroker;
   /** Who had the bot do what, backing `/audit`. Late-bound by startChannel. */
   audit?: AuditLog;
+  /** Runs credentialed tools for sandboxed guest runs (`access.guestSandbox`). Late-bound by startChannel. */
+  toolBroker?: ToolBrokerServer;
   /** 会话智能压缩 closes the agent asked for, read by `/status`. Late-bound by startChannel. */
   pendingRotations?: Pick<PendingRotationStore, 'get'>;
   /** Code blocks behind finished cards' 「复制代码」 buttons (see /copycode). Late-bound by startChannel. */

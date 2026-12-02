@@ -13,6 +13,10 @@
 //    (`access.guestReadOnlyRoots`) are allowed roots that also carry a
 //    `write` rule: readable, but nothing may write into them.
 //
+// With `"sandboxed": true` (a Claude run in the OS sandbox, see
+// owner-guard.ts claudeSandboxSettings) shell commands keep only the command
+// rules (bridge control, `deniedCommands`); the kernel enforces their paths.
+//
 // Config arrives in LARK_CHANNEL_GUARD as JSON:
 //   { "home": "/Users/x",
 //     "rules": [{ "path": "/abs", "bash": "any" | "write", "allow": ["regex"] }],
@@ -519,6 +523,9 @@ function decideBash(command, cfg, cwd) {
   for (const re of cfg.deniedCommands ?? []) {
     if (new RegExp(re).test(full)) return '这条命令属于仅限主人的操作';
   }
+  // A sandboxed run (`access.guestSandbox`): the OS sandbox enforces what the
+  // command may read and write, so its paths are not guessed from the text.
+  if (cfg.sandboxed) return null;
   const cmd = stripDataHeredocs(full);
   const segments = parseShell(cmd) ?? plainSegments(cmd);
   const cds = [];

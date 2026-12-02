@@ -77,6 +77,43 @@ export interface ProfileAccess {
    * answer and the rules behind it stay unexplained. Omitted when empty.
    */
   restrictedChats?: Record<string, RestrictedChat>;
+  /**
+   * Guest Claude runs execute shell commands in Claude Code's OS sandbox
+   * (Seatbelt on macOS): the kernel, not command-text matching, keeps them
+   * inside the readable / writable roots. Tools that need the owner's
+   * credentials run outside it through the tool broker (`bt <tool> …`).
+   * Omitted when off.
+   */
+  guestSandbox?: GuestSandbox;
+}
+
+/** `access.guestSandbox`. */
+export interface GuestSandbox {
+  enabled: boolean;
+  /** Credentialed tools guest runs call through `bt`; they run outside the sandbox. */
+  tools?: BrokerTool[];
+  /** More paths (`~` allowed) readable inside the sandbox, e.g. toolchains under home. */
+  allowRead?: string[];
+}
+
+/** One tool the broker runs for guest runs (`access.guestSandbox.tools`). */
+export interface BrokerTool {
+  /** What `bt <name>` calls; also a command name on the sandbox PATH. */
+  name: string;
+  /**
+   * The executable or script (`~` allowed). Further entries are other copies
+   * of the same script that `bt <path>` may name.
+   */
+  command: string | string[];
+  /** Runs `command` through this interpreter (e.g. `python3`, `bash`). */
+  interpreter?: string;
+  /** Only runs started by an admin may call it. */
+  adminOnly?: boolean;
+  /** Credential files (`~` allowed) whose values are masked in the tool's output. */
+  secretFiles?: string[];
+  /** Arguments refused anywhere in the call, as regexes, e.g. `^--as=?user$`. */
+  deniedArgs?: string[];
+  timeoutSec?: number;
 }
 
 /** Extra limits for every run in one chat (`access.restrictedChats`). */
@@ -642,6 +679,7 @@ function normalizeAccess(
   const guestDeniedCommands = stringArray(access?.guestDeniedCommands);
   const guestToolGrants = normalizeChatUserMap(access?.guestToolGrants);
   const restrictedChats = normalizeRestrictedChats(access?.restrictedChats);
+  const guestSandbox = normalizeGuestSandbox(access?.guestSandbox);
   return {
     allowedUsers: stringArray(access?.allowedUsers),
     allowedChats: stringArray(access?.allowedChats),
@@ -657,6 +695,51 @@ function normalizeAccess(
     ...(guestDeniedCommands.length > 0 ? { guestDeniedCommands } : {}),
     ...(Object.keys(guestToolGrants).length > 0 ? { guestToolGrants } : {}),
     ...(Object.keys(restrictedChats).length > 0 ? { restrictedChats } : {}),
+    ...(guestSandbox ? { guestSandbox } : {}),
+  };
+}
+
+/** Keep usable tool entries; drop the block when it says nothing. */
+export function normalizeGuestSandbox(input: unknown): GuestSandbox | undefined {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
+  const raw = input as Record<string, unknown>;
+  const tools: BrokerTool[] = [];
+  const seen = new Set<string>();
+  for (const entry of Array.isArray(raw.tools) ? raw.tools : []) {
+    if (!entry || typeof entry !== 'object') continue;
+    const t = entry as Record<string, unknown>;
+    const name = typeof t.name === 'string' ? t.name.trim() : '';
+    const commands = (Array.isArray(t.command) ? t.command : [t.command]).filter(
+      (c): c is string => typeof c === 'string' && c.trim().length > 0,
+    );
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) || commands.length === 0 || seen.has(name)) continue;
+    seen.add(name);
+    const secretFiles = stringArray(t.secretFiles);
+    const deniedArgs = stringArray(t.deniedArgs).filter((re) => {
+      try {
+        new RegExp(re);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    tools.push({
+      name,
+      command: commands.length === 1 ? commands[0]! : commands,
+      ...(typeof t.interpreter === 'string' && t.interpreter.trim() ? { interpreter: t.interpreter.trim() } : {}),
+      ...(t.adminOnly === true ? { adminOnly: true } : {}),
+      ...(secretFiles.length > 0 ? { secretFiles } : {}),
+      ...(deniedArgs.length > 0 ? { deniedArgs } : {}),
+      ...(typeof t.timeoutSec === 'number' && t.timeoutSec > 0 ? { timeoutSec: Math.floor(t.timeoutSec) } : {}),
+    });
+  }
+  const allowRead = stringArray(raw.allowRead);
+  const enabled = raw.enabled === true;
+  if (!enabled && tools.length === 0 && allowRead.length === 0) return undefined;
+  return {
+    enabled,
+    ...(tools.length > 0 ? { tools } : {}),
+    ...(allowRead.length > 0 ? { allowRead } : {}),
   };
 }
 

@@ -844,7 +844,37 @@ bridge 会检查所选目录存在、是目录，并且不是 `/`、Home 根、�
 - `guestDeniedCommands`：访客任务拒绝的命令正则。
 - `guestToolGrants`：按人放开上面两项里的条目（命令写原样的正则字符串）；一批消息里每个人都有这一项才放开，有 bot 参与则不放开。
 
-这是字符串匹配，不是沙箱：拦得住常规写法，agent 的系统提示里也写明了同样的规则。
+这是字符串匹配，不是沙箱：拦得住常规写法，agent 的系统提示里也写明了同样的规则。需要内核级边界时打开下面的 OS 沙箱。
+
+#### 访客任务的 OS 沙箱与凭据工具代理（`access.guestSandbox`，Claude）
+
+打开后，访客的 Claude 任务在 Claude Code 自带的 OS 沙箱（macOS Seatbelt）里跑 shell 命令：主目录整体不可读，只放开 `guestRoots`、`guestReadOnlyRoots`、工作目录、skill 与技能库、附件、卡片模板和本工作目录的记忆；嵌套在里面的 bridge 源码、`guestDeniedTools` 里 `Read(//路径/**)` 写的凭据目录再次关上。写入只允许工作目录、`guestRoots`、`/tmp`（管理员任务另加记忆目录）。通配符、`grep -r`、解释器脚本、`find -delete` 这类文本匹配管不到的写法，由内核拦下；hook 对 shell 只保留命令规则（启停 bridge、`guestDeniedCommands`），文件工具（Read/Edit/Write…）仍由 hook 管。
+
+沙箱里读不到凭据，所以要用凭据的工具改由 bridge 在沙箱外代为运行（工具代理）：命令前加 `bt`，例如 `bt efk-query logs …`、`bt python3 <脚本> …`；工具名也直接在沙箱的 PATH 上（`lark-cli …` 自动走代理）。代理核对这一轮的角色（访客 / 管理员，带签名，任务改不了），只运行登记过的脚本，按 `secretFiles` 把输出里出现的凭据值打码，每次调用记审计（`/audit` 里工具名为 `bt`）。
+
+```json
+"access": {
+  "guestSandbox": {
+    "enabled": true,
+    "allowRead": ["~/.pyenv"],
+    "tools": [
+      {
+        "name": "prod_mysql",
+        "interpreter": "python3",
+        "command": "~/.lark-channel/profiles/claude/skill-libraries/lark-bot-skills/skills/prod-mysql-query/scripts/prod_mysql.py",
+        "secretFiles": ["~/workspace/.secrets/cloudbeaver.cred"],
+        "deniedArgs": ["^--owner$", "^--unmask$"],
+        "adminOnly": true
+      }
+    ]
+  }
+}
+```
+
+- `tools[].command`：脚本或可执行文件；写成数组时，后面几项是同一脚本的其他副本，`bt <路径>` 按真实路径匹配。
+- `adminOnly`：只给管理员任务；`deniedArgs`：任一参数匹配这些正则就拒绝；`timeoutSec` 默认 600。
+- 工具在沙箱外以主人身份运行，只登记审过、参数不能拿来执行任意命令或写任意路径的脚本。
+- 沙箱里内网 IP 直连不通（外网放开），访问内网服务的工具都要登记成代理工具。Codex 任务暂不支持，仍用上面的 hook。
 
 Codex 经它的 PreToolUse hook 拦截 shell、`apply_patch` 和看图（`bin/codex-hook.mjs`，与 Claude 共用同一套判断）：
 

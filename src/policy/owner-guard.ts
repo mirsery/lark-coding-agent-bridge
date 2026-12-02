@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { NormalizedMessage } from '@larksuite/channel';
 import type { RestrictedChat } from '../config/profile-schema';
+import type { BrokerCaller } from '../runtime/tool-broker';
 import { isCreator, type RuntimeControls } from './access';
 
 /** What a restricted chat answers when a step is refused (`access.restrictedChats`). */
@@ -70,6 +71,29 @@ export interface RunGuard {
    * Codex runs use `codex-hook.mjs` next to it, which calls the same checks).
    */
   hookScript: string;
+  /**
+   * Claude runs only: shell commands run in Claude Code's OS sandbox, which
+   * enforces the file scope in the kernel. The hook then leaves shell paths
+   * to it and keeps only the command rules (`access.guestSandbox`).
+   */
+  sandbox?: RunSandbox;
+}
+
+/** The OS sandbox of a guest Claude run. Paths are absolute. */
+export interface RunSandbox {
+  /** Home is closed to reads; these are opened again. */
+  allowRead: string[];
+  /** Closed again inside `allowRead` (the more specific path wins). */
+  denyRead: string[];
+  allowWrite: string[];
+  denyWrite: string[];
+  /** The credential tool broker the run reaches through `bt`. */
+  broker?: { socket: string; binDir: string; token: string; caller: BrokerCaller };
+}
+
+/** Claude Code's project directory name for a working directory. */
+export function claudeProjectKey(cwd: string): string {
+  return cwd.replace(/[^A-Za-z0-9]/g, '-');
 }
 
 const PACKAGE_NAME = 'lark-channel-bridge';
@@ -119,6 +143,16 @@ export function ownerOnlyGuard(opts: {
   memoryWritable?: boolean;
   /** The run's working directory. */
   workspace?: string;
+  /**
+   * Run shell commands in the OS sandbox (`access.guestSandbox`, Claude runs).
+   * `allowRead`: more readable paths (`~` allowed); `broker`: the tool broker.
+   */
+  sandbox?: {
+    allowRead?: readonly string[];
+    deniedReads?: readonly string[];
+    broker?: RunSandbox['broker'];
+    nodeBinary?: string;
+  };
   home?: string;
   root?: string;
 }): RunGuard {
@@ -137,6 +171,26 @@ export function ownerOnlyGuard(opts: {
   // The agent's memory dir of any project (Claude keys projects by cwd).
   const memory = `${escapeRe(projects)}/(?!\\.\\.?/)[^/\\s'"]+/memory(?:/|(?=[\\s'"])|$)`;
   const memoryWritable = opts.memoryWritable === true;
+  // Claude Code keeps oversized tool output of a session under
+  // `projects/<project>/<session uuid>/tool-results/` and has the agent read it back.
+  const toolResults = `${escapeRe(projects)}/(?!\\.\\.?/)[^/\\s'"]+/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/tool-results/`;
+  const sandbox = opts.sandbox
+    ? guestSandbox({
+        home,
+        root,
+        lc,
+        claude,
+        expand,
+        guestRoots: (opts.guestRoots ?? []).map(expand),
+        readOnlyRoots,
+        ...(opts.workspace ? { workspace: opts.workspace } : {}),
+        memoryWritable,
+        allowRead: (opts.sandbox.allowRead ?? []).map(expand),
+        deniedReads: [...(opts.sandbox.deniedReads ?? [])],
+        nodeBinary: opts.sandbox.nodeBinary ?? process.execPath,
+        ...(opts.sandbox.broker ? { broker: opts.sandbox.broker } : {}),
+      })
+    : undefined;
   return {
     home,
     allowedRoots: [
@@ -147,12 +201,16 @@ export function ownerOnlyGuard(opts: {
       // What the agent needs to do its job for anyone: skills (read and run,
       // never write — the rules below still apply) and command-line tools.
       join(claude, 'skills'),
+      // Card and document templates the owner's rules point at.
+      join(claude, 'templates'),
       join(home, '.agents', 'skills'),
       join(home, '.codex', 'skills'),
       ...skillTargets(join(claude, 'skills')),
       join(home, '.local', 'bin'),
     ],
-    allowPatterns: [media, libraries, knowledgeLibraries, ...(memoryWritable ? [memory] : [])],
+    // Memory is read by every guest run (the owner's rules point into it);
+    // only admin runs may write it (the `projects` rule below).
+    allowPatterns: [media, libraries, knowledgeLibraries, memory, toolResults],
     rules: [
       { path: root, bash: 'any' },
       // Attachments the user sent land under media/ and must stay readable;
@@ -161,7 +219,7 @@ export function ownerOnlyGuard(opts: {
       { path: lc, bash: 'any', allow: [media, libraries, knowledgeLibraries] },
       // …but nothing may write into a library mirror.
       { path: lc, bash: 'write', allow: [media] },
-      ...['CLAUDE.md', 'settings.json', 'settings.local.json', 'skills', 'agents', 'scripts'].map(
+      ...['CLAUDE.md', 'settings.json', 'settings.local.json', 'skills', 'agents', 'scripts', 'templates', 'rules'].map(
         (name): GuardRule => ({ path: join(claude, name), bash: 'write' }),
       ),
       memoryWritable
@@ -185,6 +243,130 @@ export function ownerOnlyGuard(opts: {
     deniedTools: (opts.deniedTools ?? []).filter((t) => !(opts.grantedTools ?? []).includes(t)),
     deniedCommands: (opts.deniedCommands ?? []).filter((re) => !(opts.grantedTools ?? []).includes(re)),
     hookScript: join(root, 'bin', 'bridge-guard.mjs'),
+    ...(sandbox ? { sandbox } : {}),
+  };
+}
+
+/**
+ * The OS sandbox for a guest run. Home is closed to reads and opened again
+ * where the run may look; nested regions (the bridge's source inside a
+ * read-only `~/workspace`, the credential directories) are closed again —
+ * Claude Code's sandbox gives the more specific path precedence. It takes no
+ * globs, so every path here is concrete.
+ */
+function guestSandbox(o: {
+  home: string;
+  root: string;
+  lc: string;
+  claude: string;
+  expand: (p: string) => string;
+  guestRoots: string[];
+  readOnlyRoots: string[];
+  workspace?: string;
+  memoryWritable: boolean;
+  allowRead: string[];
+  deniedReads: string[];
+  nodeBinary: string;
+  broker?: RunSandbox['broker'];
+}): RunSandbox {
+  const { home, lc, claude } = o;
+  const profiles = join(lc, 'profiles');
+  const profileDirs = listDirs(profiles).map((name) => join(profiles, name));
+  const knowledgeLibs = profileDirs.map((p) => join(p, 'knowledge-libraries'));
+  const memoryDir = o.workspace ? join(claude, 'projects', claudeProjectKey(o.workspace), 'memory') : undefined;
+  // The node running the bridge (and `bt`) usually lives under home (nvm).
+  const nodePrefix = dirname(dirname(o.nodeBinary));
+  const allowRead = [
+    ...o.guestRoots,
+    ...o.readOnlyRoots,
+    ...(o.workspace ? [o.workspace] : []),
+    join(claude, 'skills'),
+    ...skillTargets(join(claude, 'skills')),
+    join(claude, 'templates'),
+    join(home, '.agents', 'skills'),
+    join(home, '.codex', 'skills'),
+    join(home, '.local'),
+    join(home, '.gitconfig'),
+    ...(nodePrefix.startsWith(`${home}/`) ? [nodePrefix] : []),
+    ...profileDirs.flatMap((p) => [join(p, 'media'), join(p, 'skill-libraries'), join(p, 'knowledge-libraries')]),
+    ...(memoryDir ? [memoryDir] : []),
+    ...(o.broker ? [o.broker.binDir] : []),
+    ...o.allowRead,
+  ];
+  const denyRead = [
+    o.root,
+    // Writable clones and window files next to the knowledge mirrors.
+    ...knowledgeLibs.flatMap((dir) =>
+      listDirs(dir, true)
+        .filter((name) => /\.(?:work|window\.json)$/.test(name))
+        .map((name) => join(dir, name)),
+    ),
+    ...o.deniedReads,
+  ];
+  const allowWrite = [
+    ...o.guestRoots,
+    ...(o.workspace ? [o.workspace] : []),
+    '/tmp',
+    '/private/tmp',
+    ...(o.memoryWritable && memoryDir ? [memoryDir] : []),
+  ];
+  const denyWrite = [...o.readOnlyRoots, lc, o.root, join(claude, 'skills'), join(claude, 'templates')];
+  return {
+    allowRead: unique(allowRead),
+    denyRead: unique(denyRead),
+    allowWrite: unique(allowWrite),
+    denyWrite: unique(denyWrite),
+    ...(o.broker ? { broker: o.broker } : {}),
+  };
+}
+
+function listDirs(dir: string, includeFiles = false): string[] {
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((d) => includeFiles || d.isDirectory())
+      .map((d) => d.name);
+  } catch {
+    return [];
+  }
+}
+
+function unique(xs: string[]): string[] {
+  return [...new Set(xs)];
+}
+
+/**
+ * Concrete paths a run may not read, from Claude `Read(//abs/path/**)` deny
+ * rules (`access.guestDeniedTools`); patterns with other globs stay with the
+ * hook and the permission rules.
+ */
+export function readDenyPaths(rules: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const rule of rules) {
+    const m = /^Read\(\/(\/.+?)(?:\/\*\*)?\)$/.exec(rule);
+    if (m && !m[1]!.includes('*')) out.push(m[1]!);
+  }
+  return out;
+}
+
+/** Claude Code `sandbox` settings for a guarded run. */
+export function claudeSandboxSettings(sb: RunSandbox): Record<string, unknown> {
+  return {
+    enabled: true,
+    // No sandbox, no run: a guest run never falls back to the bare host.
+    failIfUnavailable: true,
+    allowUnsandboxedCommands: false,
+    autoAllowBashIfSandboxed: true,
+    filesystem: {
+      denyRead: ['~', ...sb.denyRead],
+      allowRead: sb.allowRead,
+      allowWrite: sb.allowWrite,
+      denyWrite: sb.denyWrite,
+    },
+    network: {
+      // Egress stays open (the owner's call); the sandbox fences files.
+      allowedDomains: ['*'],
+      ...(sb.broker ? { allowUnixSockets: [sb.broker.socket] } : {}),
+    },
   };
 }
 
@@ -219,6 +401,16 @@ export function restrictedChatGuard(
     deniedCommands: [...base.deniedCommands, ...chat.deniedCommands],
     deniedContent: [...(base.deniedContent ?? []), ...chat.deniedCommands],
     refusal: chat.refusal ?? DEFAULT_RESTRICTED_REFUSAL,
+    // The hook leaves sandboxed shell paths to the kernel: close them there too.
+    ...(base.sandbox
+      ? {
+          sandbox: {
+            ...base.sandbox,
+            denyRead: unique([...base.sandbox.denyRead, ...paths]),
+            denyWrite: unique([...base.sandbox.denyWrite, ...paths]),
+          },
+        }
+      : {}),
   };
 }
 
@@ -284,7 +476,8 @@ export interface ClaudeHookSettings {
 export function claudeGuardArgs(
   guard: RunGuard,
   nodeBinary: string = process.execPath,
-): { args: string[]; settings: ClaudeHookSettings; env: Record<string, string> } {
+  basePath: string = process.env.PATH ?? '',
+): { args: string[]; settings: ClaudeHookSettings; sandbox?: Record<string, unknown>; env: Record<string, string> } {
   // `//abs/path` is Claude's absolute-path syntax; one Edit rule covers every
   // file-editing tool.
   const deny = [
@@ -304,19 +497,34 @@ export function claudeGuardArgs(
       ],
     },
   };
+  const broker = guard.sandbox?.broker;
   return {
     args: ['--disallowedTools', ...deny],
     // The adapter writes this into the run's one `--settings` file, next to
     // the approval hook when the run is also gated.
     settings,
-    env: guardHookEnv(guard),
+    ...(guard.sandbox ? { sandbox: claudeSandboxSettings(guard.sandbox) } : {}),
+    env: {
+      ...guardHookEnv(guard, Boolean(guard.sandbox)),
+      ...(broker
+        ? {
+            LARK_BROKER_SOCK: broker.socket,
+            LARK_BROKER_TOKEN: broker.token,
+            LARK_BROKER_CALLER: JSON.stringify(broker.caller),
+            // `bt` and the tool shims come first, so `lark-cli …` goes through the broker.
+            PATH: basePath ? `${broker.binDir}:${basePath}` : broker.binDir,
+          }
+        : {}),
+    },
   };
 }
 
 /** The guard hook's configuration, passed in its environment (Claude and Codex alike). */
-export function guardHookEnv(guard: RunGuard): { LARK_CHANNEL_GUARD: string } {
+export function guardHookEnv(guard: RunGuard, sandboxed = false): { LARK_CHANNEL_GUARD: string } {
   return {
     LARK_CHANNEL_GUARD: JSON.stringify({
+      // Shell paths are the OS sandbox's job; the hook keeps command rules.
+      ...(sandboxed ? { sandboxed: true } : {}),
       home: guard.home,
       rules: guard.rules,
       allowedRoots: guard.allowedRoots,

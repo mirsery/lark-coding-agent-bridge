@@ -60,6 +60,11 @@ export interface AgentDescriptor {
   readonly accessControl: 'permission-mode' | 'sandbox' | 'native';
   /** The adapter currently supports runs and chat commands in the owner's private chats only. */
   readonly ownerDmOnly?: true;
+  /**
+   * Guest runs can run shell commands in the CLI's own OS sandbox with the
+   * bridge's file scope and tool broker (`access.guestSandbox`).
+   */
+  readonly guestOsSandbox?: true;
   /** How the bridge system prompt reaches the CLI. */
   readonly promptInjection: PromptInjectionMode;
   /** Card-callback markers this agent's older skills may still emit. */
@@ -99,6 +104,7 @@ export const AGENT_DESCRIPTORS: Readonly<Record<AgentKind, AgentDescriptor>> = {
     // Claude Code 2.1 takes 1–3s to exit after its stdin closes even with no
     // background task left; a 2s grace killed ~28% of finished turns.
     exitGraceMs: 10_000,
+    guestOsSandbox: true,
     idleKeepAliveMs: 0,
   },
   codex: {
