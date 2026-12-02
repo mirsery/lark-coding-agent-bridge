@@ -2102,6 +2102,14 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           : {}),
       });
   const runGuard = restrictedChat ? restrictedChatGuard(guestGuard, restrictedChat) : guestGuard;
+  // Broker tools run outside the sandbox: hold their path arguments to what the sandbox reaches.
+  const runSandbox = runGuard?.sandbox;
+  if (runSandbox?.broker && controls.toolBroker) {
+    controls.toolBroker.broker.fence(runSandbox.broker.caller, {
+      allow: [...runSandbox.allowRead, ...runSandbox.allowWrite],
+      deny: runSandbox.denyRead,
+    });
+  }
   // A process still serving this scope (background work) would be retired by
   // a different effort; the light rule is not worth killing that work for.
   const lightTurn = !rotationBlocked && lightBatch;

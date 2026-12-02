@@ -14,6 +14,7 @@
 
 - **`LARK_REQUESTER_ROLE` / `LARK_REQUESTER_ID` / `LARK_REQUESTER_CHAT`**：每一轮把真实发起人（角色、open_id、会话）放进 agent 环境，skill 脚本据此判断权限，不再相信 agent 自己填的 `--requester` / `--owner`。Claude、Codex、Antigravity 都带；定时任务按创建人算；换了发起人不复用常驻进程。
 - 访客任务改写、清除这些变量的命令被拦下；工具代理按签名身份重设变量，拒绝 `--owner` 和冒名的 `--requester`，审计记真实发起人。
+- 工具代理检查参数里的路径（含 `--opt=路径`、`@文件`、相对路径和跳出去的符号链接）和工作目录：只放行这一轮沙箱本来就能访问的位置，凭据目录除外。工具在沙箱外运行，不检查的话 `--file ~/.ssh/...` 这类参数能读写任意文件。
 - **skill 分级**：`SKILL.md` frontmatter 的 `access: owner | admin | guest` 决定谁在 skill 列表里看得到它，`access.skillAccess` 可按名字覆盖。
 
 ## v0.10.0 — 2026-10-23

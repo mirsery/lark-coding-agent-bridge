@@ -25,6 +25,13 @@ export interface BrokerCaller {
   requesterIds?: string[];
 }
 
+/** The paths a sandboxed run may reach: tool arguments are held to the same. */
+export interface PathFence {
+  allow: readonly string[];
+  /** Closed again inside `allow` (credentials, the bridge itself). */
+  deny: readonly string[];
+}
+
 export interface BrokerRequest {
   token: string;
   caller: BrokerCaller;
@@ -77,6 +84,18 @@ export class ToolBroker {
     this.audit = opts.audit;
     this.home = opts.home ?? homedir();
     this.env = opts.env ?? process.env;
+  }
+
+  private readonly fences = new Map<string, PathFence>();
+
+  /**
+   * Hold this caller's tool arguments to what its sandbox may reach. Tools
+   * run outside the sandbox, so without this a path argument
+   * (`lark-cli … --file ~/.ssh/id_rsa`, an output file) would reach anything.
+   */
+  fence(caller: BrokerCaller, fence: PathFence): void {
+    const real = (list: readonly string[]) => [...new Set(list.map((p) => realish(this.expand(p))))];
+    this.fences.set(callerKey(caller), { allow: real(fence.allow), deny: real(fence.deny) });
   }
 
   /** The token a run with this caller presents. Same caller, same token: warm processes keep working. */
@@ -134,6 +153,13 @@ export class ToolBroker {
     const spoofed = identityArgError(args, caller);
     if (spoofed) {
       const error = `工具「${tool.name}」${spoofed}`;
+      this.record(caller, argv, { blocked: error });
+      return { exitCode: 126, error };
+    }
+    const fence = this.fences.get(callerKey(caller));
+    const outside = fence ? pathOutside([cwd, ...args], cwd, fence, (p) => this.expand(p)) : undefined;
+    if (outside) {
+      const error = `工具「${tool.name}」的参数指向本轮访问不到的位置 ${outside}`;
       this.record(caller, argv, { blocked: error });
       return { exitCode: 126, error };
     }
@@ -238,6 +264,48 @@ export class ToolBroker {
       return realpathSync(resolve(cwd, this.expand(p)));
     } catch {
       return undefined;
+    }
+  }
+}
+
+/**
+ * The first argument that names a path outside the fence, if any. A path is
+ * an argument (or an `--opt=` / `@` value) that starts with `/`, `~` or `.`,
+ * or has a `/` and no whitespace (URLs aside); it is resolved against `cwd`
+ * with symlinks followed as far as the path exists.
+ */
+export function pathOutside(
+  args: readonly string[],
+  cwd: string,
+  fence: PathFence,
+  expand: (p: string) => string = (p) => p,
+): string | undefined {
+  for (const arg of args) {
+    const eq = arg.startsWith('-') ? arg.indexOf('=') : -1;
+    let value = eq > 0 ? arg.slice(eq + 1) : arg;
+    if (value.startsWith('@')) value = value.slice(1);
+    if (!value || value.includes('://')) continue;
+    const looksLikePath = /^[/~.]/.test(value) || (value.includes('/') && !/\s/.test(value));
+    if (!looksLikePath || (eq < 0 && arg.startsWith('-') && !arg.includes('/'))) continue;
+    const real = realish(resolve(cwd, expand(value)));
+    const under = (root: string) => real === root || real.startsWith(root.endsWith('/') ? root : `${root}/`);
+    if (!fence.allow.some(under) || fence.deny.some(under)) return value;
+  }
+  return undefined;
+}
+
+/** realpath of the longest existing prefix, with the rest appended. */
+function realish(p: string): string {
+  let head = resolve(p);
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      return join(realpathSync(head), ...tail.reverse());
+    } catch {
+      const parent = dirname(head);
+      if (parent === head) return resolve(p);
+      tail.push(head.slice(parent.length + (parent.endsWith('/') ? 0 : 1)));
+      head = parent;
     }
   }
 }

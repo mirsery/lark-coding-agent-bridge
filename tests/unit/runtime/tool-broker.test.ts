@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -9,6 +9,7 @@ import {
   ToolBroker,
   ToolBrokerServer,
   mask,
+  pathOutside,
   secretValuesIn,
   type BrokerCaller,
 } from '../../../src/runtime/tool-broker';
@@ -101,6 +102,31 @@ describe('ToolBroker', () => {
     expect((await call(asker, ['q', '--requester', 'ou_admin'])).exitCode).toBe(0);
     expect((await call(asker, ['q', '--requester=ou_admin'])).exitCode).toBe(0);
     expect(audit.at(-1)).toMatchObject({ actorId: 'ou_admin' });
+  });
+
+  it('holds path arguments of a fenced caller to its sandbox', async () => {
+    const work = join(dir, 'work');
+    mkdirSync(join(work, 'out'), { recursive: true });
+    const fenced: BrokerCaller = { ...guest, scopeId: 'oc_fenced', requesterIds: ['ou_g'] };
+    broker.fence(fenced, { allow: [work, '/tmp'], deny: [join(work, '.secrets')] });
+    const at = (argv: string[], cwd = work) =>
+      broker.handle({ token: broker.tokenFor(fenced), caller: fenced, argv, cwd });
+    expect((await at(['q', '--file', join(work, 'a.txt'), 'out/x.pcap', '--sql', 'select a/b from t'])).exitCode).toBe(0);
+    expect((await at(['q', 'https://x.example/a/b', '--as', 'bot'])).exitCode).toBe(0);
+    expect((await at(['q', '--file', cred])).error).toContain('访问不到的位置');
+    expect((await at(['q', `--file=${cred}`])).error).toContain('访问不到的位置');
+    expect((await at(['q', `@${cred}`])).error).toContain('访问不到的位置');
+    expect((await at(['q', '../db.cred'])).error).toContain('访问不到的位置');
+    expect((await at(['q', '.secrets/k'])).error).toContain('访问不到的位置');
+    expect((await at(['q', '~/x'])).error).toContain('访问不到的位置');
+    // A symlink inside the fence pointing out of it does not get through.
+    symlinkSync(cred, join(work, 'link.cred'));
+    expect((await at(['q', 'link.cred/..', './link.cred'])).error).toContain('访问不到的位置');
+    // The working directory itself must be inside.
+    expect((await at(['q', 'x'], dir)).error).toContain('访问不到的位置');
+    // Unfenced callers (no sandbox registered) are unaffected.
+    expect((await call(guest, ['q', '--file', cred])).exitCode).toBe(0);
+    expect(pathOutside(['plain', '--flag', 'a b/c'], work, { allow: [work], deny: [] })).toBeUndefined();
   });
 
   it('refuses denied arguments', async () => {
