@@ -507,6 +507,13 @@ export function isSecretRef(s: SecretInput): s is SecretRef {
   return typeof s === 'object' && s !== null;
 }
 
+/** Compare two secret inputs by value. SecretRef objects come back as fresh
+ * instances from every config read, so `===` never matches them. */
+export function sameSecretInput(a: SecretInput | undefined, b: SecretInput | undefined): boolean {
+  if (typeof a === 'string' || typeof b === 'string' || !a || !b) return a === b;
+  return a.source === b.source && a.id === b.id && (a.provider ?? '') === (b.provider ?? '');
+}
+
 /** Account/keystore key for the bot's App Secret. lark-cli also uses a
  * similar `appsecret:` convention so audit/grep is consistent. */
 export function secretKeyForApp(appId: string): string {

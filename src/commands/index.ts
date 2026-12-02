@@ -81,7 +81,7 @@ import {
 } from '../card/config-card';
 import { GROUP_MSG_SCOPE, hasGroupMsgScope } from '../bot/app-scope';
 import { requestScopeGrantLink } from '../bot/wizard';
-import { forgetManagedCard, sendManagedCard, updateManagedCard } from '../card/managed';
+import { forgetManagedCard, isManaged, sendManagedCard, updateManagedCard } from '../card/managed';
 import {
   coffeeCard,
   pickCoffeeBrand,
@@ -4132,8 +4132,10 @@ async function handleAgentConfig(args: string, ctx: CommandContext): Promise<voi
   const readState = async () => agentFailoverView(await readFailoverProfile(configPath, profile));
   const sendPanel = async (result?: AgentSwitchResult, state?: Awaited<ReturnType<typeof readState>>) => {
     const current = state ?? await readState();
-    const { messageId } = await ctx.channel.send(
-      ctx.msg.chatId, { card: agentSwitchPanel(current, result) }, commandReplyOptions(ctx),
+    // Managed, so a switch clicked on this panel can replace it in place and
+    // its buttons stop being clickable while the switch runs.
+    const { messageId } = await sendManagedCard(
+      ctx.channel, ctx.msg.chatId, agentSwitchPanel(current, result), commandReplyOptions(ctx),
     );
     rememberInterruptCard(ctx, messageId, current);
   };
@@ -4209,8 +4211,15 @@ async function runAgentSwitch(
   const { channel } = ctx;
   const chatId = ctx.msg.chatId;
   const options = commandReplyOptions(ctx);
-  let progressId: string | undefined;
-  let progress = Promise.resolve();
+  // A click on a managed panel turns that panel into the progress card, so its
+  // switch buttons are gone until the result panel replaces it.
+  const inPlace = ctx.fromCardAction === true && isManaged(ctx.msg.messageId);
+  let progressId: string | undefined = inPlace ? ctx.msg.messageId : undefined;
+  // Give the client a moment to settle its own click state first, or it can
+  // paint the clicked card back over our update.
+  let progress: Promise<void> = inPlace
+    ? new Promise<void>((resolve) => setTimeout(resolve, FORM_SETTLE_MS))
+    : Promise.resolve();
   const onPhase = (phase: AgentSwitchPhase) => {
     progress = progress.then(async () => {
       const card = agentSwitchProgress(request, phase);
@@ -4241,14 +4250,14 @@ async function runAgentSwitch(
         // If the old message cannot be edited, publish the result separately.
       }
     }
-    const { messageId } = await channel.send(chatId, { card }, options);
+    const { messageId } = await sendManagedCard(channel, chatId, card, options);
     rememberInterruptCard(ctx, messageId, state);
   } catch (err) {
     log.warn('command', 'agent-result-card-failed', { err: String(err) });
     await reply(ctx, [result.title, result.detail].filter(Boolean).join('\n'));
-  } finally {
-    if (progressId) forgetManagedCard(progressId);
   }
+  // The result card is a panel again (retry / switch back), so it stays
+  // managed for the next click.
 }
 
 async function showConfigForm(ctx: CommandContext): Promise<void> {

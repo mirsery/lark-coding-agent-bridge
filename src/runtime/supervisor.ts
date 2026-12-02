@@ -2,7 +2,7 @@ import pkg from '../../package.json';
 import { startChannel as realStartChannel, type BridgeChannel } from '../bot/channel';
 import type { Controls } from '../commands';
 import { resolveAppPaths, type AppPaths } from '../config/app-paths';
-import { isComplete, type AppConfig } from '../config/schema';
+import { isComplete, sameSecretInput, type AppConfig } from '../config/schema';
 import type { AgentKind, ProfileConfig } from '../config/profile-schema';
 import type { AgentAdapter } from '../agent/types';
 import { log } from '../core/logger';
@@ -337,7 +337,7 @@ class ManagedProfile {
       let previous = current;
       await writeFailoverProfile(this.configPath, this.profile, (latest) => {
         if (latest.accounts.app.id !== this.appId || latest.accounts.app.tenant !== this.cfg.accounts.app.tenant ||
-            latest.accounts.app.secret !== current.accounts.app.secret) {
+            !sameSecretInput(latest.accounts.app.secret, current.accounts.app.secret)) {
           throw new Error('飞书应用配置已变更，请先重连');
         }
         previous = latest;

@@ -152,8 +152,42 @@ describe('profile-aware account and config commands', () => {
       expect(result).toContain('切换失败');
       expect(result).toContain('备用 agent 登录过期');
       expect(result).toContain('claude agy');
-    });
+    }, { timeout: 3000 });
     expect(switchAgent).toHaveBeenCalledWith({ expected: 'claude', target: 'agy', interrupt: true }, expect.any(Function));
+  });
+
+  it('turns the clicked panel into the progress card so its switch buttons are withdrawn', async () => {
+    const h = await createHarness();
+    const run = deferred<void>();
+    h.controls.configureStandby = vi.fn(async () => {});
+    h.controls.switchAgent = vi.fn(async (_request, onPhase) => {
+      onPhase?.('waiting');
+      await run.promise;
+    });
+    await writeFailoverProfile(h.controls.configPath, 'claude', (profile) => ({
+      ...profile, agentFailover: { original: 'claude', standby: 'agy', preferences: {} },
+    }));
+
+    const send = vi.spyOn(h.channel, 'send');
+    await h.command('/agent');
+    const { messageId: panelId } = await send.mock.results[0]!.value;
+    const panelCardId = (send.mock.calls[0]![1] as { cardId?: string }).cardId;
+    expect(panelCardId).toBeTruthy();
+    const sentBefore = h.channel.sent.length;
+
+    await h.command('/agent switch claude agy', undefined, panelId);
+    const updates = () => h.channel.rawClient.requests
+      .filter((request) => request.method === 'cardkit.v1.card.update')
+      .map((request) => request.params as { cardId: string; cardJson: unknown });
+    await vi.waitFor(() => {
+      const last = updates().at(-1);
+      expect(last?.cardId).toBe(panelCardId);
+      expect(JSON.stringify(last?.cardJson)).not.toContain('agent.switch');
+    }, { timeout: 3000 });
+    run.resolve();
+    await vi.waitFor(() => expect(JSON.stringify(updates().at(-1)?.cardJson)).toContain('已切换'));
+    expect(new Set(updates().map((update) => update.cardId))).toEqual(new Set([panelCardId]));
+    expect(h.channel.sent.length).toBe(sentBefore);
   });
 
   it('saves /config submit into the active v2 profile without flattening root config', async () => {

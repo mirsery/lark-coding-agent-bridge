@@ -135,6 +135,20 @@ describe('Supervisor', () => {
     ]);
   });
 
+  it('switches a profile whose App Secret is a SecretRef object', async () => {
+    // Each config read yields a fresh SecretRef object; the cutover guard must
+    // compare it by value, or every switch fails with 「飞书应用配置已变更」.
+    const configPath = join(root, 'config.json');
+    const rc = (await loadRootConfig(configPath))!;
+    rc.profiles.claude!.accounts.app.secret = { source: 'env', provider: 'default', id: 'APP_SECRET' };
+    await saveRootConfig(rc, configPath);
+    await sup.startProfile('claude');
+    await sup.configureStandby('claude', 'agy');
+
+    await sup.switchAgent('claude', { expected: 'claude', target: 'agy', interrupt: false });
+    expect(sup.list()[0]).toMatchObject({ agentKind: 'agy', appId: 'cli_a' });
+  });
+
   it('rolls back when the replacement channel cannot connect', async () => {
     const configPath = join(root, 'config.json');
     sup = new Supervisor({
