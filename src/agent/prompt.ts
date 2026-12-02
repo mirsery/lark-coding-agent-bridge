@@ -100,7 +100,13 @@ export interface BridgePromptAttachment {
 export interface BridgePromptKnowledge {
   profileMemory?: string[];
   chatMemory?: string[];
-  skills?: Array<{ name: string; description: string; path: string; source?: string; external?: true }>;
+  /** One group per skills directory; each skill's `path` is relative to its group's `root`. */
+  skills?: Array<{
+    root: string;
+    source?: string;
+    external?: true;
+    skills: Array<{ name: string; description: string; path: string }>;
+  }>;
   /** Sections that left something out to stay inside their budget. */
   truncated?: string[];
 }

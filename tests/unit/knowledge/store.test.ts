@@ -186,10 +186,35 @@ describe('prompt injection', () => {
       chatMemory: ['chat note'],
       profileMemory: ['global note'],
     });
-    expect(context?.skills).toHaveLength(1);
-    expect(context?.skills?.[0]).toMatchObject({ name: 'deploy', description: '发布步骤' });
+    expect(context?.skills).toEqual([
+      { root: store.skillsDir, skills: [{ name: 'deploy', description: '发布步骤', path: join('deploy', 'SKILL.md') }] },
+    ]);
     // Bodies stay on disk; only the path is injected.
     expect(JSON.stringify(context)).not.toContain('很长的正文');
+  });
+
+  it('groups the skill index by directory with paths relative to its root', async () => {
+    const fake = {
+      listMemories: async () => [],
+      listSkills: async () => [
+        { name: 'own', description: '自己的', path: '/p/skills/own/SKILL.md' },
+        { name: 'a', description: '共享 a', path: '/lib/x/skills/a/SKILL.md', source: 'x' },
+        { name: 'b', description: '长'.repeat(300), path: '/lib/x/skills/b/SKILL.md', source: 'x' },
+        { name: 'c', description: '三方', path: '/lib/y/skills/c/SKILL.md', source: 'y', external: true },
+      ],
+      listLibraryEntries: async () => [],
+      libraryWriteTargets: async () => [],
+    } as unknown as KnowledgeStore;
+    const context = await buildKnowledgeContext({ store: fake, scopeId: 'oc_1' });
+    expect(context?.skills?.map((g) => [g.root, g.source, g.external, g.skills.map((s) => s.path)])).toEqual([
+      ['/p/skills', undefined, undefined, ['own/SKILL.md']],
+      ['/lib/x/skills', 'x', undefined, ['a/SKILL.md', 'b/SKILL.md']],
+      ['/lib/y/skills', 'y', true, ['c/SKILL.md']],
+    ]);
+    const long = context!.skills![1]!.skills[1]!.description;
+    expect(long.length).toBe(160);
+    expect(long.endsWith('…')).toBe(true);
+    expect(context?.truncated).toBeUndefined();
   });
 
   it('lists a skill only to runs whose role reaches its access level', async () => {
@@ -206,7 +231,7 @@ describe('prompt injection', () => {
     await skill('typo', 'admins');
     const names = async (role?: 'owner' | 'admin' | 'guest', skillAccess?: Record<string, 'owner' | 'admin' | 'guest'>) =>
       ((await buildKnowledgeContext({ store, scopeId: 'oc_1', ...(role ? { role } : {}), ...(skillAccess ? { skillAccess } : {}) }))
-        ?.skills ?? []).map((s) => s.name).sort();
+        ?.skills ?? []).flatMap((g) => g.skills).map((s) => s.name).sort();
 
     expect(await names()).toEqual(['mine', 'open', 'ops', 'typo']);
     expect(await names('owner')).toEqual(['mine', 'open', 'ops', 'typo']);

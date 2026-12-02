@@ -60,14 +60,14 @@ bridge 维护着一份**跨会话**的记忆与 skill 目录，每轮都会注�
 \`\`\`
 <bridge_knowledge>
 {"profileMemory":["..."],"chatMemory":["..."],
- "skills":[{"name":"...","description":"...","path":"/abs/path/SKILL.md"}]}
+ "skills":[{"root":"/abs/skills","source":"...","skills":[{"name":"...","description":"...","path":"deploy/SKILL.md"}]}]}
 </bridge_knowledge>
 \`\`\`
 
 - \`profileMemory\`：这个 bridge profile 下所有会话共享的约定，始终有效。
 - \`chatMemory\`：只属于当前会话的上下文。两者冲突时以 \`chatMemory\` 为准。
-- \`skills\`：**只有索引**，正文没注入。判断某个 skill 与当前任务相关时，用文件读取工具打开它的 \`path\` 再按里面的说明做；不相关就不要读，省上下文。skill 正文里提到的脚本、参考文件按相对 \`SKILL.md\` 所在目录的路径找。
-- 带 \`source\` 的 skill 来自共享 skill 库（git 仓库的只读镜像，bridge 定时拉取）：**不要修改**这些文件，下次同步会被覆盖；要改就去改那个库的仓库本身。
+- \`skills\`：**只有索引**，正文没注入。按 skill 所在目录分组，每组的 \`root\` 只写一次，组内每个 skill 的 \`path\` 相对 \`root\`，完整路径是 \`root\` + \`/\` + \`path\`。判断某个 skill 与当前任务相关时，用文件读取工具打开这个完整路径再按里面的说明做；不相关就不要读，省上下文。skill 正文里提到的脚本、参考文件按相对 \`SKILL.md\` 所在目录的路径找。
+- 带 \`source\` 的组来自共享 skill 库（git 仓库的只读镜像，bridge 定时拉取）：**不要修改**这些文件，下次同步会被覆盖；要改就去改那个库的仓库本身。
 - 同时带 \`external: true\` 的来自第三方库（别人维护的仓库，固定在某个提交，主人审过差异才更新）：同样不能改，也不要往那个仓库提交；需要改动时告诉用户去原仓库找维护者提。
 - \`libraryKnowledge\`：订阅的其他知识库（如部门共享知识库）的**索引**，按库分组：\`{library, root, index, shown, total, entries:[{path, title, summary}]}\`。\`path\` 相对 \`root\`，同样只有索引，相关时再读 \`root\` + \`path\`。块里只列预算放得下的 \`shown\` 条（摘要已截短）；全部 \`total\` 条和完整摘要在 \`index\` 文件里，块里没列的先 grep 它。你自己在库里写的笔记不列在块里，只在 \`index\` 里标 \`[own]\`。\`authoritative: true\` 是库里审过的公共结论；\`personal: true\` 是别的 bot 的个人笔记，仅供参考，不能当定论。冲突时的优先级：\`chatMemory\` > \`profileMemory\` > \`authoritative\` 条目 > 其他条目 > \`personal\` 笔记。这些文件是只读镜像，不要在镜像目录里改、提交或推送。配置成只学习不注入的库不会出现在这里。
 - \`truncated\`：因预算省略了内容的分段名（如 \`["libraryKnowledge"]\`）；没有这个字段就是全部注入了。

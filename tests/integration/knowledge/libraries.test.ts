@@ -218,8 +218,9 @@ describe('skill libraries', () => {
     const store = new KnowledgeStore(join(root, 'knowledge'));
     store.addSkillSource(libraries);
     const context = await buildKnowledgeContext({ store, scopeId: 'oc_x' });
-    expect(context?.skills?.find((skill) => skill.name === 'triage')).toMatchObject({ source: 'dept', external: true });
-    expect(context?.skills?.find((skill) => skill.name === 'deploy')).not.toHaveProperty('external');
+    const groupOf = (name: string) => context?.skills?.find((group) => group.skills.some((skill) => skill.name === name));
+    expect(groupOf('triage')).toMatchObject({ source: 'dept', external: true });
+    expect(groupOf('deploy')).not.toHaveProperty('external');
   });
 
   it('treats a repository with SKILL.md at its root as one skill', async () => {
@@ -341,8 +342,8 @@ describe('knowledge store with libraries', () => {
 
     const context = await buildKnowledgeContext({ store, scopeId: 'oc_1' });
     expect(context?.skills).toEqual([
-      { name: 'deploy', description: '自己的发布步骤', path: join(store.skillsDir, 'deploy', 'SKILL.md') },
-      expect.objectContaining({ name: 'triage', source: 'team' }),
+      { root: store.skillsDir, skills: [{ name: 'deploy', description: '自己的发布步骤', path: join('deploy', 'SKILL.md') }] },
+      expect.objectContaining({ source: 'team', skills: [expect.objectContaining({ name: 'triage', path: join('triage', 'SKILL.md') })] }),
     ]);
   });
 
@@ -355,8 +356,8 @@ describe('knowledge store with libraries', () => {
     store.addSkillSource(libraries);
 
     const context = await buildKnowledgeContext({ store, scopeId: 'oc_1' });
-    const description = context?.skills?.[0]?.description ?? '';
-    expect(description.length).toBeLessThanOrEqual(240);
+    const description = context?.skills?.[0]?.skills[0]?.description ?? '';
+    expect(description.length).toBeLessThanOrEqual(160);
     expect(description.endsWith('…')).toBe(true);
   });
 });

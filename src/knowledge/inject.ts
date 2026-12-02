@@ -1,6 +1,7 @@
 import type { RequesterRole } from '../agent/types';
 import type { SkillAccessLevel } from '../config/profile-schema';
 import { createHash } from 'node:crypto';
+import { dirname, relative } from 'node:path';
 import type { LibraryEntry, LibraryWriteTarget } from './knowledge-libraries';
 import type { KnowledgeStore, MemoryEntry, SkillSummary } from './store';
 
@@ -15,8 +16,11 @@ export interface KnowledgeContext {
   profileMemory?: string[];
   /** Notes recorded for this chat / topic only (a topic also gets its group's). */
   chatMemory?: string[];
-  /** Index only — the agent reads a skill's body itself when it needs it. */
-  skills?: SkillRef[];
+  /**
+   * Index only — the agent reads a skill's body itself when it needs it. One
+   * group per skills directory, so the long shared prefix is written once.
+   */
+  skills?: SkillGroupRef[];
   /**
    * Index of the subscribed knowledge libraries (a department's shared
    * repository…), one group per library: paths relative to its `root`, and
@@ -45,14 +49,21 @@ export interface BuildKnowledgeContextInput {
   skillAccess?: Readonly<Record<string, SkillAccessLevel>>;
 }
 
-export interface SkillRef {
-  name: string;
-  description: string;
-  path: string;
-  /** Shared library the skill comes from; absent for the profile's own. */
+export interface SkillGroupRef {
+  /** Directory the skills' paths are relative to. */
+  root: string;
+  /** Shared library the group comes from; absent for the profile's own skills. */
   source?: string;
   /** From a third party's library: read-only here, changes go to that repository's maintainers. */
   external?: true;
+  skills: SkillRef[];
+}
+
+export interface SkillRef {
+  name: string;
+  description: string;
+  /** Relative to the group's `root`. */
+  path: string;
 }
 
 export type TruncatedSection = 'profileMemory' | 'chatMemory' | 'skills' | 'libraryKnowledge';
@@ -107,7 +118,7 @@ const MAX_SKILLS = 80;
  * of skills with paragraph-long descriptions. One sentence is enough to decide
  * whether to open the body, and the whole index gets its own budget.
  */
-const MAX_DESCRIPTION_CHARS = 240;
+const MAX_DESCRIPTION_CHARS = 160;
 const SKILL_INDEX_MAX_CHARS = 16_000;
 /**
  * Entries arrive shared first, other bots' notes last, so those are what the
@@ -155,7 +166,7 @@ export async function buildKnowledgeContext(
   const chat = [...group, ...topic];
   const budgeted = applyBudget(profile, chat, input.maxChars ?? DEFAULT_MAX_CHARS);
   const visibleSkills = input.role ? skills.filter((s) => skillVisible(s, input.role!, input.skillAccess)) : skills;
-  const trimmedSkills = budgetSkills(visibleSkills.slice(0, MAX_SKILLS).map(toSkillRef));
+  const skillIndex = budgetSkills(visibleSkills.slice(0, MAX_SKILLS));
   const library = budgetLibraryEntries(entries.filter((entry) => entry.inject !== false));
   const libraryKnowledge = library.groups;
   const libraryWrite = targets.map(toLibraryWriteRef);
@@ -166,7 +177,7 @@ export async function buildKnowledgeContext(
   if (
     budgeted.profile.length === 0 &&
     budgeted.chat.length === 0 &&
-    trimmedSkills.length === 0 &&
+    skillIndex.groups.length === 0 &&
     libraryKnowledge.length === 0 &&
     libraryWrite.length === 0 &&
     libraryWriteOnSkill.length === 0
@@ -177,11 +188,11 @@ export async function buildKnowledgeContext(
   return {
     ...(budgeted.profile.length > 0 ? { profileMemory: budgeted.profile } : {}),
     ...(budgeted.chat.length > 0 ? { chatMemory: budgeted.chat } : {}),
-    ...(trimmedSkills.length > 0 ? { skills: trimmedSkills } : {}),
+    ...(skillIndex.groups.length > 0 ? { skills: skillIndex.groups } : {}),
     ...(libraryKnowledge.length > 0 ? { libraryKnowledge } : {}),
     ...(libraryWrite.length > 0 ? { libraryWrite } : {}),
     ...(libraryWriteOnSkill.length > 0 ? { libraryWriteOnSkill } : {}),
-    ...(truncatedSections(budgeted, visibleSkills.length > trimmedSkills.length, library.truncated)),
+    ...(truncatedSections(budgeted, visibleSkills.length > skillIndex.listed, library.truncated)),
   };
 }
 
@@ -269,31 +280,43 @@ export function skillVisible(
   return ROLE_RANK[role] >= ROLE_RANK[level];
 }
 
-function toSkillRef(skill: SkillSummary): SkillRef {
-  const description =
-    skill.description.length > MAX_DESCRIPTION_CHARS
-      ? `${skill.description.slice(0, MAX_DESCRIPTION_CHARS - 1)}…`
-      : skill.description;
-  return {
-    name: skill.name,
-    description,
-    path: skill.path,
-    ...(skill.source ? { source: skill.source } : {}),
-    ...(skill.external ? { external: true as const } : {}),
-  };
+function shortDescription(description: string): string {
+  return description.length > MAX_DESCRIPTION_CHARS
+    ? `${description.slice(0, MAX_DESCRIPTION_CHARS - 1)}…`
+    : description;
 }
 
-/** Keep skills in order until the index budget runs out (own skills come first). */
-function budgetSkills(skills: SkillRef[]): SkillRef[] {
-  const kept: SkillRef[] = [];
+/**
+ * Keep skills in order until the index budget runs out (own skills come
+ * first), grouped by the directory that holds their folders: `root` and
+ * `source` are written once per group, each skill only its relative path.
+ */
+function budgetSkills(skills: SkillSummary[]): { groups: SkillGroupRef[]; listed: number } {
+  const groups = new Map<string, SkillGroupRef>();
   let used = 0;
+  let listed = 0;
   for (const skill of skills) {
-    const size = skill.name.length + skill.description.length + skill.path.length + (skill.source?.length ?? 0);
+    const root = dirname(dirname(skill.path));
+    const key = `${skill.source ?? ''}\u0000${root}`;
+    const ref: SkillRef = { name: skill.name, description: shortDescription(skill.description), path: relative(root, skill.path) };
+    let group = groups.get(key);
+    const groupCost = group ? 0 : root.length + (skill.source?.length ?? 0);
+    const size = groupCost + ref.name.length + ref.description.length + ref.path.length;
     if (used + size > SKILL_INDEX_MAX_CHARS) break;
-    kept.push(skill);
+    if (!group) {
+      group = {
+        root,
+        ...(skill.source ? { source: skill.source } : {}),
+        ...(skill.external ? { external: true as const } : {}),
+        skills: [],
+      };
+      groups.set(key, group);
+    }
+    group.skills.push(ref);
     used += size;
+    listed += 1;
   }
-  return kept;
+  return { groups: [...groups.values()], listed };
 }
 
 /**
