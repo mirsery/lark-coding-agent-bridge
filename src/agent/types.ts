@@ -110,6 +110,11 @@ export interface AgentRunOptions {
   threadId?: string;
   model?: string;
   /**
+   * Models to fall back to, in order, when `model` is busy or unavailable
+   * (Claude Code's `--fallback-model`). Adapters without the concept ignore it.
+   */
+  fallbackModels?: readonly string[];
+  /**
    * Reasoning effort for adapters whose CLI exposes one (Claude Code's
    * `--effort`, Codex's `model_reasoning_effort`). Adapters without the
    * concept ignore it.

@@ -58,6 +58,8 @@ export interface SubmitRunInput {
   sessionId?: string;
   threadId?: string;
   model?: string;
+  /** See AgentRunOptions.fallbackModels. */
+  fallbackModels?: readonly string[];
   effort?: string;
   images?: readonly string[];
   stopGraceMs?: number;
@@ -202,6 +204,7 @@ export class RunExecutor {
       sessionId: input.sessionId,
       threadId: input.threadId,
       model: input.model,
+      ...(input.fallbackModels?.length ? { fallbackModels: input.fallbackModels } : {}),
       effort: input.effort,
       images: input.images,
       sandbox: input.policy.sandbox,
@@ -654,6 +657,7 @@ function runCompatKey(opts: {
   gated?: boolean;
   cwd?: string;
   model?: string;
+  fallbackModels?: readonly string[];
   effort?: string;
   sandbox?: string;
   permissionMode?: string;
@@ -678,6 +682,7 @@ function runCompatKey(opts: {
     opts.guard ?? null,
     // So does the Read hook (settings file).
     opts.readHook ?? null,
+    opts.fallbackModels?.length ? opts.fallbackModels : null,
   ]);
 }
 

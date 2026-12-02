@@ -14,6 +14,7 @@ import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
 import { commandSessionCatalogIdentity } from '../bot/session-catalog-identity';
 import { lookupMessageThreadId } from '../bot/thread-id';
+import { cardStage, type StagedMessage } from '../session/stage-model';
 
 /** Marker key on a button's value object that flags the cardAction as
  * a callback that should be forwarded back to the agent instead
@@ -237,14 +238,18 @@ function forwardToAgent(
   const {
     [BRIDGE_CALLBACK_MARKER]: _marker,
     bridge_token: _token,
+    bridge_stage: _stage,
     ...agentPayload
   } = payload;
+  // 按阶段切模型: the button names the stage the turn it starts runs in.
+  const stage = cardStage(payload);
   const merged = formValue ? { ...agentPayload, form_value: formValue } : agentPayload;
   log.info('cardAction', 'forward-agent', {
     scope,
     payload: JSON.stringify(merged).slice(0, 200),
+    ...(stage ? { stage } : {}),
   });
-  const synthetic: NormalizedMessage = {
+  const synthetic: NormalizedMessage & StagedMessage = {
     messageId: deps.evt.messageId,
     chatId: deps.evt.chatId,
     chatType: mode === 'p2p' ? 'p2p' : 'group',
@@ -258,6 +263,7 @@ function forwardToAgent(
     mentionAll: false,
     mentionedBot: false,
     createTime: Date.now(),
+    ...(stage ? { bridgeStage: { name: stage, source: 'card' as const } } : {}),
   };
   deps.pending.push(scope, synthetic);
 }
@@ -303,8 +309,12 @@ function verifyBridgeToken(
  * when the value is anything but a skill name plus a few short identifiers
  * (or also carries a command or bridge-callback fields). */
 function skillClick(payload: Record<string, unknown>): Record<string, string> | undefined {
-  const { [SKILL_CALLBACK_MARKER]: skill, ...fields } = payload;
+  // `bridge_stage` (按阶段切模型) is the bridge's own field: it does not count
+  // against the skill's fields and must be a stage name when present.
+  const { [SKILL_CALLBACK_MARKER]: skill, bridge_stage: stageField, ...fields } = payload;
   if (typeof skill !== 'string' || !SKILL_NAME.test(skill)) return undefined;
+  const stage = cardStage({ bridge_stage: stageField });
+  if (stageField !== undefined && !stage) return undefined;
   if ('cmd' in fields || 'skill' in fields || isSignedBridgeCallback(fields)) return undefined;
   const entries = Object.entries(fields);
   if (entries.length === 0 || entries.length > SKILL_MAX_FIELDS) return undefined;
@@ -315,7 +325,7 @@ function skillClick(payload: Record<string, unknown>): Record<string, string> | 
     }
     click[key] = value;
   }
-  return click;
+  return stage ? { ...click, bridge_stage: stage } : click;
 }
 
 /** The form values of a skill card, or null when any of them is free text,

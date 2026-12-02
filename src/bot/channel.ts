@@ -109,6 +109,7 @@ import {
   effortRequest,
   stripEffortMarker,
 } from '../session/effort-marker';
+import { pickTurnStage, stageRequest, stageSpec, type StagedMessage, type StageState } from '../session/stage-model';
 import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
 import { ActiveRuns, type RunHandle } from './active-runs';
@@ -554,6 +555,9 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // 自动切档: per scope, the level the last answer asked for and the level the
   // last turn ran at. In-memory only: losing it falls back to the default.
   const autoEfforts = new Map<string, AutoEffortState>();
+  // 按阶段切模型: per scope, the stage the last answer asked for and the one
+  // the last turn ran in. In-memory only: losing it falls back to the profile model.
+  const stageStates = new Map<string, StageState>();
   const cotClient = new CotClient({
     tenant: cfg.accounts.app.tenant,
     appId: cfg.accounts.app.id,
@@ -681,6 +685,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           activePolicyFingerprints,
           lastRunModelByScope,
           autoEfforts,
+          stageStates,
           agentHandoff,
           profileDir: deps.appPaths?.profileDir,
           pendingRotations,
@@ -1017,6 +1022,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       activePolicyFingerprints.delete(scope);
       lastRunModelByScope.delete(scope);
       autoEfforts.delete(scope);
+      stageStates.delete(scope);
     },
   });
   await topicSessionRetention.sweep();
@@ -1690,6 +1696,7 @@ interface RunBatchDeps {
   activePolicyFingerprints: Map<string, string>;
   lastRunModelByScope: Map<string, string>;
   autoEfforts: Map<string, AutoEffortState>;
+  stageStates: Map<string, StageState>;
   agentHandoff?: AgentHandoffStore;
   profileDir?: string;
   pendingRotations: PendingRotationStore;
@@ -1722,6 +1729,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     activePolicyFingerprints,
     lastRunModelByScope,
     autoEfforts,
+    stageStates,
     agentHandoff,
     pendingRotations,
     contextCursors,
@@ -1861,7 +1869,19 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // changed. `requestedModel` (the `--model` value, or undefined for default)
   // is reused below to log requested-vs-actual against the init event.
   const agentKind = controls.profileConfig.agentKind;
-  const modelPref = controls.profileConfig.preferences.model;
+  // 按阶段切模型: a stage named by the messages (card click, kickoff, command)
+  // or by the last answer runs this turn on its own model.
+  const prevStage = stageStates.get(scope);
+  const stage = pickTurnStage({
+    prefs: controls.profileConfig.preferences,
+    agentKind,
+    messages: batch,
+    state: prevStage,
+    backgroundWork: executor.hasBackgroundWork(scope),
+    resumed: batch.some((m) => m.rawContentType === AUTO_RESUME_CONTENT_TYPE),
+  });
+  if (stage) log.info('session', 'stage', { scope, stage: stage.name, source: stage.source, model: stage.model });
+  const modelPref = stage?.model ?? controls.profileConfig.preferences.model;
   const modelSelection = normalizeModelSelection(agentKind, modelPref);
   const requestedModel = resolveModelArg(agentKind, modelPref);
   const prevModel = lastRunModelByScope.get(scope);
@@ -1893,7 +1913,11 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     ...(restrictedChat ? [restrictedChatInstruction(restrictedChat)] : []),
     ...(modelSwitched
       ? [
-          `用户刚把本会话使用的模型切换为「${modelLabel(agentKind, modelPref)}」。` +
+          (stage
+            ? `本轮进入「${stage.name}」阶段，模型切换为「${modelLabel(agentKind, modelPref)}」。`
+            : prevStage?.ran
+              ? `本轮回到默认模型「${modelLabel(agentKind, modelPref)}」。`
+              : `用户刚把本会话使用的模型切换为「${modelLabel(agentKind, modelPref)}」。`) +
             '之前的对话里可能提到别的模型,请以当前模型为准;若被问到你用的是什么模型,据此回答。',
         ]
       : []),
@@ -2115,6 +2139,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     ...(restrictedCwd ? { cwd: restrictedCwd } : {}),
     ...(lightTurn ? { lightTurn } : {}),
     ...(autoEffort ? { autoEffort } : {}),
+    ...(stage ? { stage } : {}),
     ...(readHook ? { readHook } : {}),
     ...(knowledgeSwap ? { knowledge: knowledgeSwap } : {}),
     ...(handoff ? {
@@ -2176,6 +2201,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // The asked-for level is spent; what this turn ran at is kept for a turn
   // that arrives while its background work is still running.
   if (autoEffortOn) autoEfforts.set(scope, flow.effortSource === 'auto' && flow.effort ? { ran: flow.effort } : {});
+  // Likewise the stage: spent, but kept as the one this turn ran in.
+  if (stage) stageStates.set(scope, { ran: stage.name });
+  else stageStates.delete(scope);
   // A reused app-server/Claude process need not emit another system event, so
   // touch the existing resume pointers on every accepted turn.
   const acceptedAt = Date.now();
@@ -2339,6 +2367,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       title: channel.botIdentity?.name ?? controls.profile,
       agent: capability.agentId,
       model: modelLabel(agentKind, modelPref),
+      ...(stage ? { stage: stage.name } : {}),
       ...(flow.effort ? { effort: flow.effort } : {}),
       ...(flow.effortSource ? { effortSource: flow.effortSource } : {}),
       provider: capability.descriptor.provider,
@@ -2848,6 +2877,13 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         ownerRun,
       });
     }
+    if (runTerminal === 'done') {
+      const next = stageRequest(answerTextOf(lastRawState));
+      if (next && stageSpec(controls.profileConfig.preferences, agentKind, next)) {
+        stageStates.set(scope, { ...stageStates.get(scope), next });
+        log.info('session', 'stage-request', { scope, stage: next });
+      }
+    }
     if (autoEffortOn && runTerminal === 'done') {
       const next = effortRequest(answerTextOf(lastRawState), effortLevels);
       if (next) {
@@ -3032,7 +3068,9 @@ const AUTO_RESUME_CONTENT_TYPE = 'auto_resume';
 
 /** The message a kickoff stands in for: its sender writing the prompt there. */
 function kickoffMessage(kickoff: Kickoff): NormalizedMessage {
+  const staged: StagedMessage = kickoff.stage ? { bridgeStage: { name: kickoff.stage, source: 'kickoff' } } : {};
   return {
+    ...staged,
     messageId: kickoff.originMessageId,
     chatId: kickoff.chatId,
     chatType: kickoff.chatType,

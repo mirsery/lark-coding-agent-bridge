@@ -28,6 +28,8 @@ export interface RunCardMeta {
   title: string;
   agent?: string;
   model?: string;
+  /** The stage that picked `model` (按阶段切模型), e.g. `plan`. */
+  stage?: string;
   /** Reasoning effort, omitted when the profile leaves it at the CLI default. */
   effort?: string;
   /** Why `effort` differs from the preference: a light command, `/effort`, a job's own level, the agent's pick. */
@@ -149,6 +151,7 @@ const EFFORT_SOURCE_LABELS: Record<EffortSource, string> = {
   light: '面板',
   session: '会话',
   job: '任务',
+  stage: '阶段',
   auto: '自动',
 };
 
@@ -157,7 +160,7 @@ function byline(meta: RunCardMeta | undefined): object[] {
   if (!meta) return [];
   const parts = [
     meta.agent ? `Agent: ${meta.agent}` : undefined,
-    meta.model ? `Model: ${meta.model}` : undefined,
+    meta.model ? `Model: ${meta.model}${meta.stage ? `（阶段 ${meta.stage}）` : ''}` : undefined,
     meta.effort ? `Effort: ${meta.effort}${meta.effortSource ? `（${EFFORT_SOURCE_LABELS[meta.effortSource]}）` : ''}` : undefined,
     meta.provider ? `Provider: ${meta.provider}` : undefined,
     meta.sponsor ? `Sponsor: ${meta.sponsor}` : undefined,

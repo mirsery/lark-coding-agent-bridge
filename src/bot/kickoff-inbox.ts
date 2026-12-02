@@ -1,6 +1,7 @@
 import { readdir, readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { log } from '../core/logger';
+import { isStageName } from '../session/stage-model';
 
 /**
  * A task to start in a conversation without waiting for anyone to write in
@@ -11,7 +12,8 @@ import { log } from '../core/logger';
  *
  * ```json
  * { "chatId": "oc_…", "chatType": "p2p", "threadId": "omt_…",
- *   "senderId": "ou_…", "originMessageId": "om_…", "prompt": "…" }
+ *   "senderId": "ou_…", "originMessageId": "om_…", "prompt": "…",
+ *   "stage": "build" }
  * ```
  *
  * Writers put it there atomically (write `<name>.tmp`, then rename to
@@ -29,6 +31,8 @@ export interface Kickoff {
   /** The message the run's reply goes under. */
   originMessageId: string;
   prompt: string;
+  /** 按阶段切模型: the stage the run goes in (a `preferences.stages` name). */
+  stage?: string;
 }
 
 /** Longest prompt a kickoff may carry; anything longer is a mistake, not a task. */
@@ -94,6 +98,7 @@ export class KickoffInbox {
           chatId: kickoff.chatId,
           threadId: kickoff.threadId,
           originMessageId: kickoff.originMessageId,
+          ...(kickoff.stage ? { stage: kickoff.stage } : {}),
         });
         await this.opts.fire(kickoff).catch((err: unknown) => log.warn('kickoff', 'fire-failed', { file: name, err: String(err) }));
         fired += 1;
@@ -127,6 +132,7 @@ export function parseKickoff(text: string): Kickoff | undefined {
   if (!prompt || prompt.length > MAX_KICKOFF_PROMPT) return undefined;
   const threadId = str(r.threadId);
   const senderName = str(r.senderName);
+  const stage = isStageName(r.stage) ? r.stage : undefined;
   return {
     chatId,
     chatType: r.chatType === 'p2p' ? 'p2p' : 'group',
@@ -135,6 +141,7 @@ export function parseKickoff(text: string): Kickoff | undefined {
     ...(senderName ? { senderName } : {}),
     originMessageId,
     prompt,
+    ...(stage ? { stage } : {}),
   };
 }
 

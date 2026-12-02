@@ -31,6 +31,12 @@ const topic = {
 };
 
 describe('parseKickoff', () => {
+  it('carries a stage name and drops one that is not a name', () => {
+    expect(parseKickoff(JSON.stringify({ ...topic, stage: 'build' }))).toEqual({ ...topic, stage: 'build' });
+    expect(parseKickoff(JSON.stringify({ ...topic, stage: 'a b' }))).toEqual(topic);
+    expect(parseKickoff(JSON.stringify({ ...topic, stage: 7 }))).toEqual(topic);
+  });
+
   it('reads a complete kickoff, trimming text fields', () => {
     expect(parseKickoff(JSON.stringify({ ...topic, prompt: '  开始  ', senderName: ' 王仕龙 ' }))).toEqual({
       ...topic,

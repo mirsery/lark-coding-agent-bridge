@@ -105,6 +105,38 @@ describe('signed card callback dispatch', () => {
     expect(queued[0]?.senderId).toBe('ou_clicker');
   });
 
+  it('turns a button bridge_stage into the queued message stage instead of agent payload', async () => {
+    const h = await createHarness();
+
+    await h.dispatch(
+      {
+        __skill_cb: 'antelope:jira-dev',
+        action: 'confirm',
+        key: 'ANTELOPE-1',
+        a: '1',
+        b: '2',
+        c: '3',
+        d: '4',
+        bridge_stage: 'build',
+      },
+      undefined,
+      'ou_clicker',
+    );
+
+    const queued = h.pending.cancel('oc_group');
+    expect(queued).toHaveLength(1);
+    expect(queued[0]?.content).toBe('[card-click] {"skill":"antelope:jira-dev","action":"confirm","key":"ANTELOPE-1","a":"1","b":"2","c":"3","d":"4"}');
+    expect((queued[0] as { bridgeStage?: unknown }).bridgeStage).toEqual({ name: 'build', source: 'card' });
+  });
+
+  it('drops a skill click whose bridge_stage is not a stage name', async () => {
+    const h = await createHarness();
+
+    await h.dispatch({ __skill_cb: 'antelope:jira-dev', action: 'confirm', bridge_stage: 'rm -rf' }, undefined, 'ou_clicker');
+
+    expect(h.pending.cancel('oc_group')).toHaveLength(0);
+  });
+
   it('forwards the form values of a skill card when they are only checkboxes and identifiers', async () => {
     const h = await createHarness();
 

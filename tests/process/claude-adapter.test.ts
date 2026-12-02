@@ -142,6 +142,25 @@ describe('ClaudeAdapter process contract', () => {
     expect(record.argv[8]).toBe('bypassPermissions');
   });
 
+  it('passes a stage fallback chain right after the model', async () => {
+    const fake = await createFakeClaude({
+      lines: [{ type: 'result', session_id: 'sess-staged' }],
+    });
+    cleanup.push(fake.dir);
+
+    const run = new ClaudeAdapter({ binary: fake.path }).run({
+      runId: 'run-staged',
+      prompt: 'plan',
+      cwd: fake.dir,
+      model: 'fable[1m]',
+      fallbackModels: ['opus[1m]', 'sonnet[1m]'],
+    });
+    await collect(run.events);
+    const record = await readRecord(fake.recordPath);
+
+    expect(record.argv.slice(-4)).toEqual(['--model', 'fable[1m]', '--fallback-model', 'opus[1m],sonnet[1m]']);
+  });
+
   it('includes stderr when the process exits non-zero', async () => {
     const fake = await createFakeClaude({
       lines: [{ type: 'assistant', message: { content: [{ type: 'text', text: 'before failure' }] } }],

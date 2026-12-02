@@ -143,6 +143,7 @@ export class ClaudeAdapter implements AgentAdapter {
     if (settingsFile) args.push('--settings', settingsFile.path);
     if (opts.sessionId) args.push('--resume', opts.sessionId);
     if (opts.model) args.push('--model', opts.model);
+    if (opts.model && opts.fallbackModels?.length) args.push('--fallback-model', opts.fallbackModels.join(','));
     if (opts.effort) args.push('--effort', opts.effort);
 
     // Read before spawn: the session total Claude is about to restore.
@@ -168,6 +169,7 @@ export class ClaudeAdapter implements AgentAdapter {
       hasSession: Boolean(opts.sessionId),
       promptChars: opts.prompt.length,
       model: opts.model,
+      ...(opts.fallbackModels?.length ? { fallbackModels: opts.fallbackModels.join(',') } : {}),
       effort: opts.effort,
       ...(account ? { account: account.id } : {}),
     });

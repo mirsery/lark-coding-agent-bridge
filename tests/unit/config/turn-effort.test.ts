@@ -77,3 +77,19 @@ describe('pickTurnEffort — 自动切档', () => {
     ).toEqual({ level: 'medium', source: 'session' });
   });
 });
+
+describe('pickTurnEffort with a stage', () => {
+  it('runs at the stage level over the agent pick and the preference', () => {
+    expect(pickTurnEffort({ prefs: { effort: 'low' }, chatId: 'oc_1', stage: 'high', auto: 'max' })).toEqual({
+      level: 'high',
+      source: 'stage',
+    });
+  });
+
+  it('yields to a light turn and to /effort or a job level', () => {
+    expect(pickTurnEffort({ prefs: {}, chatId: 'oc_1', stage: 'high', light: true })).toEqual({ level: 'low', source: 'light' });
+    expect(
+      pickTurnEffort({ prefs: {}, chatId: 'oc_1', stage: 'high', override: { level: 'max', source: 'session' } }),
+    ).toEqual({ level: 'max', source: 'session' });
+  });
+});

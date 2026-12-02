@@ -22,6 +22,7 @@ import { sessionHasKnowledge, type AgentSessionProbe } from '../agent/session-pr
 import { log } from '../core/logger';
 import { findLedger } from './task-ledger';
 import { type EffortLevel, type EffortSource, pickTurnEffort, type SmartSessionSettings } from '../config/schema';
+import type { TurnStage } from '../session/stage-model';
 import type { SessionCatalog } from '../session/catalog';
 import {
   decideRotation,
@@ -69,6 +70,8 @@ export interface StartRunFlowInput {
    * starts a fresh one (`/new`, `/cd`, 会话智能压缩).
    */
   autoEffort?: EffortLevel;
+  /** 按阶段切模型: the stage this turn runs in — its model replaces the profile's. */
+  stage?: TurnStage;
   /** 会话智能压缩: see AgentRunOptions.compactWindowTokens. */
   compactWindowTokens?: number;
   /**
@@ -246,6 +249,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
     chatId: input.scope.chatId,
     light: input.lightTurn,
     ...(input.autoEffort && resumeFrom ? { auto: input.autoEffort } : {}),
+    ...(input.stage?.effort ? { stage: input.stage.effort } : {}),
     ...(input.jobEffort
       ? { override: { level: input.jobEffort, source: 'job' as const } }
       : sessionEffort
@@ -264,10 +268,11 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
       policy: runPolicy,
       sessionId,
       threadId,
-      model: resolveModelArg(
+      model: input.stage?.model ?? resolveModelArg(
         input.profileConfig.agentKind,
         input.profileConfig.preferences.model,
       ),
+      ...(input.stage?.fallbackModels?.length ? { fallbackModels: input.stage.fallbackModels } : {}),
       effort,
       images:
         descriptor.imageArgs

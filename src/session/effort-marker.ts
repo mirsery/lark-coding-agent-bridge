@@ -20,8 +20,14 @@ export interface AutoEffortState {
 
 /** The marker on a line of its own, anywhere — it may sit before or after `[[NEW_SESSION…]]`. */
 const MARKER_LINE = /^[ \t]*\[\[EFFORT[:：][ \t]*([A-Za-z]+)[ \t]*\]\][ \t]*(?:\r?\n|$)/gm;
-/** A marker still arriving at the end of a stream: `[[E`, `[[EFFORT: xh`… */
-const TRAILING_PARTIAL = /\s*\[\[(?:E(?:F(?:F(?:O(?:R(?:T(?:[:：][^\]\n]*)?)?)?)?)?)?)?$/;
+/**
+ * Lines the bridge strips from what the user sees: this marker and
+ * 按阶段切模型's `[[STAGE: …]]` (stage-model.ts).
+ */
+const HIDDEN_LINE = /^[ \t]*\[\[(?:EFFORT|STAGE)[:：][ \t]*[A-Za-z][\w-]*[ \t]*\]\][ \t]*(?:\r?\n|$)/gm;
+/** A marker still arriving at the end of a stream: `[[E`, `[[EFFORT: xh`, `[[STA`… */
+const TRAILING_PARTIAL =
+  /\s*\[\[(?:E(?:F(?:F(?:O(?:R(?:T(?:[:：][^\]\n]*)?)?)?)?)?)?|S(?:T(?:A(?:G(?:E(?:[:：][^\]\n]*)?)?)?)?)?)?$/;
 
 /**
  * The level the agent asked for in `text` (the last marker wins), if it is
@@ -34,9 +40,9 @@ export function effortRequest(text: string | undefined, levels: readonly EffortL
   return levels.includes(level as EffortLevel) ? (level as EffortLevel) : undefined;
 }
 
-/** `text` without effort markers — complete, or still streaming in when `streaming`. */
+/** `text` without effort / stage markers — complete, or still streaming in when `streaming`. */
 export function stripEffortMarker(text: string, streaming = false): string {
-  const done = text.replace(MARKER_LINE, '');
+  const done = text.replace(HIDDEN_LINE, '');
   const stripped = done !== text ? done.trimEnd() : text;
   if (!streaming) return stripped;
   const m = TRAILING_PARTIAL.exec(stripped);

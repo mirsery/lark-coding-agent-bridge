@@ -164,6 +164,18 @@ export interface AppPreferences {
    */
   autoEffort?: boolean;
   /**
+   * 按阶段切模型: named stages of a multi-turn workflow, each with its own
+   * model (and optionally effort / fallback models), e.g.
+   * `{ "plan": { "model": "fable[1m]", "effort": "high", "fallbackModels": ["opus[1m]"] } }`.
+   * A turn enters a stage through a card button's `bridge_stage`, a kickoff's
+   * `stage`, {@link stageCommands} or the agent's `[[STAGE: <name>]]` marker
+   * (see session/stage-model.ts); one turn only. Stages whose model the
+   * profile's agent cannot run are ignored. Hand-edited only. Default none.
+   */
+  stages?: Record<string, import('../session/stage-model').StageSpec>;
+  /** First word of a message → a {@link stages} name, e.g. `{ "/jira-dev": "plan" }`. */
+  stageCommands?: Record<string, string>;
+  /**
    * Whether to send a separate Lark COT process message before the final
    * answer. `brief` mirrors the lightweight tool/progress visibility from
    * the legacy tool display; `detailed` also includes tool args/output.
@@ -553,7 +565,7 @@ export function effortPrefForChat(
 export const DEFAULT_LIGHT_EFFORT_COMMANDS: readonly string[] = ['/show-status', '/show-tasks', '/show-cron'];
 
 /** Where a turn's effort came from, when it is not the chat / profile preference. */
-export type EffortSource = 'light' | 'session' | 'job' | 'auto';
+export type EffortSource = 'light' | 'session' | 'job' | 'stage' | 'auto';
 
 /** True when every message is one of the {@link AppPreferences.lightEffortCommands}. */
 export function isLightEffortTurn(
@@ -574,20 +586,24 @@ export function isAutoEffortEnabled(prefs: Pick<AppPreferences, 'autoEffort'> | 
 /**
  * The effort one turn asks for, before the per-agent gating of
  * `resolveEffortArg`: a light turn runs at `low`; otherwise the override
- * (`/effort` for a conversation, a job's own level) wins, then the level the
- * agent asked for (自动切档), then the chat / profile preference.
+ * (`/effort` for a conversation, a job's own level) wins, then the turn's
+ * stage (按阶段切模型), then the level the agent asked for (自动切档), then the
+ * chat / profile preference.
  */
 export function pickTurnEffort(input: {
   prefs: Pick<AppPreferences, 'effort' | 'chatEffort'> | undefined;
   chatId: string | undefined;
   light?: boolean;
   override?: { level: EffortLevel; source: 'session' | 'job' };
+  /** The level of the stage the turn runs in (按阶段切模型). */
+  stage?: EffortLevel;
   auto?: EffortLevel;
 }): { level: EffortLevel | undefined; source?: EffortSource } {
   if (input.light) return { level: 'low', source: 'light' };
   if (input.override && ALL_EFFORT_LEVELS.includes(input.override.level)) {
     return { level: input.override.level, source: input.override.source };
   }
+  if (input.stage && ALL_EFFORT_LEVELS.includes(input.stage)) return { level: input.stage, source: 'stage' };
   const pref = effortPrefForChat(input.prefs, input.chatId);
   if (input.auto && input.auto !== pref && ALL_EFFORT_LEVELS.includes(input.auto)) {
     return { level: input.auto, source: 'auto' };
