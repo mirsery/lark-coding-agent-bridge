@@ -250,9 +250,9 @@ async function commitMergeAttributes(store: KnowledgeStore): Promise<void> {
   if (!add.ok) return;
   const staged = await git(store.dir, ['diff', '--cached', '--name-only', '--', '.gitattributes']);
   if (!staged.ok || !staged.stdout.trim()) return;
-  await ensureIdentity(store);
+  const identity = await ensureIdentity(store);
   // `--` + path: only this file, whatever else happens to be staged.
-  await git(store.dir, ['commit', '-m', 'knowledge: union merge for memory files', '--', '.gitattributes']);
+  await git(store.dir, [...identity, 'commit', '-m', 'knowledge: union merge for memory files', '--', '.gitattributes']);
 }
 
 /** Stage and commit everything; returns the number of files in the commit. */
@@ -263,18 +263,32 @@ async function commitAll(store: KnowledgeStore, message: string): Promise<number
   const count = staged.ok ? staged.stdout.split('\n').filter(Boolean).length : 0;
   if (count === 0) return 0;
 
-  await ensureIdentity(store);
-  const commit = await git(store.dir, ['commit', '-m', message]);
+  const identity = await ensureIdentity(store);
+  const commit = await git(store.dir, [...identity, 'commit', '-m', message]);
   return commit.ok ? count : 0;
 }
 
+const BRIDGE_NAME = 'lark-channel-bridge';
+const BRIDGE_EMAIL = 'bridge@localhost';
+
 /**
- * A knowledge repo is bridge-owned; identity is set locally so it works on a
- * machine with no global git identity at all.
+ * `-c` arguments for a commit: the host's own git identity when it has one,
+ * the bridge identity only on a machine with none. Nothing is written to the
+ * repository config, so a person's commits in the same repository keep their
+ * name. Older versions wrote the bridge identity into `.git/config`; that
+ * exact pair is removed here so it stops shadowing the global identity.
  */
-async function ensureIdentity(store: KnowledgeStore): Promise<void> {
-  await git(store.dir, ['config', 'user.name', 'lark-channel-bridge']);
-  await git(store.dir, ['config', 'user.email', 'bridge@localhost']);
+async function ensureIdentity(store: KnowledgeStore): Promise<string[]> {
+  const localName = await git(store.dir, ['config', '--local', 'user.name']);
+  const localEmail = await git(store.dir, ['config', '--local', 'user.email']);
+  if (localName.ok && localName.stdout.trim() === BRIDGE_NAME
+    && localEmail.ok && localEmail.stdout.trim() === BRIDGE_EMAIL) {
+    await git(store.dir, ['config', '--local', '--unset', 'user.name']);
+    await git(store.dir, ['config', '--local', '--unset', 'user.email']);
+  }
+  const named = (await git(store.dir, ['config', 'user.name'])).ok
+    && (await git(store.dir, ['config', 'user.email'])).ok;
+  return named ? [] : ['-c', `user.name=${BRIDGE_NAME}`, '-c', `user.email=${BRIDGE_EMAIL}`];
 }
 
 /**
