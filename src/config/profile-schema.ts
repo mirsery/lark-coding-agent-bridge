@@ -94,6 +94,8 @@ export interface GuestSandbox {
   tools?: BrokerTool[];
   /** More paths (`~` allowed) readable inside the sandbox, e.g. toolchains under home. */
   allowRead?: string[];
+  /** Only these chat_ids (a staged rollout); omitted means every chat. */
+  chats?: string[];
 }
 
 /** One tool the broker runs for guest runs (`access.guestSandbox.tools`). */
@@ -734,12 +736,14 @@ export function normalizeGuestSandbox(input: unknown): GuestSandbox | undefined 
     });
   }
   const allowRead = stringArray(raw.allowRead);
+  const chats = stringArray(raw.chats);
   const enabled = raw.enabled === true;
   if (!enabled && tools.length === 0 && allowRead.length === 0) return undefined;
   return {
     enabled,
     ...(tools.length > 0 ? { tools } : {}),
     ...(allowRead.length > 0 ? { allowRead } : {}),
+    ...(chats.length > 0 ? { chats } : {}),
   };
 }
 

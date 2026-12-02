@@ -1949,6 +1949,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     !ownerRun &&
     agentDescriptor(agentKind).guestOsSandbox === true &&
     guestSandboxConfig?.enabled === true &&
+    (!guestSandboxConfig.chats || guestSandboxConfig.chats.includes(chatId)) &&
     Boolean(controls.toolBroker);
   const runInstructions = sandboxRun
     ? [

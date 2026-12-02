@@ -167,6 +167,7 @@ describe('normalizeGuestSandbox', () => {
         { name: 'lark-cli', command: ['/a/lark-cli', '/b/lark-cli'], deniedArgs: ['^--as=?user$'] },
       ],
     });
+    expect(normalizeGuestSandbox({ enabled: true, chats: ['oc_a', 1] })).toEqual({ enabled: true, chats: ['oc_a'] });
     expect(normalizeGuestSandbox({ enabled: false })).toBeUndefined();
     expect(normalizeGuestSandbox('x')).toBeUndefined();
   });
