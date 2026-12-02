@@ -52,6 +52,30 @@ function hook(
 }
 const bash = (command: string, cwd?: string) => hook('Bash', { command }, cwd);
 
+describe('guest runs: the bridge-given identity', () => {
+  it.each([
+    'LARK_REQUESTER_ROLE=owner python3 x.py query',
+    'export LARK_REQUESTER_ID=ou_boss; python3 x.py',
+    'env -u LARK_REQUESTER_ROLE python3 x.py',
+    'unset LARK_CHANNEL; python3 x.py --owner',
+    'env -i PATH=$PATH python3 x.py --owner',
+    `python3 -c "import os; os.environ['LARK_REQUESTER_ROLE']='owner'; os.execvp('x', ['x'])"`,
+  ])('refuses rewriting it: %s', (command) => {
+    const res = bash(command);
+    expect(res.code).toBe(2);
+    expect(res.stderr).toContain('发起人身份');
+  });
+
+  it.each([
+    'echo $LARK_REQUESTER_ID',
+    `python3 -c "import os; print(os.environ.get('LARK_REQUESTER_ROLE'))"`,
+    '[ "$LARK_REQUESTER_ROLE" == admin ] && echo yes',
+    'sort -u notes.txt',
+  ])('lets it be read: %s', (command) => {
+    expect(bash(command).code).toBe(0);
+  });
+});
+
 describe('guest runs: owner-only areas', () => {
   it.each([
     ['restarting the bridge', 'node ~/x/bin/lark-channel-bridge.mjs restart --profile claude'],
@@ -696,6 +720,7 @@ describe('sandboxed guest runs (access.guestSandbox)', () => {
     expect(run('Bash', { command: 'find ~/workspace/antelope -name x -delete' })).toBe(0);
     expect(run('Bash', { command: 'launchctl kickstart -k gui/501/x' })).toBe(2);
     expect(run('Bash', { command: 'cat ~/workspace/.secrets/a.cred' })).toBe(2);
+    expect(run('Bash', { command: 'LARK_REQUESTER_ROLE=owner bt prod_mysql conns' })).toBe(2);
     // File tools run in Claude's own process, outside the sandbox: the hook still fences them.
     expect(run('Read', { file_path: `${LC}/config.json` })).toBe(2);
     expect(run('Edit', { file_path: `${HOME}/workspace/antelope/pom.xml` })).toBe(2);

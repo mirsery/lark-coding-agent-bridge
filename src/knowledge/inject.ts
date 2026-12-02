@@ -1,3 +1,5 @@
+import type { RequesterRole } from '../agent/types';
+import type { SkillAccessLevel } from '../config/profile-schema';
 import { createHash } from 'node:crypto';
 import type { LibraryEntry, LibraryWriteTarget } from './knowledge-libraries';
 import type { KnowledgeStore, MemoryEntry, SkillSummary } from './store';
@@ -34,6 +36,13 @@ export interface BuildKnowledgeContextInput {
   scopeId: string;
   /** Character budget for the memory notes. Skills are just an index. */
   maxChars?: number;
+  /**
+   * The run's role. Skills whose access level is above it are left out of
+   * the index; omitted means everything is listed (the owner's runs, jobs).
+   */
+  role?: RequesterRole;
+  /** `access.skillAccess`: per-skill overrides of the frontmatter level. */
+  skillAccess?: Readonly<Record<string, SkillAccessLevel>>;
 }
 
 export interface SkillRef {
@@ -145,7 +154,8 @@ export async function buildKnowledgeContext(
 
   const chat = [...group, ...topic];
   const budgeted = applyBudget(profile, chat, input.maxChars ?? DEFAULT_MAX_CHARS);
-  const trimmedSkills = budgetSkills(skills.slice(0, MAX_SKILLS).map(toSkillRef));
+  const visibleSkills = input.role ? skills.filter((s) => skillVisible(s, input.role!, input.skillAccess)) : skills;
+  const trimmedSkills = budgetSkills(visibleSkills.slice(0, MAX_SKILLS).map(toSkillRef));
   const library = budgetLibraryEntries(entries.filter((entry) => entry.inject !== false));
   const libraryKnowledge = library.groups;
   const libraryWrite = targets.map(toLibraryWriteRef);
@@ -171,7 +181,7 @@ export async function buildKnowledgeContext(
     ...(libraryKnowledge.length > 0 ? { libraryKnowledge } : {}),
     ...(libraryWrite.length > 0 ? { libraryWrite } : {}),
     ...(libraryWriteOnSkill.length > 0 ? { libraryWriteOnSkill } : {}),
-    ...(truncatedSections(budgeted, skills.length > trimmedSkills.length, library.truncated)),
+    ...(truncatedSections(budgeted, visibleSkills.length > trimmedSkills.length, library.truncated)),
   };
 }
 
@@ -245,6 +255,18 @@ function budgetLibraryEntries(entries: LibraryEntry[]): { groups: LibraryGroupRe
     used += size;
   }
   return { groups: [...groups.values()], truncated };
+}
+
+const ROLE_RANK: Record<RequesterRole, number> = { guest: 0, admin: 1, owner: 2 };
+
+/** A skill shows to runs whose role is at least its level (config override first, then its frontmatter). */
+export function skillVisible(
+  skill: Pick<SkillSummary, 'name' | 'access'>,
+  role: RequesterRole,
+  overrides?: Readonly<Record<string, SkillAccessLevel>>,
+): boolean {
+  const level = overrides?.[skill.name] ?? skill.access ?? 'guest';
+  return ROLE_RANK[role] >= ROLE_RANK[level];
 }
 
 function toSkillRef(skill: SkillSummary): SkillRef {

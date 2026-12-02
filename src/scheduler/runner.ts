@@ -1,5 +1,6 @@
 import type { LarkChannel } from '@larksuite/channel';
 import { agentAccountName } from '../agent/account';
+import type { RequesterRole } from '../agent/types';
 import { agentCapability } from '../agent/capability';
 import { agentDescriptor } from '../agent/registry';
 import { modelLabel, resolveEffortArg } from '../agent/models';
@@ -16,7 +17,7 @@ import { armSkillReadHook } from '../knowledge/knowledge-libraries';
 import type { Controls } from '../commands';
 import { getMessageReplyMode, getRunIdleTimeoutMs, getShowToolCalls, pickTurnEffort } from '../config/schema';
 import { log } from '../core/logger';
-import { canUseDm, canUseGroup, isCreator } from '../policy/access';
+import { canRunAdminCommand, canUseDm, canUseGroup, isCreator } from '../policy/access';
 import type { RunExecutor } from '../runtime/run-executor';
 import type { RunRegistry } from '../runtime/run-registry';
 import type { SessionCatalog } from '../session/catalog';
@@ -123,6 +124,8 @@ export async function runScheduledJob(
     executor: deps.executor,
     now: Date.now(),
     ...(readHook ? { readHook } : {}),
+    // A job runs on its creator's authority, as their chat turns do.
+    requester: { role: jobRole(deps.controls, job), ids: [job.creatorId], chatId: job.chatId },
     ...(job.effort ? { jobEffort: job.effort } : {}),
     observability: {
       profile: deps.controls.profile,
@@ -338,6 +341,12 @@ export function formatTime(epochMs: number): string {
  * scheduled run has no conversation to pick context up from, so without this it
  * would be the one place the bot forgets everything it was taught.
  */
+/** A job runs on its creator's authority, as their chat turns do. */
+function jobRole(controls: Controls, job: ScheduledJob): RequesterRole {
+  if (isCreator(controls, job.creatorId)) return 'owner';
+  return canRunAdminCommand(controls.profileConfig, controls, job.creatorId).ok ? 'admin' : 'guest';
+}
+
 async function buildJobPrompt(
   deps: JobRunnerDeps,
   job: ScheduledJob,
@@ -350,7 +359,12 @@ async function buildJobPrompt(
   // the bot, which is where it was created.
   const originScope = jobOriginScope(job);
   const built = store
-    ? await buildKnowledgeContext({ store, scopeId: originScope }).catch(() => undefined)
+    ? await buildKnowledgeContext({
+        store,
+        scopeId: originScope,
+        role: jobRole(deps.controls, job),
+        ...(deps.controls.profileConfig.access.skillAccess ? { skillAccess: deps.controls.profileConfig.access.skillAccess } : {}),
+      }).catch(() => undefined)
     : undefined;
   const knowledge = skillHook ? built : withoutSkillWrite(built);
   return [

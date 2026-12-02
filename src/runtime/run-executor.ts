@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { AgentAdapter, AgentEvent, AgentRun, RunApprovals } from '../agent/types';
+import type { AgentAdapter, AgentEvent, AgentRun, RunApprovals, RunRequester } from '../agent/types';
 import { ActiveRuns, type RunHandle } from '../bot/active-runs';
 import { ProcessPool } from '../bot/process-pool';
 import type { RunPolicyAllow } from '../policy/run-policy';
@@ -64,6 +64,8 @@ export interface SubmitRunInput {
   images?: readonly string[];
   stopGraceMs?: number;
   guard?: RunGuard;
+  /** See AgentRunOptions.requester. */
+  requester?: RunRequester;
   /** See AgentRunOptions.readHook. */
   readHook?: string;
   /** See AgentRunOptions.compactWindowTokens. */
@@ -211,6 +213,7 @@ export class RunExecutor {
       permissionMode: input.policy.permissionMode,
       stopGraceMs: input.stopGraceMs,
       ...(input.guard ? { guard: input.guard } : {}),
+      ...(input.requester ? { requester: input.requester } : {}),
       ...(input.readHook ? { readHook: input.readHook } : {}),
       ...(input.compactWindowTokens ? { compactWindowTokens: input.compactWindowTokens } : {}),
     };
@@ -665,6 +668,7 @@ function runCompatKey(opts: {
   compactWindowTokens?: number;
   guard?: RunGuard;
   readHook?: string;
+  requester?: RunRequester;
 }): string {
   return JSON.stringify([
     opts.gated ?? false,
@@ -682,6 +686,9 @@ function runCompatKey(opts: {
     opts.guard ?? null,
     // So does the Read hook (settings file).
     opts.readHook ?? null,
+    // The senders ride on env (`LARK_REQUESTER_*`): a skill script must never
+    // see one person's identity on another person's turn.
+    opts.requester ?? null,
     opts.fallbackModels?.length ? opts.fallbackModels : null,
   ]);
 }

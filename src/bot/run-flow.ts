@@ -1,6 +1,6 @@
 import type { AgentCapability } from '../agent/capability';
 import { resolveEffortArg, resolveModelArg } from '../agent/models';
-import type { AgentEvent } from '../agent/types';
+import type { AgentEvent, RunRequester } from '../agent/types';
 import type { ProfileConfig } from '../config/profile-schema';
 import type { AccessDecision } from '../policy/access';
 import {
@@ -56,6 +56,8 @@ export interface StartRunFlowInput {
   stopGraceMs?: number;
   /** Limits for a run the bot owner didn't start (see ownerOnlyGuard). */
   guard?: RunGuard;
+  /** See AgentRunOptions.requester. */
+  requester?: RunRequester;
   /** See AgentRunOptions.readHook. */
   readHook?: string;
   /** Working directory pinned by the chat (`access.restrictedChats`); wins over `/cd`. */
@@ -283,6 +285,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
           : undefined,
       stopGraceMs: input.stopGraceMs,
       ...(input.guard ? { guard: input.guard } : {}),
+      ...(input.requester ? { requester: input.requester } : {}),
       ...(input.readHook ? { readHook: input.readHook } : {}),
       ...(input.compactWindowTokens ? { compactWindowTokens: input.compactWindowTokens } : {}),
       actor: { id: input.scope.actorId, ...(input.actorName ? { name: input.actorName } : {}) },

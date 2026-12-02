@@ -10,6 +10,12 @@
 - **凭据工具代理 `bt`**：需要凭据的脚本登记后由 bridge 在沙箱外运行，按角色放行、凭据值自动打码、每次调用记审计；访客任务不再接触凭据本身。
 - 访客任务可以读本工作目录的长期记忆（管理员仍可写）、卡片模板，以及 Claude Code 自己存下的超长输出（tool-results）。
 
+### 发起人身份与 skill 分级
+
+- **`LARK_REQUESTER_ROLE` / `LARK_REQUESTER_ID` / `LARK_REQUESTER_CHAT`**：每一轮把真实发起人（角色、open_id、会话）放进 agent 环境，skill 脚本据此判断权限，不再相信 agent 自己填的 `--requester` / `--owner`。Claude、Codex、Antigravity 都带；定时任务按创建人算；换了发起人不复用常驻进程。
+- 访客任务改写、清除这些变量的命令被拦下；工具代理按签名身份重设变量，拒绝 `--owner` 和冒名的 `--requester`，审计记真实发起人。
+- **skill 分级**：`SKILL.md` frontmatter 的 `access: owner | admin | guest` 决定谁在 skill 列表里看得到它，`access.skillAccess` 可按名字覆盖。
+
 ## v0.10.0 — 2026-10-23
 
 ### Poki（Codex）补齐与 Claude 一致的能力

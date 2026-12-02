@@ -4,6 +4,16 @@ import type { RunGuard } from '../policy/owner-guard';
 
 export type { ClaudePermissionMode } from '../config/permissions';
 
+/** The role a run's senders hold: the bot owner, admins only, or anyone else (bots included). */
+export type RequesterRole = 'owner' | 'admin' | 'guest';
+
+export interface RunRequester {
+  role: RequesterRole;
+  /** The senders' open_ids, deduplicated, in message order. */
+  ids: readonly string[];
+  chatId?: string;
+}
+
 export type AgentEvent =
   | { type: 'system'; sessionId?: string; threadId?: string; cwd?: string; model?: string }
   | { type: 'text'; delta: string }
@@ -135,6 +145,12 @@ export interface AgentRunOptions {
    * not touch. Claude and Codex enforce it with a PreToolUse hook; adapters
    * that can't enforce it ignore it. */
   guard?: RunGuard;
+  /**
+   * Who started the run, as the bridge knows it from the Feishu event. Rides
+   * on the agent's environment (`LARK_REQUESTER_*`) so skill scripts can check
+   * permissions without trusting an id the agent typed itself.
+   */
+  requester?: RunRequester;
   approvals?: RunApprovals;
   /**
    * Shell command run before every file Read (a Claude PreToolUse hook on

@@ -29,7 +29,7 @@ import {
   type BridgePromptContextMessage,
   type BridgePromptQuotedMessage,
 } from '../agent/prompt';
-import type { AgentAdapter, AgentEvent } from '../agent/types';
+import type { AgentAdapter, AgentEvent, RunRequester } from '../agent/types';
 import { ackThenRun, cardActionLagMs } from '../card/ack';
 import { handleCardAction } from '../card/dispatcher';
 import { CallbackAuth, operatorForAction } from '../card/callback-auth';
@@ -1928,16 +1928,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   ];
   const extraInstructions = instructions.length > 0 ? instructions : undefined;
 
-  // Memory and the skill index are read fresh on every run: `/memory add` in
-  // the middle of a conversation has to take effect on the next message, not
-  // the next restart.
-  const builtKnowledge = knowledge
-    ? await buildKnowledgeContext({ store: knowledge, scopeId: scope }).catch((err: unknown) => {
-        log.warn('knowledge', 'build-failed', { scope, err: String(err) });
-        return undefined;
-      })
-    : undefined;
-
   // Changes to the bridge and the agent itself are the owner's alone: other
   // people's runs are told so and fenced off at the tool level.
   const ownerRun = isOwnerBatch(controls, batch, (m) => senderTypeOf(m) === 'bot');
@@ -1946,6 +1936,23 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const adminRun =
     batch.length > 0 &&
     batch.every((m) => senderTypeOf(m) !== 'bot' && canRunAdminCommand(controls.profileConfig, controls, m.senderId).ok);
+  // The real senders, for skill scripts (`LARK_REQUESTER_*`) and the tool broker.
+  const runSenders = runRequester(batch, ownerRun, adminRun, chatId);
+  // Memory and the skill index are read fresh on every run: `/memory add` in
+  // the middle of a conversation has to take effect on the next message, not
+  // the next restart.
+  const builtKnowledge = knowledge
+    ? await buildKnowledgeContext({
+        store: knowledge,
+        scopeId: scope,
+        role: runSenders.role,
+        ...(controls.profileConfig.access.skillAccess ? { skillAccess: controls.profileConfig.access.skillAccess } : {}),
+      }).catch((err: unknown) => {
+        log.warn('knowledge', 'build-failed', { scope, err: String(err) });
+        return undefined;
+      })
+    : undefined;
+
   // Reading a bound skill (the bot meeting) opens a library's write window —
   // in the owner's runs only, so that is the only place it is announced.
   const readHook =
@@ -2091,7 +2098,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         memoryWritable: adminRun,
         ...(guestWorkspace ? { workspace: guestWorkspace } : {}),
         ...(sandboxRun && controls.toolBroker
-          ? { sandbox: guestRunSandbox(controls.toolBroker, access, adminRun, scope, chatId, agentKind) }
+          ? { sandbox: guestRunSandbox(controls.toolBroker, access, runSenders, scope, agentKind) }
           : {}),
       });
   const runGuard = restrictedChat ? restrictedChatGuard(guestGuard, restrictedChat) : guestGuard;
@@ -2136,6 +2143,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     now: Date.now(),
     stopGraceMs: getAgentStopGraceMs(controls.cfg),
     ...(runGuard ? { guard: runGuard } : {}),
+    requester: runSenders,
     ...(restrictedCwd ? { cwd: restrictedCwd } : {}),
     ...(lightTurn ? { lightTurn } : {}),
     ...(autoEffort ? { autoEffort } : {}),
@@ -3870,13 +3878,26 @@ function usageLineOf(events: readonly AgentEvent[]): string | undefined {
   });
 }
 
+/**
+ * Who started a run, from the Feishu events: the owner when the whole batch is
+ * theirs, admin when every sender is one, guest otherwise (bots included).
+ */
+export function runRequester(
+  batch: readonly NormalizedMessage[],
+  ownerRun: boolean,
+  adminRun: boolean,
+  chatId: string,
+): RunRequester {
+  const ids = [...new Set(batch.map((m) => m.senderId).filter((id): id is string => Boolean(id)))];
+  return { role: ownerRun ? 'owner' : adminRun ? 'admin' : 'guest', ids, chatId };
+}
+
 /** The OS sandbox and tool broker of a sandboxed guest run. */
 function guestRunSandbox(
   server: ToolBrokerServer,
   access: ProfileAccess,
-  adminRun: boolean,
+  requester: RunRequester,
   scope: string,
-  chatId: string,
   agent: string,
 ): NonNullable<Parameters<typeof ownerOnlyGuard>[0]['sandbox']> {
   // Tools added to the config since the last run get their PATH shim.
@@ -3885,7 +3906,13 @@ function guestRunSandbox(
   } catch (err) {
     log.warn('broker', 'shims-failed', { err: String(err) });
   }
-  const caller = { role: adminRun ? ('admin' as const) : ('guest' as const), scopeId: scope, chatId, agent };
+  const caller = {
+    role: requester.role === 'admin' ? ('admin' as const) : ('guest' as const),
+    scopeId: scope,
+    ...(requester.chatId ? { chatId: requester.chatId } : {}),
+    agent,
+    requesterIds: [...requester.ids],
+  };
   return {
     allowRead: access.guestSandbox?.allowRead ?? [],
     deniedReads: readDenyPaths(access.guestDeniedTools ?? []),
@@ -3899,6 +3926,7 @@ export function guestSandboxInstruction(tools: readonly string[]): string {
   return (
     '本轮的 shell 命令运行在操作系统沙箱里：主人主目录只开放对外目录、只读目录、技能库、本会话工作目录和 /tmp，凭据文件读不到，内网 IP 直连不通。' +
     `需要凭据的工具（查日志、查库、飞书 CLI 等）一律经工具代理运行：在原命令前加 \`bt\`，例如 \`bt efk-query logs …\`、\`bt python3 <脚本路径> …\`；\`bt --list\` 列出本轮可用的工具。本轮可用：${list}。` +
+    '发起人身份由 bridge 通过环境变量 LARK_REQUESTER_ROLE / LARK_REQUESTER_ID 交给工具，不要再给脚本加 --owner；--requester 只能写本轮真实发起人，可以省略。' +
     '不要自己写脚本去读凭据，也不要设法绕过沙箱；工具代理拒绝或沙箱报 Operation not permitted 时，如实告诉用户这一步做不了。' +
     '读 Claude Code 存下的超长输出（tool-results 文件）用 Read 工具。'
   );

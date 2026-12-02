@@ -44,6 +44,12 @@
 import { homedir } from 'node:os';
 import { isAbsolute, resolve, sep } from 'node:path';
 
+// Skill scripts take who is asking from LARK_REQUESTER_* (set by the bridge
+// from the Feishu event), and fall back to their --owner / --requester flags
+// only outside the bridge (no LARK_CHANNEL). A guest command must not rewrite
+// either: setting, unsetting or clearing them would let it pose as the owner.
+const IDENTITY_TAMPER =
+  /LARK_REQUESTER_\w*\s*\+?=(?!=)|(?:\bunset\b|\s-u)\s+[^;&|\n]*\bLARK_(?:REQUESTER_\w*|CHANNEL)\b|\benv\s+(?:-\S+\s+)*-(?:i|-ignore-environment)\b|(?:putenv|unsetenv|environ\s*\.\s*(?:update|pop|setdefault|clear)|\bdel\s+os\.environ)[^\n]*LARK_|environ\s*\[[^\]]*LARK_(?:REQUESTER_\w*|CHANNEL)[^\]]*\]\s*=(?!=)/;
 const CONTROL = /\blark-channel-bridge\b|\blaunchctl\b|bridge-restart-when-idle|bridge_watchdog/;
 const WRITE_VERB =
   /^(?:sudo\s+)?(?:\w+=\S*\s+)*(?:cp|mv|rm|rmdir|ln|chmod|chown|touch|mkdir|install|truncate|rsync|unlink|tee|patch|git|dd)\b/;
@@ -523,6 +529,7 @@ function decideBash(command, cfg, cwd) {
   for (const re of cfg.deniedCommands ?? []) {
     if (new RegExp(re).test(full)) return '这条命令属于仅限主人的操作';
   }
+  if (IDENTITY_TAMPER.test(full)) return '这条命令会改写 bridge 提供的发起人身份（LARK_REQUESTER_* / LARK_CHANNEL）';
   // A sandboxed run (`access.guestSandbox`): the OS sandbox enforces what the
   // command may read and write, so its paths are not guessed from the text.
   if (cfg.sandboxed) return null;

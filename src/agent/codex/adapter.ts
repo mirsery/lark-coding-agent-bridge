@@ -10,7 +10,7 @@ import { log } from '../../core/logger';
 import { mergeProcessEnv, spawnProcess, type SpawnedProcessByStdio } from '../../platform/spawn';
 import { SpawnFailed } from '../../runtime/errors';
 import { prefixBridgeSystemPrompt } from '../bridge-system-prompt';
-import { buildLarkChannelEnv, type LarkChannelEnvContext } from '../lark-channel-env';
+import { buildLarkChannelEnv, requesterEnv, type LarkChannelEnvContext } from '../lark-channel-env';
 import { checkAgentAvailability, type AgentAvailability } from '../preflight';
 import type {
   AgentAdapter,
@@ -142,8 +142,13 @@ export class CodexAdapter implements AgentAdapter {
     return 'app-server';
   }
 
-  private childEnv(hookEnv: Record<string, string> = {}): NodeJS.ProcessEnv {
-    const envOverrides: NodeJS.ProcessEnv = { ...this.extraEnv, ...buildLarkChannelEnv(this.larkChannel), ...hookEnv };
+  private childEnv(hookEnv: Record<string, string> = {}, requester?: AgentRunOptions['requester']): NodeJS.ProcessEnv {
+    const envOverrides: NodeJS.ProcessEnv = {
+      ...this.extraEnv,
+      ...buildLarkChannelEnv(this.larkChannel),
+      ...requesterEnv(requester),
+      ...hookEnv,
+    };
     if (this.codexHome) {
       envOverrides.CODEX_HOME = this.codexHome;
     } else if (!this.inheritCodexHome) {
@@ -187,7 +192,7 @@ export class CodexAdapter implements AgentAdapter {
         runId: opts.runId,
         binary: this.binary,
         cwd: opts.cwd,
-        env: this.childEnv(hook?.env),
+        env: this.childEnv(hook?.env, opts.requester),
         config: [
           '-c', 'approval_policy="never"',
           '-c', 'shell_environment_policy.inherit="all"',
@@ -235,7 +240,7 @@ export class CodexAdapter implements AgentAdapter {
     });
     const child = spawnProcess(this.binary, args, {
       cwd: opts.cwd,
-      env: this.childEnv(hook?.env),
+      env: this.childEnv(hook?.env, opts.requester),
       stdio: ['pipe', 'pipe', 'pipe'],
     }) as CodexChild;
 

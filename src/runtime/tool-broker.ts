@@ -18,6 +18,11 @@ export interface BrokerCaller {
   scopeId: string;
   chatId?: string;
   agent?: string;
+  /**
+   * The run's senders. Tools get them as `LARK_REQUESTER_ID` (with the role as
+   * `LARK_REQUESTER_ROLE`), and a `--requester` naming anyone else is refused.
+   */
+  requesterIds?: string[];
 }
 
 export interface BrokerRequest {
@@ -126,6 +131,12 @@ export class ToolBroker {
       this.record(caller, argv, { blocked: error });
       return { exitCode: 126, error };
     }
+    const spoofed = identityArgError(args, caller);
+    if (spoofed) {
+      const error = `工具「${tool.name}」${spoofed}`;
+      this.record(caller, argv, { blocked: error });
+      return { exitCode: 126, error };
+    }
     const deniedArg = (tool.deniedArgs ?? []).find((re) => args.some((a) => new RegExp(re).test(a)));
     if (deniedArg) {
       const error = `工具「${tool.name}」不接受这个参数（${deniedArg}）`;
@@ -133,7 +144,7 @@ export class ToolBroker {
       return { exitCode: 126, error };
     }
     const started = Date.now();
-    const result = await this.run(tool, args, cwd, req.stdin);
+    const result = await this.run(tool, args, cwd, req.stdin, caller);
     const secrets = this.secretValues(tool);
     const stdout = mask(result.stdout, secrets);
     const stderr = mask(result.stderr, secrets);
@@ -146,6 +157,7 @@ export class ToolBroker {
     args: string[],
     cwd: string,
     stdin: string | undefined,
+    caller: BrokerCaller,
   ): Promise<{ exitCode: number; stdout: Buffer; stderr: Buffer }> {
     const script = this.expand(commandsOf(tool)[0]!);
     const [bin, argv] = tool.interpreter ? [tool.interpreter, [script, ...args]] : [script, args];
@@ -154,7 +166,14 @@ export class ToolBroker {
       const err: Buffer[] = [];
       let outLen = 0;
       let errLen = 0;
-      const child = spawn(bin, argv, { cwd, env: this.env, stdio: ['pipe', 'pipe', 'pipe'] });
+      // The signed caller, not the run's own environment, says who asked.
+      const env = {
+        ...this.env,
+        LARK_REQUESTER_ROLE: caller.role,
+        LARK_REQUESTER_ID: (caller.requesterIds ?? []).join(','),
+        LARK_REQUESTER_CHAT: caller.chatId ?? '',
+      };
+      const child = spawn(bin, argv, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
       const timer = setTimeout(() => child.kill('SIGKILL'), (tool.timeoutSec ?? 600) * 1000);
       child.stdout.on('data', (b: Buffer) => {
         if (outLen < OUTPUT_CAP) out.push(b);
@@ -197,7 +216,8 @@ export class ToolBroker {
     this.audit?.append({
       kind: 'tool',
       event: 'broker',
-      actorId: `${caller.role}-run`,
+      actorId: caller.requesterIds?.[0] ?? `${caller.role}-run`,
+      role: caller.role,
       source: 'broker',
       scopeId: caller.scopeId,
       ...(caller.chatId ? { chatId: caller.chatId } : {}),
@@ -227,13 +247,35 @@ function commandsOf(tool: BrokerTool): string[] {
 }
 
 function callerKey(c: BrokerCaller): string {
-  return JSON.stringify([c.role, c.scopeId, c.chatId ?? null, c.agent ?? null]);
+  return JSON.stringify([c.role, c.scopeId, c.chatId ?? null, c.agent ?? null, c.requesterIds ?? null]);
+}
+
+/**
+ * Skill scripts used to take who is asking from `--owner` / `--requester`,
+ * which the agent types itself. Through the broker nobody is the owner, and a
+ * `--requester` must name one of the run's real senders.
+ */
+function identityArgError(args: readonly string[], caller: BrokerCaller): string | undefined {
+  const ids = caller.requesterIds ?? [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--owner' || arg.startsWith('--owner=')) return '不接受 --owner：发起人身份由 bridge 提供';
+    const named = arg === '--requester' ? args[i + 1] : arg.startsWith('--requester=') ? arg.slice(12) : undefined;
+    if (named !== undefined && !ids.includes(named)) {
+      return '的 --requester 必须是本轮真实发起人；身份由 bridge 通过 LARK_REQUESTER_ID 提供，可以不写';
+    }
+  }
+  return undefined;
 }
 
 function isCaller(c: unknown): c is BrokerCaller {
   if (!c || typeof c !== 'object') return false;
   const v = c as Record<string, unknown>;
-  return (v.role === 'guest' || v.role === 'admin') && typeof v.scopeId === 'string';
+  return (
+    (v.role === 'guest' || v.role === 'admin') &&
+    typeof v.scopeId === 'string' &&
+    (v.requesterIds === undefined || (Array.isArray(v.requesterIds) && v.requesterIds.every((id) => typeof id === 'string')))
+  );
 }
 
 /**

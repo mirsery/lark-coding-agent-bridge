@@ -85,6 +85,20 @@ export interface ProfileAccess {
    * Omitted when off.
    */
   guestSandbox?: GuestSandbox;
+  /**
+   * Who sees a skill in the injected index, by skill name: overrides the
+   * skill's own `access:` frontmatter (for third-party libraries that cannot
+   * be edited). `owner` > `admin` > `guest`; a skill shows to runs whose role
+   * is at least its level. Omitted when empty.
+   */
+  skillAccess?: Record<string, SkillAccessLevel>;
+}
+
+/** Who a skill is for: the bot owner, admins (the owner included), or anyone. */
+export type SkillAccessLevel = 'owner' | 'admin' | 'guest';
+
+export function isSkillAccessLevel(value: unknown): value is SkillAccessLevel {
+  return value === 'owner' || value === 'admin' || value === 'guest';
 }
 
 /** `access.guestSandbox`. */
@@ -682,6 +696,7 @@ function normalizeAccess(
   const guestToolGrants = normalizeChatUserMap(access?.guestToolGrants);
   const restrictedChats = normalizeRestrictedChats(access?.restrictedChats);
   const guestSandbox = normalizeGuestSandbox(access?.guestSandbox);
+  const skillAccess = normalizeSkillAccess(access?.skillAccess);
   return {
     allowedUsers: stringArray(access?.allowedUsers),
     allowedChats: stringArray(access?.allowedChats),
@@ -698,7 +713,17 @@ function normalizeAccess(
     ...(Object.keys(guestToolGrants).length > 0 ? { guestToolGrants } : {}),
     ...(Object.keys(restrictedChats).length > 0 ? { restrictedChats } : {}),
     ...(guestSandbox ? { guestSandbox } : {}),
+    ...(Object.keys(skillAccess).length > 0 ? { skillAccess } : {}),
   };
+}
+
+function normalizeSkillAccess(input: unknown): Record<string, SkillAccessLevel> {
+  const out: Record<string, SkillAccessLevel> = {};
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return out;
+  for (const [name, level] of Object.entries(input as Record<string, unknown>)) {
+    if (name.trim() && isSkillAccessLevel(level)) out[name.trim()] = level;
+  }
+  return out;
 }
 
 /** Keep usable tool entries; drop the block when it says nothing. */

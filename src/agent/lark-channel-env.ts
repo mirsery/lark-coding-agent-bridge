@@ -1,4 +1,20 @@
 import { join } from 'node:path';
+import type { RunRequester } from './types';
+
+/**
+ * The run's real senders for skill scripts: `LARK_REQUESTER_ROLE`
+ * (owner | admin | guest), `LARK_REQUESTER_ID` (comma-separated open_ids),
+ * `LARK_REQUESTER_CHAT`. Scripts trust these over `--requester` / `--owner`
+ * flags, which the agent fills in itself.
+ */
+export function requesterEnv(requester: RunRequester | undefined): Record<string, string> {
+  if (!requester) return {};
+  return {
+    LARK_REQUESTER_ROLE: requester.role,
+    LARK_REQUESTER_ID: requester.ids.join(','),
+    LARK_REQUESTER_CHAT: requester.chatId ?? '',
+  };
+}
 
 export interface LarkChannelEnvContext {
   profile?: string;

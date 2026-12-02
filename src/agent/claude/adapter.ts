@@ -9,7 +9,7 @@ import { log } from '../../core/logger';
 import { mergeProcessEnv, spawnProcess, type SpawnedProcessByStdio } from '../../platform/spawn';
 import { claudeGuardArgs, type ClaudeHookSettings } from '../../policy/owner-guard';
 import { buildBridgeSystemPrompt } from '../bridge-system-prompt';
-import { buildLarkChannelEnv, type LarkChannelEnvContext } from '../lark-channel-env';
+import { buildLarkChannelEnv, requesterEnv, type LarkChannelEnvContext } from '../lark-channel-env';
 import { checkAgentAvailability, type AgentAvailability } from '../preflight';
 import {
   CLAUDE_DEFAULT_PERMISSION_MODE,
@@ -153,6 +153,7 @@ export class ClaudeAdapter implements AgentAdapter {
       env: mergeProcessEnv(process.env, {
         ...claudeArtifactEnv(process.env),
         ...buildLarkChannelEnv(this.larkChannel),
+        ...requesterEnv(opts.requester),
         ...(guard?.env ?? {}),
         // 会话智能压缩: Claude Code auto-compacts against this window instead
         // of the model's full (up to 1M-token) one.

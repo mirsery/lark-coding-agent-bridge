@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { isSkillAccessLevel, type SkillAccessLevel } from '../config/profile-schema';
 import { mkdir, readFile, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { paths } from '../config/paths';
@@ -38,6 +39,8 @@ export interface SkillSummary {
   source?: string;
   /** The library is a third party's (`owner: external`), not the owner's own. */
   external?: boolean;
+  /** `access:` in the frontmatter: who the skill is for (absent = anyone). */
+  access?: SkillAccessLevel;
 }
 
 /** Extra skills merged behind the profile's own — the shared libraries. */
@@ -269,14 +272,22 @@ export function isSafeSkillName(name: string): boolean {
  * to "first heading + first paragraph" so a plain Markdown file also works —
  * the point of this layer is that one file serves both agents.
  */
-export function parseSkillHeader(dirName: string, raw: string): { name: string; description: string } {
+export function parseSkillHeader(
+  dirName: string,
+  raw: string,
+): { name: string; description: string; access?: SkillAccessLevel } {
   const frontmatter = /^---\s*\n([\s\S]*?)\n---/.exec(raw);
   if (frontmatter?.[1]) {
     const block = frontmatter[1];
     const name = frontmatterValue(block, 'name');
     const description = frontmatterValue(block, 'description');
+    const access = frontmatterValue(block, 'access');
     if (name || description) {
-      return { name: name || dirName, description: description || '' };
+      return {
+        name: name || dirName,
+        description: description || '',
+        ...(isSkillAccessLevel(access) ? { access } : {}),
+      };
     }
   }
 

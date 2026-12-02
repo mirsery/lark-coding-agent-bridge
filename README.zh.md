@@ -885,6 +885,26 @@ Codex 经它的 PreToolUse hook 拦截 shell、`apply_patch` 和看图（`bin/co
 - 被拦的调用照样出现在卡片和 `/audit 拦截` 里（`codex exec` 兜底时卡片上看不到）。
 - MCP 工具不经过这个 hook；`guestDeniedTools` 在 Codex 上不生效，需要禁 MCP 就别给 Codex profile 配那个 server。
 
+#### 发起人身份与 skill 分级（`LARK_REQUESTER_*`、`access.skillAccess`）
+
+skill 脚本要判断「谁在用」时，不要让 agent 在命令行里自报（`--requester`、`--owner` 都是 agent 自己写的，访客能冒充主人）。bridge 每一轮把真实发起人放进 agent 进程的环境变量：
+
+| 变量 | 内容 |
+|---|---|
+| `LARK_REQUESTER_ROLE` | `owner`（整批消息都是主人）/ `admin`（都是管理员）/ `guest`（其他，含 bot） |
+| `LARK_REQUESTER_ID` | 发起人 open_id，多人时逗号分隔 |
+| `LARK_REQUESTER_CHAT` | 会话 chat_id |
+
+定时任务按创建人算。访客任务的 shell 命令改写或清掉这些变量（以及 `LARK_CHANNEL`）会被拦下；开了 `access.guestSandbox` 的会话里，工具代理按签过名的调用身份重新设置这几个变量，并拒绝 `--owner` 和不是本轮发起人的 `--requester`。脚本的写法：在 bridge 里（有 `LARK_CHANNEL`）只认这几个变量，缺失就报错；只有本机终端运行时才认命令行参数。
+
+skill 在注入的列表里给谁看，由 `SKILL.md` frontmatter 的 `access: owner | admin | guest` 决定（不写等于 `guest`）：主人看全部，管理员看 `admin` 和 `guest`，其他人只看 `guest`。改不了 frontmatter 的第三方 skill 用配置覆盖：
+
+```json
+"access": { "skillAccess": { "cilab-jira": "admin" } }
+```
+
+列表过滤只是不提示，真正的拦截在脚本（看 `LARK_REQUESTER_ROLE`）和工具代理（`adminOnly`）里。
+
 ### 受限群（`access.restrictedChats`）
 
 按 chat_id 指定的群里，**每一次运行（包括主人自己）**都再加一层守卫：只做数据和文档处理，不碰集群、云、各环境的配置和数据，也不扫描、介绍项目代码。

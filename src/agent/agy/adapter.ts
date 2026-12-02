@@ -2,7 +2,7 @@ import { createInterface } from 'node:readline';
 import { isAbsolute } from 'node:path';
 import { spawnProcess } from '../../platform/spawn';
 import { buildBridgeSystemPrompt } from '../bridge-system-prompt';
-import { buildLarkChannelEnv, type LarkChannelEnvContext } from '../lark-channel-env';
+import { buildLarkChannelEnv, requesterEnv, type LarkChannelEnvContext } from '../lark-channel-env';
 import { checkAgentAvailability } from '../preflight';
 import { isAlive, listDescendants, signalAll } from '../process-tree';
 import { agentDescriptor } from '../registry';
@@ -42,7 +42,7 @@ export class AgyAdapter implements AgentAdapter {
 
     const child = spawnProcess(this.opts.binary, ['acp'], {
       cwd: options.cwd,
-      env: { ...process.env, ...buildLarkChannelEnv(this.opts.larkChannel) },
+      env: { ...process.env, ...buildLarkChannelEnv(this.opts.larkChannel), ...requesterEnv(options.requester) },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     const stdin = child.stdin!;

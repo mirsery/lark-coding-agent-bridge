@@ -131,6 +131,16 @@ describe('skills', () => {
     expect(isSafeSkillName('../x')).toBe(false);
   });
 
+  it('reads the access level from the frontmatter', () => {
+    expect(parseSkillHeader('dir', '---\nname: a\ndescription: b\naccess: admin\n---\n')).toEqual({
+      name: 'a',
+      description: 'b',
+      access: 'admin',
+    });
+    expect(parseSkillHeader('dir', '---\nname: a\ndescription: b\naccess: "owner"\n---\n').access).toBe('owner');
+    expect(parseSkillHeader('dir', '---\nname: a\naccess: root\n---\n')).not.toHaveProperty('access');
+  });
+
   it('parses headers from either convention', () => {
     expect(parseSkillHeader('dir', '---\nname: a\ndescription: b\n---\n')).toEqual({
       name: 'a',
@@ -180,6 +190,31 @@ describe('prompt injection', () => {
     expect(context?.skills?.[0]).toMatchObject({ name: 'deploy', description: '发布步骤' });
     // Bodies stay on disk; only the path is injected.
     expect(JSON.stringify(context)).not.toContain('很长的正文');
+  });
+
+  it('lists a skill only to runs whose role reaches its access level', async () => {
+    const skill = async (name: string, access?: string) => {
+      await mkdir(join(store.skillsDir, name), { recursive: true });
+      await writeFile(
+        join(store.skillsDir, name, 'SKILL.md'),
+        `---\nname: ${name}\ndescription: d\n${access ? `access: ${access}\n` : ''}---\n`,
+      );
+    };
+    await skill('open');
+    await skill('ops', 'admin');
+    await skill('mine', 'owner');
+    await skill('typo', 'admins');
+    const names = async (role?: 'owner' | 'admin' | 'guest', skillAccess?: Record<string, 'owner' | 'admin' | 'guest'>) =>
+      ((await buildKnowledgeContext({ store, scopeId: 'oc_1', ...(role ? { role } : {}), ...(skillAccess ? { skillAccess } : {}) }))
+        ?.skills ?? []).map((s) => s.name).sort();
+
+    expect(await names()).toEqual(['mine', 'open', 'ops', 'typo']);
+    expect(await names('owner')).toEqual(['mine', 'open', 'ops', 'typo']);
+    expect(await names('admin')).toEqual(['open', 'ops', 'typo']);
+    // An unknown level counts as no level: anyone.
+    expect(await names('guest')).toEqual(['open', 'typo']);
+    // The config overrides the frontmatter, both ways.
+    expect(await names('guest', { open: 'admin', ops: 'guest' })).toEqual(['ops', 'typo']);
   });
 
   it('gives a topic its group notes plus its own, and keeps topics apart', async () => {

@@ -22,6 +22,9 @@ writeFileSync(cred, 'url: https://db.example\nuser: reader\npassword: "s3cr3t-pa
 const script = join(dir, 'q.sh');
 writeFileSync(script, `#!/bin/sh\necho "args:$*"\ngrep password ${cred}\ncat >/dev/null\n`);
 chmodSync(script, 0o755);
+const who = join(dir, 'who.sh');
+writeFileSync(who, '#!/bin/sh\necho "$LARK_REQUESTER_ROLE|$LARK_REQUESTER_ID|$LARK_REQUESTER_CHAT"\n');
+chmodSync(who, 0o755);
 const py = join(dir, 'p.py');
 writeFileSync(py, 'import sys\nprint("py:" + " ".join(sys.argv[1:]))\n');
 
@@ -29,6 +32,7 @@ const tools: BrokerTool[] = [
   { name: 'q', command: script, secretFiles: [cred], deniedArgs: ['^--as=?user$'] },
   { name: 'p', command: py, interpreter: 'python3' },
   { name: 'unbind', command: script, adminOnly: true },
+  { name: 'who', command: who },
 ];
 const audit: Record<string, unknown>[] = [];
 const broker = new ToolBroker({
@@ -69,8 +73,34 @@ describe('ToolBroker', () => {
   it('keeps admin-only tools to admin runs', async () => {
     expect((await call(guest, ['unbind', 'SN1'])).error).toContain('只对管理员开放');
     expect((await call(admin, ['unbind', 'SN1'])).exitCode).toBe(0);
-    expect((await call(guest, [], { list: true })).tools).toEqual(['q', 'p']);
-    expect((await call(admin, [], { list: true })).tools).toEqual(['q', 'p', 'unbind']);
+    expect((await call(guest, [], { list: true })).tools).toEqual(['q', 'p', 'who']);
+    expect((await call(admin, [], { list: true })).tools).toEqual(['q', 'p', 'unbind', 'who']);
+  });
+
+  it('hands tools the signed senders, not anything the run says', async () => {
+    const asker: BrokerCaller = { ...guest, requesterIds: ['ou_guest'] };
+    expect(text((await call(asker, ['who'])).stdout)).toBe('guest|ou_guest|oc_a\n');
+    expect(text((await call({ ...asker, role: 'admin' }, ['who'])).stdout)).toBe('admin|ou_guest|oc_a\n');
+    expect(audit.at(-1)).toMatchObject({ actorId: 'ou_guest', role: 'admin' });
+    // Claiming other senders breaks the signature.
+    const forged = await broker.handle({
+      token: broker.tokenFor(asker),
+      caller: { ...asker, requesterIds: ['ou_owner'] },
+      argv: ['who'],
+      cwd: dir,
+    });
+    expect(forged.error).toContain('调用凭证无效');
+  });
+
+  it('refuses --owner and a --requester naming someone else', async () => {
+    const asker: BrokerCaller = { ...admin, requesterIds: ['ou_admin'] };
+    expect((await call(asker, ['q', 'x', '--owner'])).error).toContain('不接受 --owner');
+    expect((await call(asker, ['q', '--owner=1'])).error).toContain('不接受 --owner');
+    expect((await call(asker, ['q', '--requester', 'ou_owner'])).error).toContain('必须是本轮真实发起人');
+    expect((await call(asker, ['q', '--requester=ou_owner'])).error).toContain('必须是本轮真实发起人');
+    expect((await call(asker, ['q', '--requester', 'ou_admin'])).exitCode).toBe(0);
+    expect((await call(asker, ['q', '--requester=ou_admin'])).exitCode).toBe(0);
+    expect(audit.at(-1)).toMatchObject({ actorId: 'ou_admin' });
   });
 
   it('refuses denied arguments', async () => {
@@ -134,7 +164,7 @@ describe('ToolBrokerServer + bt', () => {
       expect(viaShim.status).toBe(0);
       expect(viaShim.stdout).toContain('args:hello');
       expect(viaShim.stdout).not.toContain('s3cr3t');
-      expect((await run('bt --list')).stdout).toBe('q\np\n');
+      expect((await run('bt --list')).stdout).toBe('q\np\nwho\n');
       const refused = await run('bt unbind x');
       expect(refused.status).toBe(126);
       expect(refused.stderr).toContain('只对管理员开放');
