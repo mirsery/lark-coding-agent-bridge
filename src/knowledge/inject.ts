@@ -15,14 +15,18 @@ export interface KnowledgeContext {
   chatMemory?: string[];
   /** Index only — the agent reads a skill's body itself when it needs it. */
   skills?: SkillRef[];
-  /** Index of the subscribed knowledge libraries (a department's shared repository…). */
-  libraryKnowledge?: LibraryEntryRef[];
+  /**
+   * Index of the subscribed knowledge libraries (a department's shared
+   * repository…), one group per library: paths relative to its `root`, and
+   * whatever did not fit is in its `index` file.
+   */
+  libraryKnowledge?: LibraryGroupRef[];
   /** Libraries the agent may commit to right now — only while a write window is open. */
   libraryWrite?: LibraryWriteRef[];
   /** Libraries whose window opens by itself once the agent reads one of `skills`. */
   libraryWriteOnSkill?: LibrarySkillWriteRef[];
-  /** Set when notes were dropped to stay inside the budget. */
-  truncated?: boolean;
+  /** Sections that left something out to stay inside their budget. */
+  truncated?: TruncatedSection[];
 }
 
 export interface BuildKnowledgeContextInput {
@@ -42,15 +46,27 @@ export interface SkillRef {
   external?: true;
 }
 
-export interface LibraryEntryRef {
+export type TruncatedSection = 'profileMemory' | 'chatMemory' | 'skills' | 'libraryKnowledge';
+
+export interface LibraryGroupRef {
   library: string;
+  /** Mirror root; entry paths are relative to it. */
+  root: string;
+  /** Every indexed entry, full summaries included — grep it for what is not listed here. */
+  index: string;
+  /** Entries listed below / entries in the library. */
+  shown: number;
+  total: number;
+  entries: LibraryEntryRef[];
+}
+
+export interface LibraryEntryRef {
+  /** Relative to the group's `root`. */
   path: string;
   title: string;
   summary: string;
   /** Under `shared/`: the library's reviewed conclusions. */
   authoritative?: true;
-  /** In this bot's own directory of the library. */
-  own?: true;
   /** Another bot's notes: for reference only. */
   personal?: true;
 }
@@ -74,6 +90,8 @@ export interface LibrarySkillWriteRef {
 }
 
 const DEFAULT_MAX_CHARS = 6000;
+/** Summaries are a hint for whether to open the file; the index file keeps them whole. */
+const LIBRARY_SUMMARY_MAX_CHARS = 60;
 const MAX_SKILLS = 80;
 /**
  * The index rides along on every message, and shared libraries can bring dozens
@@ -82,7 +100,11 @@ const MAX_SKILLS = 80;
  */
 const MAX_DESCRIPTION_CHARS = 240;
 const SKILL_INDEX_MAX_CHARS = 16_000;
-/** Entries arrive shared first, other bots' notes last, so those are what the budget drops. */
+/**
+ * Entries arrive shared first, other bots' notes last, so those are what the
+ * budget drops. The bot's own notes are never listed: it keeps them in its
+ * own memory too, and they stay findable in the index file.
+ */
 const MAX_LIBRARY_ENTRIES = 120;
 const LIBRARY_INDEX_MAX_CHARS = 8000;
 
@@ -124,7 +146,8 @@ export async function buildKnowledgeContext(
   const chat = [...group, ...topic];
   const budgeted = applyBudget(profile, chat, input.maxChars ?? DEFAULT_MAX_CHARS);
   const trimmedSkills = budgetSkills(skills.slice(0, MAX_SKILLS).map(toSkillRef));
-  const libraryKnowledge = budgetLibraryEntries(entries.slice(0, MAX_LIBRARY_ENTRIES).map(toLibraryEntryRef));
+  const library = budgetLibraryEntries(entries.filter((entry) => entry.inject !== false));
+  const libraryKnowledge = library.groups;
   const libraryWrite = targets.map(toLibraryWriteRef);
   // A library whose window is already open needs no "it will open" note.
   const libraryWriteOnSkill = (input.store.librarySkillBindings?.() ?? [])
@@ -148,20 +171,33 @@ export async function buildKnowledgeContext(
     ...(libraryKnowledge.length > 0 ? { libraryKnowledge } : {}),
     ...(libraryWrite.length > 0 ? { libraryWrite } : {}),
     ...(libraryWriteOnSkill.length > 0 ? { libraryWriteOnSkill } : {}),
-    ...(budgeted.truncated || skills.length > trimmedSkills.length || entries.length > libraryKnowledge.length
-      ? { truncated: true }
-      : {}),
+    ...(truncatedSections(budgeted, skills.length > trimmedSkills.length, library.truncated)),
   };
 }
 
+function truncatedSections(
+  memory: { profileTruncated: boolean; chatTruncated: boolean },
+  skills: boolean,
+  library: boolean,
+): { truncated?: TruncatedSection[] } {
+  const sections: TruncatedSection[] = [];
+  if (memory.profileTruncated) sections.push('profileMemory');
+  if (memory.chatTruncated) sections.push('chatMemory');
+  if (skills) sections.push('skills');
+  if (library) sections.push('libraryKnowledge');
+  return sections.length > 0 ? { truncated: sections } : {};
+}
+
 function toLibraryEntryRef(entry: LibraryEntry): LibraryEntryRef {
+  const summary =
+    entry.summary.length > LIBRARY_SUMMARY_MAX_CHARS
+      ? `${entry.summary.slice(0, LIBRARY_SUMMARY_MAX_CHARS - 1)}…`
+      : entry.summary;
   return {
-    library: entry.library,
-    path: entry.path,
+    path: entry.rel,
     title: entry.title,
-    summary: entry.summary,
+    summary,
     ...(entry.kind === 'shared' ? { authoritative: true as const } : {}),
-    ...(entry.kind === 'own' ? { own: true as const } : {}),
     ...(entry.kind === 'personal' ? { personal: true as const } : {}),
   };
 }
@@ -176,16 +212,39 @@ function toLibraryWriteRef(target: LibraryWriteTarget): LibraryWriteRef {
   };
 }
 
-function budgetLibraryEntries(entries: LibraryEntryRef[]): LibraryEntryRef[] {
-  const kept: LibraryEntryRef[] = [];
+/**
+ * Fill the library budget in the order the entries come (shared first) and
+ * group what fits by library. A library is listed even when none of its
+ * entries fit, so the agent still learns where its index file is.
+ */
+function budgetLibraryEntries(entries: LibraryEntry[]): { groups: LibraryGroupRef[]; truncated: boolean } {
+  const groups = new Map<string, LibraryGroupRef>();
   let used = 0;
+  let listed = 0;
+  let full = false;
+  let truncated = false;
   for (const entry of entries) {
-    const size = entry.library.length + entry.path.length + entry.title.length + entry.summary.length;
-    if (used + size > LIBRARY_INDEX_MAX_CHARS) break;
-    kept.push(entry);
+    let group = groups.get(entry.library);
+    if (!group) {
+      group = { library: entry.library, root: entry.root, index: entry.index, shown: 0, total: 0, entries: [] };
+      groups.set(entry.library, group);
+      used += entry.library.length + entry.root.length + entry.index.length;
+    }
+    group.total += 1;
+    if (entry.kind === 'own') continue;
+    const ref = toLibraryEntryRef(entry);
+    const size = ref.path.length + ref.title.length + ref.summary.length;
+    if (full || listed >= MAX_LIBRARY_ENTRIES || used + size > LIBRARY_INDEX_MAX_CHARS) {
+      full = true;
+      truncated = true;
+      continue;
+    }
+    group.entries.push(ref);
+    group.shown += 1;
+    listed += 1;
     used += size;
   }
-  return kept;
+  return { groups: [...groups.values()], truncated };
 }
 
 function toSkillRef(skill: SkillSummary): SkillRef {
@@ -223,15 +282,16 @@ function applyBudget(
   profile: MemoryEntry[],
   chat: MemoryEntry[],
   maxChars: number,
-): { profile: string[]; chat: string[]; truncated: boolean } {
+): { profile: string[]; chat: string[]; profileTruncated: boolean; chatTruncated: boolean } {
   const keptChat: string[] = [];
   const keptProfile: string[] = [];
   let used = 0;
-  let truncated = false;
+  let chatTruncated = false;
+  let profileTruncated = false;
 
   for (const entry of [...chat].reverse()) {
     if (used + entry.text.length > maxChars) {
-      truncated = true;
+      chatTruncated = true;
       break;
     }
     keptChat.unshift(entry.text);
@@ -239,14 +299,14 @@ function applyBudget(
   }
   for (const entry of [...profile].reverse()) {
     if (used + entry.text.length > maxChars) {
-      truncated = true;
+      profileTruncated = true;
       break;
     }
     keptProfile.unshift(entry.text);
     used += entry.text.length;
   }
 
-  return { profile: keptProfile, chat: keptChat, truncated };
+  return { profile: keptProfile, chat: keptChat, profileTruncated, chatTruncated };
 }
 
 /** Without the Read hook nothing opens the window, so the prompt must not promise it. */

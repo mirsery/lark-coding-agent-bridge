@@ -300,6 +300,12 @@ export interface KnowledgeLibraryConfig {
   read?: string[];
   /** Absent: the library is read-only. */
   write?: KnowledgeLibraryWrite;
+  /**
+   * `false`: keep the mirror, the index file and the write window, but put
+   * nothing of the library into the prompt — the bot studies it on schedule
+   * and distils what it needs into its own knowledge instead.
+   */
+  inject?: false;
 }
 
 export interface KnowledgeLibraryWrite {
@@ -923,6 +929,7 @@ function normalizeKnowledge(input: unknown): KnowledgeConfig | undefined {
       ...(ref ? { ref } : {}),
       ...(read.length > 0 ? { read } : {}),
       ...(write ? { write } : {}),
+      ...(item.inject === false ? { inject: false as const } : {}),
     });
   }
   if (interval === undefined && libraries.length === 0) return undefined;

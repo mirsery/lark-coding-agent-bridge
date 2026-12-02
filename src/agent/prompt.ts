@@ -101,7 +101,8 @@ export interface BridgePromptKnowledge {
   profileMemory?: string[];
   chatMemory?: string[];
   skills?: Array<{ name: string; description: string; path: string; source?: string; external?: true }>;
-  truncated?: boolean;
+  /** Sections that left something out to stay inside their budget. */
+  truncated?: string[];
 }
 
 export interface BuildAgentPromptInput {

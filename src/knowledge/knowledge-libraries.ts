@@ -40,6 +40,14 @@ export interface LibraryEntry {
    * (a sibling of the own one). `other`: anything else the globs let in.
    */
   kind: 'shared' | 'own' | 'other' | 'personal';
+  /** Path relative to the mirror root. */
+  rel: string;
+  /** The mirror root (resolved), so the prompt can name it once per library. */
+  root: string;
+  /** File listing every indexed entry of this library with its full summary. */
+  index: string;
+  /** The library is studied on schedule, not put into the prompt. */
+  inject?: false;
 }
 
 /** A library the agent may write to right now. */
@@ -102,6 +110,7 @@ export class KnowledgeLibraries {
   private readonly mirrors: SkillLibraries;
   private readonly hookCommand: readonly string[];
   private readonly now: () => number;
+  private readonly writtenIndex = new Map<string, string>();
 
   constructor(opts: {
     dir: string;
@@ -129,6 +138,11 @@ export class KnowledgeLibraries {
 
   workDir(name: string): string {
     return `${this.mirrorDir(name)}.work`;
+  }
+
+  /** Full index of a library, rewritten whenever its entries change. */
+  indexFile(name: string): string {
+    return `${this.mirrorDir(name)}.index.md`;
   }
 
   windowFile(name: string): string {
@@ -161,6 +175,8 @@ export class KnowledgeLibraries {
   /** Delete the mirror, the window and the work clone, unpushed work included. The caller drops the config entry. */
   async remove(name: string): Promise<void> {
     await rm(this.windowFile(name), { force: true });
+    await rm(this.indexFile(name), { force: true });
+    this.writtenIndex.delete(this.indexFile(name));
     await rm(this.workDir(name), { recursive: true, force: true });
     await this.mirrors.remove(name);
   }
@@ -170,12 +186,33 @@ export class KnowledgeLibraries {
   /** Every indexed file of every library: shared first, then own, other, other bots' notes. */
   async listEntries(): Promise<LibraryEntry[]> {
     const all: LibraryEntry[] = [];
-    for (const library of this.libraries()) all.push(...(await this.scan(library)));
+    for (const library of this.libraries()) {
+      const entries = await this.scan(library);
+      await this.writeIndex(library.name, entries);
+      all.push(...entries);
+    }
     const rank: Record<LibraryEntry['kind'], number> = { shared: 0, own: 1, other: 2, personal: 3 };
     return all
       .map((entry, index) => ({ entry, index }))
       .sort((a, b) => rank[a.entry.kind] - rank[b.entry.kind] || a.index - b.index)
       .map(({ entry }) => entry);
+  }
+
+  /**
+   * Keep `<name>.index.md` in step with the entries. The prompt only carries
+   * what fits its budget; this file is where the agent finds the rest.
+   * Written only when the content changed (this runs before every turn).
+   */
+  private async writeIndex(name: string, entries: LibraryEntry[]): Promise<void> {
+    const file = this.indexFile(name);
+    const body = renderLibraryIndex(name, entries);
+    if (this.writtenIndex.get(file) === body) return;
+    try {
+      if ((await readFile(file, 'utf8').catch(() => undefined)) !== body) await writeFileAtomic(file, body);
+      this.writtenIndex.set(file, body);
+    } catch (err) {
+      log.warn('knowledge-lib', 'index-write-failed', { library: name, err: String(err) });
+    }
   }
 
   private async scan(library: KnowledgeLibraryConfig): Promise<LibraryEntry[]> {
@@ -205,7 +242,16 @@ export class KnowledgeLibraries {
       }
       const header = parseEntryHeader(rel, raw);
       if (!header) continue;
-      entries.push({ library: library.name, path: file, ...header, kind: entryKind(rel, library.write?.self) });
+      entries.push({
+        library: library.name,
+        path: file,
+        ...header,
+        kind: entryKind(rel, library.write?.self),
+        rel,
+        root,
+        index: this.indexFile(library.name),
+        ...(library.inject === false ? { inject: false as const } : {}),
+      });
     }
     return entries;
   }
@@ -464,6 +510,29 @@ export function globToRegExp(glob: string): RegExp {
     }
   }
   return new RegExp(`^${out}$`);
+}
+
+const KIND_LABEL: Record<LibraryEntry['kind'], string> = {
+  shared: 'authoritative',
+  own: 'own',
+  other: 'other',
+  personal: 'personal',
+};
+
+/** One line per entry, grouped the way the prompt ranks them; grep-friendly. */
+export function renderLibraryIndex(name: string, entries: readonly LibraryEntry[]): string {
+  const root = entries[0]?.root ?? '';
+  const lines = [
+    `# ${name} 全量索引`,
+    '',
+    `根目录：${root}`,
+    `共 ${entries.length} 条；每行：[类型] 相对路径 — 标题：摘要。bridge 自动生成，不要手改。`,
+    '',
+  ];
+  for (const entry of entries) {
+    lines.push(`- [${KIND_LABEL[entry.kind]}] ${entry.rel} — ${entry.title}：${entry.summary}`);
+  }
+  return `${lines.join('\n')}\n`;
 }
 
 function entryKind(rel: string, self: string | undefined): LibraryEntry['kind'] {

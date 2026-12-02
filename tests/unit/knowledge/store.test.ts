@@ -209,7 +209,7 @@ describe('prompt injection', () => {
     }
 
     const context = await buildKnowledgeContext({ store, scopeId: 'oc_1', maxChars: 100 });
-    expect(context?.truncated).toBe(true);
+    expect(context?.truncated).toEqual(['profileMemory', 'chatMemory']);
     expect(context?.chatMemory).toHaveLength(5);
     expect(context?.chatMemory?.at(-1)).toContain('chat-9');
     expect(context?.profileMemory ?? []).toHaveLength(0);

@@ -148,9 +148,18 @@ describe('knowledge libraries', { timeout: 30_000 }, () => {
     store.setLibrarySource(libraries);
 
     const closed = await buildKnowledgeContext({ store, scopeId: 'oc_x' });
-    expect(closed?.libraryKnowledge?.map((entry) => entry.title)).toEqual(['站点查询不是只读的', '自己的笔记', '别人的笔记']);
-    expect(closed?.libraryKnowledge?.[0]).toMatchObject({ library: 'dept', authoritative: true });
-    expect(closed?.libraryKnowledge?.[2]).toMatchObject({ personal: true });
+    const [group] = closed?.libraryKnowledge ?? [];
+    // The bot's own notes stay out of the prompt; they are in the index file.
+    expect(group).toMatchObject({ library: 'dept', shown: 2, total: 3, index: libraries.indexFile('dept') });
+    expect(group?.entries.map((entry) => entry.title)).toEqual(['站点查询不是只读的', '别人的笔记']);
+    expect(group?.entries[0]).toMatchObject({ authoritative: true });
+    expect(group?.entries[0]?.path.startsWith('shared/')).toBe(true);
+    expect(group?.entries[1]).toMatchObject({ personal: true });
+    expect(closed?.truncated).toBeUndefined();
+    const index = await readFile(libraries.indexFile('dept'), 'utf8');
+    expect(index).toContain('共 3 条');
+    expect(index).toContain('[own] bots/cc/');
+    expect(index).toContain('自己的笔记：CC 记下的做法');
     expect(closed?.libraryWrite).toBeUndefined();
 
     await libraries.openForJob('weekly');
@@ -169,7 +178,18 @@ describe('knowledge libraries', { timeout: 30_000 }, () => {
     now += 181 * 60_000;
     const later = await buildKnowledgeContext({ store, scopeId: 'oc_x' });
     expect(later?.libraryWrite).toBeUndefined();
-    expect(await readdir(join(root, 'knowledge-libraries'))).toEqual(['dept']);
+    expect(await readdir(join(root, 'knowledge-libraries'))).toEqual(['dept', 'dept.index.md']);
+  });
+
+  it('keeps a library with inject: false out of the prompt but still writes its index file', async () => {
+    config = [{ ...config[0]!, inject: false }];
+    await libraries.sync();
+    const store = new KnowledgeStore(join(root, 'knowledge'));
+    store.setLibrarySource(libraries);
+
+    const context = await buildKnowledgeContext({ store, scopeId: 'oc_x' });
+    expect(context?.libraryKnowledge).toBeUndefined();
+    expect(await readFile(libraries.indexFile('dept'), 'utf8')).toContain('站点查询不是只读的');
   });
 
   it('opens a window only for the jobs a library lists', async () => {
