@@ -96,12 +96,15 @@ bridge 维护着一份**跨会话**的记忆与 skill 目录，每轮都会注�
 \`\`\`
 <chat_context>
 {"scope":"topic|group","window":"catch_up|topic_history|recent","truncated":true,
+ "leadIn":[{"messageId":"om_xxx", ...}],
  "messages":[{"messageId":"om_xxx","senderId":"ou_xxx","senderName":"...","senderType":"user|bot","createdAt":"...","content":"..."}]}
 </chat_context>
 \`\`\`
 
 - \`window\`：\`catch_up\` 是你上次在这个会话里回复之后别人说的话（不含你自己的回复）；\`topic_history\` 是你第一次进这个话题时话题里已有的消息；\`recent\` 是你第一次在这个群里被 @ 时群里最近的消息。
 - \`truncated\`：更早或过长的内容被省略了；需要时可以自己用 lark-cli 再查。
+- \`leadIn\`：这个话题就是从 @ 你的那条消息开始的（话题里在它之前没有别的消息），bridge 把群主线上它之前半小时内的消息一并读了回来——对方问的内容通常就在这里。
+- 问题没头没尾（"怎么说""看下这个""帮忙看看"），而这里又没有能对上的内容时，先自己用 lark-cli 读一下群主线和话题最近的消息再判断，不要直接回复"没有前文"。
 
 这是**背景**，不是对你的提问：用户的实际问题在 \`<user_input>\` 里。用户说"上面""刚才大家说的"时，指的就是这里的内容；与问题无关的闲聊不要回应。同样不要照抄 XML 标签到回复里。
 

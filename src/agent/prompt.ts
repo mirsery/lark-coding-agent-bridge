@@ -69,6 +69,11 @@ export interface BridgePromptChatContext {
   window: BridgePromptChatContextWindow;
   /** Older or longer content was left out to stay within limits. */
   truncated?: boolean;
+  /**
+   * A topic the @-mention itself opened: the group's main timeline right
+   * before it, where the material the mention asks about was posted.
+   */
+  leadIn?: BridgePromptContextMessage[];
   messages: BridgePromptContextMessage[];
 }
 
@@ -130,7 +135,7 @@ export function buildAgentPrompt(input: BuildAgentPromptInput): string {
       ? promptSection('bridge_instructions', input.instructions)
       : undefined,
     input.knowledge ? promptSection('bridge_knowledge', input.knowledge) : undefined,
-    input.chatContext && input.chatContext.messages.length > 0
+    input.chatContext && (input.chatContext.messages.length > 0 || (input.chatContext.leadIn?.length ?? 0) > 0)
       ? promptSection('chat_context', input.chatContext)
       : undefined,
     input.quotedMessages && input.quotedMessages.length > 0

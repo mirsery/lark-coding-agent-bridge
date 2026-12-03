@@ -19,6 +19,12 @@ import { fetchSubTreeItems, normalizeItemToQuoted, preExpandInteractive, type Qu
  *    which already sit in the session.
  *  - `topic_history`: first engagement in a topic — the topic so far.
  *  - `recent`: first engagement in a group — its latest messages.
+ *
+ * A topic that the @-mention itself opened (someone posts material on the
+ * main timeline, then "@bot 怎么说" as its own message, which a reply turns
+ * into a topic) has no history: `topic_history` comes back empty while the
+ * question sits just above it. `planTopicLeadIn` then reads the main timeline
+ * right before the mention as the topic's lead-in.
  */
 
 export const CHAT_CONTEXT_LIMITS = {
@@ -27,6 +33,9 @@ export const CHAT_CONTEXT_LIMITS = {
   recentMessages: 20,
   /** How far back `recent` looks. */
   recentWindowMs: 12 * 60 * 60_000,
+  /** How far back a topic's lead-in looks on the main timeline. */
+  leadInWindowMs: 30 * 60_000,
+  leadInMessages: 10,
   /** Per message; longer content is cut with a marker. */
   messageChars: 4000,
   /** Across the block; the oldest messages are dropped first. */
@@ -101,6 +110,33 @@ export function planChatContext(input: {
     window: 'recent',
     afterMs: input.untilMs - CHAT_CONTEXT_LIMITS.recentWindowMs,
     maxMessages: CHAT_CONTEXT_LIMITS.recentMessages,
+    excludeOwn: false,
+  };
+}
+
+/**
+ * After a first topic read, decide whether to also read the main timeline
+ * just before the batch: only when nothing the topic returned predates the
+ * batch's oldest message — i.e. the mention opened the topic. A message whose
+ * creation time is unknown might be the root, so it counts as history.
+ */
+export function planTopicLeadIn(input: {
+  chatId: string;
+  topicPlan: ChatContextPlan;
+  topicMessages: ReadonlyArray<Pick<QuotedContext, 'createdAt'>>;
+  batchOldestMs: number;
+}): ChatContextPlan | undefined {
+  if (input.topicPlan.window !== 'topic_history' || input.topicPlan.container !== 'thread') return undefined;
+  if (!Number.isFinite(input.batchOldestMs) || input.batchOldestMs <= 0) return undefined;
+  const hasHistory = input.topicMessages.some((m) => !(Date.parse(m.createdAt) >= input.batchOldestMs));
+  if (hasHistory) return undefined;
+  return {
+    container: 'chat',
+    containerId: input.chatId,
+    window: 'recent',
+    afterMs: input.batchOldestMs - CHAT_CONTEXT_LIMITS.leadInWindowMs,
+    untilMs: input.batchOldestMs - 1,
+    maxMessages: CHAT_CONTEXT_LIMITS.leadInMessages,
     excludeOwn: false,
   };
 }

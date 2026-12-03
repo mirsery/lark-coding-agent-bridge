@@ -7,6 +7,7 @@ import {
   ChatContextCursorStore,
   fetchChatContext,
   planChatContext,
+  planTopicLeadIn,
   type ChatContextPlan,
 } from '../../../src/bot/chat-context';
 import { createTmpProfile, type TmpProfile } from '../../helpers/tmp-profile';
@@ -56,6 +57,54 @@ describe('planChatContext', () => {
   it('skips a scope whose session predates the cursor, and a topic message with no thread', () => {
     expect(planChatContext({ ...base, mode: 'group', hasSession: true })).toBeUndefined();
     expect(planChatContext({ ...base, mode: 'topic', hasSession: false })).toBeUndefined();
+  });
+});
+
+describe('planTopicLeadIn', () => {
+  const topicPlan = planChatContext({ chatId: 'oc_1', untilMs: UNTIL, mode: 'topic', threadId: 'omt_1', hasSession: false })!;
+  const at = (ms: number) => ({ createdAt: new Date(ms).toISOString() });
+
+  it('reads the main timeline right before a topic the mention itself opened', () => {
+    // "@CC 怎么说" posted right under a card on the main timeline: another bot
+    // replies in thread first, so it becomes a topic root with nothing above it.
+    const plan = planTopicLeadIn({ chatId: 'oc_1', topicPlan, topicMessages: [], batchOldestMs: UNTIL });
+    expect(plan).toMatchObject({
+      container: 'chat',
+      containerId: 'oc_1',
+      afterMs: UNTIL - CHAT_CONTEXT_LIMITS.leadInWindowMs,
+      untilMs: UNTIL - 1,
+      maxMessages: CHAT_CONTEXT_LIMITS.leadInMessages,
+      excludeOwn: false,
+    });
+    // Replies that landed in the topic after the mention don't count as history.
+    expect(
+      planTopicLeadIn({ chatId: 'oc_1', topicPlan, topicMessages: [at(UNTIL + 5000)], batchOldestMs: UNTIL }),
+    ).toBeDefined();
+  });
+
+  it('leaves a topic alone when it already has messages before the mention', () => {
+    expect(
+      planTopicLeadIn({ chatId: 'oc_1', topicPlan, topicMessages: [at(UNTIL - 1000)], batchOldestMs: UNTIL }),
+    ).toBeUndefined();
+    // Unknown creation time: can't tell it isn't the root, so don't guess.
+    expect(
+      planTopicLeadIn({ chatId: 'oc_1', topicPlan, topicMessages: [{ createdAt: '' }], batchOldestMs: UNTIL }),
+    ).toBeUndefined();
+  });
+
+  it('only applies to a first read of a topic', () => {
+    const catchUp = planChatContext({
+      chatId: 'oc_1',
+      untilMs: UNTIL,
+      mode: 'topic',
+      threadId: 'omt_1',
+      cursorMs: UNTIL - 5000,
+      hasSession: true,
+    })!;
+    const recent = planChatContext({ chatId: 'oc_1', untilMs: UNTIL, mode: 'group', hasSession: false })!;
+    for (const plan of [catchUp, recent]) {
+      expect(planTopicLeadIn({ chatId: 'oc_1', topicPlan: plan, topicMessages: [], batchOldestMs: UNTIL })).toBeUndefined();
+    }
   });
 });
 

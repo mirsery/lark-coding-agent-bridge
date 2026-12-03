@@ -401,6 +401,84 @@ describe('topic message quote handling', () => {
     expect(topicBlock).not.toContain('om_at_in_topic');
   });
 
+  it('reads the main timeline before a topic that the mention itself opened', async () => {
+    // A card lands on the main timeline, then "@Bridge @OtherBot 怎么说" is posted
+    // as its own message. The other bot replies in thread first, so the bridge
+    // sees a topic whose root is the mention — the topic itself holds nothing
+    // to go on; the question is the card just above it.
+    const h = await createHarness({
+      chatMode: 'group',
+      threadMessages: [
+        textItem('om_at_root', 'ou_user', 1760000014000, '@Bridge @OtherBot 怎么说'),
+      ],
+      chatMessages: [
+        textItem('om_old', 'ou_asker', 1760000014000 - 2 * 60 * 60_000, 'yesterday small talk'),
+        textItem('om_card', 'ou_user', 1760000000000, 'Problems with telemetry: 充放电能量不累计'),
+        textItem('om_at_root', 'ou_user', 1760000014000, '@Bridge @OtherBot 怎么说'),
+      ],
+    });
+
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_at_root',
+        rootId: 'om_at_root',
+        parentId: 'om_at_root',
+        threadId: 'omt_opened',
+        content: '@Bridge @OtherBot 怎么说',
+        createTime: 1760000014000,
+      }),
+    );
+    await waitFor(() => h.agent.runOptions.length === 1);
+
+    expect(h.channel.rawClient.im.v1.message.list).toHaveBeenCalledWith(
+      expect.objectContaining({
+        params: expect.objectContaining({ container_id_type: 'thread', container_id: 'omt_opened' }),
+      }),
+    );
+    expect(h.channel.rawClient.im.v1.message.list).toHaveBeenCalledWith(
+      expect.objectContaining({
+        params: expect.objectContaining({ container_id_type: 'chat', container_id: 'oc_topic_chat' }),
+      }),
+    );
+    const prompt = h.agent.runOptions[0]?.prompt ?? '';
+    const block = prompt.slice(prompt.indexOf('<chat_context>'), prompt.indexOf('</chat_context>'));
+    expect(block).toContain('"scope":"topic"');
+    expect(block).toContain('"leadIn"');
+    expect(block).toContain('充放电能量不累计');
+    expect(block).not.toContain('yesterday small talk');
+    expect(block).not.toContain('om_at_root');
+  });
+
+  it('does not read the main timeline when the topic already has its own history', async () => {
+    const h = await createHarness({
+      chatMode: 'topic',
+      threadMessages: [
+        textItem('om_topic_root', 'ou_asker', 1760000000000, 'the real upstream question'),
+        textItem('om_at_in_topic', 'ou_user', 1760000001000, '@Bridge 看下这个'),
+      ],
+    });
+
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_at_in_topic',
+        rootId: 'om_topic_root',
+        parentId: 'om_topic_root',
+        threadId: 'omt_topic',
+        content: '@Bridge 看下这个',
+      }),
+    );
+    await waitFor(() => h.agent.runOptions.length === 1);
+
+    expect(h.channel.rawClient.im.v1.message.list).not.toHaveBeenCalledWith(
+      expect.objectContaining({ params: expect.objectContaining({ container_id_type: 'chat' }) }),
+    );
+    expect(h.agent.runOptions[0]?.prompt ?? '').not.toContain('"leadIn"');
+  });
+
   it('catches up on what the topic said since the last run, leaving out its own replies', async () => {
     // Between two @-mentions the bot receives nothing, so a colleague's
     // follow-up in the topic would be invisible. The second run reads back
@@ -841,6 +919,7 @@ async function createHarness(options: {
   quotedMessages?: Record<string, string>;
   rawThreadIds?: Record<string, string>;
   threadMessages?: Array<Record<string, unknown>>;
+  chatMessages?: Array<Record<string, unknown>>;
   agentEvents?: AgentEvent[];
   onStream?: () => void;
 } = {}):Promise<{
@@ -921,6 +1000,8 @@ function createFakeLarkChannel(options: {
   quotedMessages?: Record<string, string>;
   rawThreadIds?: Record<string, string>;
   threadMessages?: Array<Record<string, unknown>>;
+  /** Main-timeline items for chat-container reads; defaults to `threadMessages`. */
+  chatMessages?: Array<Record<string, unknown>>;
   onStream?: () => void;
 } = {}):FakeLarkChannel & { handlers: MessageHandlerMap } {
   const handlers: MessageHandlerMap = {};
@@ -932,6 +1013,7 @@ function createFakeLarkChannel(options: {
   };
   const rawThreadIds = options.rawThreadIds ?? {};
   const threadMessages = options.threadMessages ?? [];
+  const chatMessages = options.chatMessages ?? threadMessages;
   const onStream = options.onStream;
   return {
     handlers,
@@ -943,7 +1025,12 @@ function createFakeLarkChannel(options: {
       im: {
         v1: {
           message: {
-            list: vi.fn(async () => ({ data: { items: threadMessages, has_more: false } })),
+            list: vi.fn(async (req?: { params?: { container_id_type?: string } }) => ({
+              data: {
+                items: req?.params?.container_id_type === 'chat' ? chatMessages : threadMessages,
+                has_more: false,
+              },
+            })),
           },
           messageReaction: {
             create: vi.fn(async () => ({ data: { reaction_id: 'reaction_1' } })),

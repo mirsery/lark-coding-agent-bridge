@@ -173,7 +173,7 @@ import { createApprovalNotifier } from './approval-notifier';
 import { ProcessPool } from './process-pool';
 import { MemoryGateControl, startHostMemoryMonitor } from './host-memory';
 import { fetchQuotedContext, type QuotedContext } from './quote';
-import { ChatContextCursorStore, fetchChatContext, planChatContext } from './chat-context';
+import { ChatContextCursorStore, fetchChatContext, planChatContext, planTopicLeadIn } from './chat-context';
 import { lookupMessageThreadId } from './thread-id';
 import { ForcedTopicJoiner, replyTargetOf, type ForcedTopic, type ForcedTopicMember } from './forced-topic';
 import { addDoneReaction, addSupplementReaction, addWorkingReaction, removeReaction } from './reaction';
@@ -1861,25 +1861,41 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   });
   let chatContext: BridgePromptChatContext | undefined;
   if (contextPlan) {
-    const fetched = await fetchChatContext(channel, contextPlan, {
+    const contextOpts = {
       chatId,
       ownAppId: controls.profileConfig.accounts.app.id,
       excludeIds: new Set([...batchIds, ...quoteTargets]),
-    });
-    if (fetched.messages.length > 0) {
-      chatContext = {
-        scope: contextPlan.container === 'thread' ? 'topic' : 'group',
-        window: contextPlan.window,
-        ...(fetched.truncated ? { truncated: true } : {}),
-        messages: fetched.messages.map(toPromptContextMessage),
-      };
-    }
+    };
+    const fetched = await fetchChatContext(channel, contextPlan, contextOpts);
     log.info('chat-context', 'fetched', {
       scope,
       window: contextPlan.window,
       count: fetched.messages.length,
       truncated: fetched.truncated,
     });
+    // The mention opened this topic: what it asks about is on the main
+    // timeline just before it.
+    const batchOldestMs = Math.min(...batch.map((m) => m.createTime || Number.POSITIVE_INFINITY));
+    const leadInPlan = planTopicLeadIn({
+      chatId,
+      topicPlan: contextPlan,
+      topicMessages: fetched.messages,
+      batchOldestMs,
+    });
+    const leadIn = leadInPlan ? await fetchChatContext(channel, leadInPlan, contextOpts) : undefined;
+    if (leadInPlan && leadIn) {
+      log.info('chat-context', 'lead-in', { scope, count: leadIn.messages.length, truncated: leadIn.truncated });
+    }
+    const leadInMessages = leadIn?.messages ?? [];
+    if (fetched.messages.length > 0 || leadInMessages.length > 0) {
+      chatContext = {
+        scope: contextPlan.container === 'thread' ? 'topic' : 'group',
+        window: contextPlan.window,
+        ...(fetched.truncated || leadIn?.truncated ? { truncated: true } : {}),
+        ...(leadInMessages.length > 0 ? { leadIn: leadInMessages.map(toPromptContextMessage) } : {}),
+        messages: fetched.messages.map(toPromptContextMessage),
+      };
+    }
   }
 
   // Detect a model switch since this scope's last run. When resuming an
