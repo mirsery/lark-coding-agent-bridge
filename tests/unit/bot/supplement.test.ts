@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { SupplementTarget } from '../../../src/bot/active-runs';
 import {
+  bypassesMentionGate,
   maySupplement,
   supplementPreview,
   supplementSignal,
@@ -96,5 +97,31 @@ describe('run-state supplement marker', () => {
       { kind: 'text', content: '➕ **收到补充**：加上 EUR', streaming: false },
       { kind: 'text', content: '已按补充调整', streaming: true },
     ]);
+  });
+});
+
+describe('bypassesMentionGate', () => {
+  const file = { type: 'file' as const, fileKey: 'f' };
+  const image = { type: 'image' as const, fileKey: 'i' };
+
+  it('lets a file or image posted in a topic with a running task through without an @', () => {
+    expect(bypassesMentionGate([file], true, true)).toBe(true);
+    expect(bypassesMentionGate([image], true, true)).toBe(true);
+  });
+
+  it('only applies inside a topic', () => {
+    expect(bypassesMentionGate([file], false, true)).toBe(false);
+  });
+
+  it('only applies while that topic has a task running', () => {
+    expect(bypassesMentionGate([file], true, false)).toBe(false);
+  });
+
+  it('keeps plain text and other media behind the @ gate', () => {
+    expect(bypassesMentionGate([], true, true)).toBe(false);
+    const sticker = { type: 'sticker' as const, fileKey: 's' };
+    const audio = { type: 'audio' as const, fileKey: 'a' };
+    expect(bypassesMentionGate([sticker], true, true)).toBe(false);
+    expect(bypassesMentionGate([audio], true, true)).toBe(false);
   });
 });

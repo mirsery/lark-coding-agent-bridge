@@ -177,7 +177,7 @@ import { ChatContextCursorStore, fetchChatContext, planChatContext, planTopicLea
 import { lookupMessageThreadId } from './thread-id';
 import { ForcedTopicJoiner, replyTargetOf, type ForcedTopic, type ForcedTopicMember } from './forced-topic';
 import { addDoneReaction, addSupplementReaction, addWorkingReaction, removeReaction } from './reaction';
-import { maySupplement, quotesRun, SUPPLEMENT_INSTRUCTION, supplementPreview, supplementSignal } from './supplement';
+import { bypassesMentionGate, maySupplement, quotesRun, SUPPLEMENT_INSTRUCTION, supplementPreview, supplementSignal } from './supplement';
 import { mediaPlaceholders } from './media-placeholders';
 import { applyRecall, parseRecallEvent, RECALL_EVENT, RecalledMessages, settleEarlyRecalls } from './recall';
 import { detectLocale } from '../card/locale';
@@ -1532,6 +1532,24 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     requireMentionForChat(controls.profileConfig, controls.cfg, msg.chatId) &&
     !msg.mentionedBot
   ) {
+    // Exception: a file or image posted in a topic while its task runs joins
+    // that task (bypassesMentionGate explains why); topics only.
+    if (
+      bypassesMentionGate(emsg.resources, chatMode === 'topic' && Boolean(threadId), Boolean(activeRuns.get(scope))) &&
+      (await tryInjectSupplement({
+        channel,
+        activeRuns,
+        media,
+        controls,
+        msg: emsg,
+        scope,
+        mode: chatMode,
+        ...(deps.recalled ? { recalled: deps.recalled } : {}),
+      }))
+    ) {
+      log.info('intake', 'topic-file-supplement', { scope, msgId: msg.messageId });
+      return;
+    }
     coffeeLeadIns.note(
       coffeeLeadInKey(scope, msg.senderId, channel.botIdentity?.openId),
       parseCoffeeRequest(msg.content.trim(), msg.mentions, channel.botIdentity?.openId),

@@ -36,6 +36,23 @@ export function supplementSignal(
   return undefined;
 }
 
+/**
+ * Groups only hand the bot messages that @ it, so a file someone drops into a
+ * topic while that topic's task is running — often the very spreadsheet the
+ * task is waiting for — used to stop at the mention gate, and the run finished
+ * saying it never arrived. Inside a topic with a running task, a file or image
+ * still goes on to the supplement path (which keeps its own initiator / owner
+ * check). Plain text without an @ stays filtered, and nothing changes outside
+ * a topic or when no task is running there.
+ */
+export function bypassesMentionGate(
+  resources: readonly { type: string }[],
+  inTopic: boolean,
+  runActive: boolean,
+): boolean {
+  return inTopic && runActive && resources.some((r) => r.type === 'file' || r.type === 'image');
+}
+
 /** The quoted message is the run's own trigger or reply — not something new to read. */
 export function quotesRun(quotedMessageId: string, target: SupplementTarget): boolean {
   return target.originIds.has(quotedMessageId) || target.replyIds.has(quotedMessageId);

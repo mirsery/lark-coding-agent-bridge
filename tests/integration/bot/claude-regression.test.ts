@@ -62,6 +62,9 @@ describe('Claude IM regression boundaries', () => {
     expect(source).toContain('requireMentionForChat(controls.profileConfig, controls.cfg, msg.chatId)');
     expect(source).toContain('!msg.mentionedBot');
     expect(source).toContain('msg.chatType !== \'p2p\'');
+    // The one exception: a file or image dropped into a topic while that
+    // topic's task runs is folded into the run instead of being dropped.
+    expect(source).toMatch(/bypassesMentionGate\(emsg\.resources, chatMode === 'topic'[\s\S]{0,120}&&\s*\(await tryInjectSupplement/);
   });
 });
 
