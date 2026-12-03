@@ -220,6 +220,7 @@ describe('fetchChatContext', () => {
     await expect(fetchChatContext(channel, catchUp, { chatId: 'oc_1' })).resolves.toEqual({
       messages: [],
       truncated: false,
+      listedIds: new Set(),
     });
   });
 });

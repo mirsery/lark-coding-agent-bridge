@@ -64,6 +64,11 @@ export interface ChatContextResult {
   messages: QuotedContext[];
   /** More matched than fit (count, page or size caps). */
   truncated: boolean;
+  /**
+   * Every message id the container listed on the pages read, before any
+   * filtering — lets the caller tell whether a message sits in the thread.
+   */
+  listedIds: Set<string>;
 }
 
 /**
@@ -202,7 +207,7 @@ export async function fetchChatContext(
       window: plan.window,
       err: err instanceof Error ? err.message : String(err),
     });
-    return { messages: [], truncated: false };
+    return { messages: [], truncated: false, listedIds: new Set<string>() };
   }
 
   relevant.sort((a, b) => createdMs(a) - createdMs(b));
@@ -235,7 +240,7 @@ export async function fetchChatContext(
     start -= 1;
   }
   if (start > 0) truncated = true;
-  return { messages: normalized.slice(start), truncated };
+  return { messages: normalized.slice(start), truncated, listedIds: seen };
 }
 
 function createdMs(item: ApiMessageItem): number {

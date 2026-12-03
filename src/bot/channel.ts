@@ -1882,6 +1882,26 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       topicMessages: fetched.messages,
       batchOldestMs,
     });
+    // That opener may be a quote-reply to a main-timeline message: a thread
+    // root whose root_id / parent_id point outside the thread. For in-topic
+    // messages that pointer is the topic root and is skipped as structure
+    // (replyQuoteTargetForMessage), so recover it here as a real quote.
+    if (leadInPlan) {
+      for (const target of topicOpenerQuoteTargets(batch, fetched.listedIds)) {
+        if (quoteTargets.includes(target) || batchIds.has(target)) continue;
+        const q = await fetchQuotedContext(channel, target);
+        if (!q) continue;
+        quotes.push(q);
+        quoteTargets.push(target);
+        contextOpts.excludeIds.add(target);
+        log.info('quote', 'fetched', {
+          messageId: target,
+          type: q.rawContentType,
+          contentChars: q.content.length,
+          topicOpener: true,
+        });
+      }
+    }
     const leadIn = leadInPlan ? await fetchChatContext(channel, leadInPlan, contextOpts) : undefined;
     if (leadInPlan && leadIn) {
       log.info('chat-context', 'lead-in', { scope, count: leadIn.messages.length, truncated: leadIn.truncated });
@@ -3778,6 +3798,21 @@ function mergeMentions(batch: NormalizedMessage[]): BridgePromptMention[] {
         ...(mention.isBot !== undefined ? { isBot: mention.isBot } : {}),
       });
     }
+  }
+  return out;
+}
+
+/**
+ * Batch messages that opened their topic by quote-replying a message outside
+ * it: listed in the thread, while the root they point at is not.
+ */
+function topicOpenerQuoteTargets(batch: NormalizedMessage[], threadIds: Set<string>): string[] {
+  const out: string[] = [];
+  for (const m of batch) {
+    const target = m.replyToMessageId;
+    if (!m.threadId || !target || target !== m.rootId || target === m.messageId) continue;
+    if (!threadIds.has(m.messageId) || threadIds.has(target)) continue;
+    if (!out.includes(target)) out.push(target);
   }
   return out;
 }

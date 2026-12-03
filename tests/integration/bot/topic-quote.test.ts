@@ -451,6 +451,45 @@ describe('topic message quote handling', () => {
     expect(block).not.toContain('om_at_root');
   });
 
+  it('keeps the quote when a quote-reply to a main-timeline message becomes a topic', async () => {
+    // The real 2026-12-03 shape: a card on the main timeline, then a quote-reply
+    // "@Bridge @OtherBot 怎么说" to it. Another bot answers in thread, so the
+    // quote-reply becomes a thread root whose root_id / parent_id still point
+    // at the card — outside the thread. That pointer is a quote, not topic
+    // structure, and the card must reach the agent.
+    const h = await createHarness({
+      chatMode: 'group',
+      quotedMessages: { om_card: 'Problems with telemetry: 充放电能量不累计' },
+      threadMessages: [textItem('om_quote_at', 'ou_user', 1760000014000, '@Bridge @OtherBot 怎么说')],
+      chatMessages: [
+        textItem('om_card', 'ou_user', 1760000000000, 'Problems with telemetry: 充放电能量不累计'),
+        textItem('om_quote_at', 'ou_user', 1760000014000, '@Bridge @OtherBot 怎么说'),
+      ],
+    });
+
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_quote_at',
+        rootId: 'om_card',
+        parentId: 'om_card',
+        threadId: 'omt_opened',
+        content: '@Bridge @OtherBot 怎么说',
+        createTime: 1760000014000,
+      }),
+    );
+    await waitFor(() => h.agent.runOptions.length === 1);
+
+    expect(h.channel.fetchRawMessage).toHaveBeenCalledWith('om_card', expect.anything());
+    const prompt = h.agent.runOptions[0]?.prompt ?? '';
+    const quoteBlock = prompt.slice(prompt.indexOf('<quoted_messages>'), prompt.indexOf('</quoted_messages>'));
+    expect(quoteBlock).toContain('充放电能量不累计');
+    // Quoted already — not repeated in the lead-in.
+    const block = prompt.slice(prompt.indexOf('<chat_context>'), prompt.indexOf('</chat_context>'));
+    expect(block).not.toContain('om_card');
+  });
+
   it('does not read the main timeline when the topic already has its own history', async () => {
     const h = await createHarness({
       chatMode: 'topic',
