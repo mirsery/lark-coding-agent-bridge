@@ -30,6 +30,7 @@ export function formatDreamStatus(view: DreamStatusView): string {
     `- 知识库：${view.targets.knowledge.url ? `\`${view.targets.knowledge.url}\`` : `⚠️ ${view.targets.knowledge.problem}`}`,
     `- skill 库：${view.targets.skills.library ? `\`${view.targets.skills.library}\`` : `⚠️ ${view.targets.skills.problem}`}`,
     `- 每轮上限：${settings.maxSessions} 个会话、${settings.maxInputChars} 字符、${settings.maxRunMinutes} 分钟；会话空闲 ${settings.minIdleMinutes} 分钟后才读${settings.scopes ? `；只读 ${settings.scopes.length} 个指定会话` : ''}`,
+    `- 精炼：${settings.refine ? '开（合并 / 过时直接改写原条目，冲突只标记）' : '关（合并 / 冲突 / 过时只做标记）'}${settings.referenceNotes.length > 0 ? `；参照 ${settings.referenceNotes.length} 份笔记索引` : ''}`,
     `- 已登记会话：${view.trackedSessions} 个`,
     `- 已开 Draft PR：${view.openedPrs} 个（\`/dream prs\` 看审核状态）${view.pendingDrafts > 0 ? `；待重试草稿 ${view.pendingDrafts} 个` : ''}`,
   ];

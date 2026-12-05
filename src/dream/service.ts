@@ -23,7 +23,8 @@ import { evaluateRunPolicy, type RunPolicyAllow } from '../policy/run-policy';
 import type { RunExecution, SubmitRunInput } from '../runtime/run-executor';
 import type { SessionCatalog, SessionCatalogEntry } from '../session/catalog';
 import { acquireDreamLocks, type HeldDreamLocks } from './lock';
-import { buildDreamScopePrompt } from './prompt';
+import { buildDreamScopePrompt, type ReferenceNote } from './prompt';
+import { loadReferenceNotes } from './reference';
 import {
   parseDreamOutput,
   validateDreamProposals,
@@ -45,6 +46,7 @@ import {
   pullRequestState,
   pushDraft,
   revertDraft,
+  applyFlagsDraft,
   writeKnowledgeDraft,
   writeSkillDraft,
   type RepoSpec,
@@ -674,9 +676,10 @@ export class DreamService {
       return this.finish(run.id, deferred.length > 0 && !resumed ? 'deferred' : 'succeeded', note);
     }
 
-    const [profileMemory, skills] = await Promise.all([
+    const [profileMemory, skills, referenceNotes] = await Promise.all([
       this.deps.knowledge.listMemories({ kind: 'profile' }),
       this.deps.knowledge.listSkills(),
+      loadReferenceNotes(this.deps.knowledge.dir, settings.referenceNotes),
     ]);
     const deadline = this.now() + settings.maxRunMinutes * 60_000;
     const additions: MemoryAddition[] = [];
@@ -702,6 +705,8 @@ export class DreamService {
         profileMemory,
         chatMemory,
         skills,
+        refine: settings.refine,
+        referenceNotes,
         remainingMs: remaining,
         signal,
       });
@@ -792,6 +797,8 @@ export class DreamService {
       profileMemory: MemoryEntry[];
       chatMemory: MemoryEntry[];
       skills: SkillSummary[];
+      refine: boolean;
+      referenceNotes: ReferenceNote[];
       remainingMs: number;
       signal: AbortSignal;
     },
@@ -802,6 +809,8 @@ export class DreamService {
       chatMemory: ctx.chatMemory,
       skills: ctx.skills,
       isAdmin: this.deps.isAdmin,
+      refine: ctx.refine,
+      referenceNotes: ctx.referenceNotes,
     });
     const answer = await this.runAgent(`dream:${batch}:${ordinal + 1}`, built.prompt, ctx.actor, ctx.remainingMs, ctx.signal);
     if ('error' in answer) return answer;
@@ -954,22 +963,30 @@ export class DreamService {
     const prepared = await prepareCheckout({ repo: 'knowledge', label: '知识库', url }, dir, target.branch);
     if ('error' in prepared) return this.saveTarget(id, { ...target, error: prepared.error });
     if (signal.aborted) return this.saveTarget(id, { ...target, error: '已取消' });
-    // Merge / conflict / stale flags go into a per-scope review note, so they
-    // show up in the diff and survive the merge as a record; the original
-    // entries are never touched.
-    const reviewEntries: MemoryAddition[] = input.flags.map((flag) => ({
+    // 精炼 on: merge / stale rewrite the entries they name first; whatever
+    // cannot be applied safely falls back to a review mark with its reason.
+    const refine = resolveDreamSettings(this.deps.appConfig().preferences?.dreamTuning).refine;
+    const refined = refine ? await applyFlagsDraft(dir, input.flags) : { files: [], applied: [], skipped: [] };
+    const skippedReason = new Map(refined.skipped.map((item) => [item.flag.hash, item.reason]));
+    const toReview = refine ? refined.skipped.map((item) => item.flag) : input.flags;
+    // Merge / conflict / stale flags that were not applied go into a per-scope
+    // review note, so they show up in the diff and survive the merge as a
+    // record; their entries are not touched.
+    const reviewEntries: MemoryAddition[] = toReview.map((flag) => ({
       kind: 'add',
       scopeId: flag.scopeId,
       target: 'note',
       note: 'dream-review',
-      text: `${flagLine(flag)}（理由：${flag.reason}；来源：${flag.sources.map((ref) => ref.ref).join('、')}；批次 ${id}）`,
+      text: `${flagLine(flag)}（理由：${flag.reason}；来源：${flag.sources.map((ref) => ref.ref).join('、')}；批次 ${id}${skippedReason.has(flag.hash) ? `；未自动改：${skippedReason.get(flag.hash)}` : ''}）`,
       reason: flag.reason,
       sources: flag.sources,
       hash: flag.hash,
     }));
     const draft = await writeKnowledgeDraft(dir, [...input.additions, ...reviewEntries]);
+    draft.files = [...new Set([...refined.files, ...draft.files])];
     const written = draft.written.filter((item) => !reviewEntries.includes(item));
-    const writtenFlags = input.flags.filter((flag) => draft.written.some((item) => item.hash === flag.hash && reviewEntries.includes(item)));
+    const writtenFlags = toReview.filter((flag) => draft.written.some((item) => item.hash === flag.hash && reviewEntries.includes(item)));
+    const applied = refined.applied;
     if (draft.files.length === 0) {
       return this.saveTarget(id, {
         ...target,
@@ -979,21 +996,23 @@ export class DreamService {
         checkoutDir: dir,
       });
     }
-    const title = knowledgePrTitle(id, written.length + writtenFlags.length);
+    const title = knowledgePrTitle(id, written.length + writtenFlags.length + applied.length);
     const body = knowledgePrBody({
       batchId: id,
       profile: this.deps.profile,
       written,
+      applied,
       flags: writtenFlags,
+      skippedReasons: skippedReason,
       duplicates: draft.duplicates.length,
       rejected: input.rejected.filter((item) => item.kind !== 'skill'),
       legend: input.legend,
     });
     return this.commitTarget(
       id,
-      { ...target, base: prepared.base, items: written.length + writtenFlags.length, checkoutDir: dir, title, body },
+      { ...target, base: prepared.base, items: written.length + writtenFlags.length + applied.length, checkoutDir: dir, title, body },
       draft.files,
-      `记忆 / 笔记 ${written.length} 条，待确认标记 ${writtenFlags.length} 条`,
+      `记忆 / 笔记 ${written.length} 条，${applied.length > 0 ? `精炼 ${applied.length} 条，` : ''}待确认标记 ${writtenFlags.length} 条`,
     );
   }
 

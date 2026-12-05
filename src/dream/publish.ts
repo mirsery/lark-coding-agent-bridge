@@ -7,7 +7,7 @@ import { describeGhFailure, findPullRequestForBranch } from '../git/pr';
 import { maskUrlCredentials } from '../knowledge/libraries';
 import { defaultMemoryHeader, parseMemoryEntries, parseSkillHeader, sanitizeScopeId } from '../knowledge/store';
 import { isPlausibleGitUrl } from '../knowledge/sync';
-import { normalizeText, type MemoryAddition, type SkillProposal } from './proposal';
+import { normalizeText, type MemoryAddition, type MemoryFlag, type SkillProposal } from './proposal';
 
 /**
  * The deterministic publishing half of 梦境整理: a fresh checkout of the target
@@ -130,6 +130,75 @@ export async function writeKnowledgeDraft(
     written.push(addition);
   }
   return { files: [...files], written, duplicates, errors };
+}
+
+/** One `- [id] text` bullet. */
+const ENTRY_LINE_RE = /^-\s*\[([0-9a-f]{6})\]\s*(.*)$/;
+
+/**
+ * 精炼: apply merge / stale flags to the entries they name in the checkout.
+ * A merge keeps its first id with the merged text and drops the rest; a stale
+ * flag drops its entries. Anything that cannot be applied safely is handed
+ * back with a reason and stays a review mark: conflicts, entries split across
+ * the profile and a chat, profile entries without an admin's own words behind
+ * the flag, and entries the latest baseline no longer holds as the run saw them.
+ */
+export async function applyFlagsDraft(
+  dir: string,
+  flags: readonly MemoryFlag[],
+): Promise<{ files: string[]; applied: MemoryFlag[]; skipped: Array<{ flag: MemoryFlag; reason: string }> }> {
+  const files = new Set<string>();
+  const applied: MemoryFlag[] = [];
+  const skipped: Array<{ flag: MemoryFlag; reason: string }> = [];
+  for (const flag of flags) {
+    const result = await applyFlag(dir, flag);
+    if ('reason' in result) {
+      skipped.push({ flag, reason: result.reason });
+      continue;
+    }
+    files.add(result.file);
+    applied.push(flag);
+  }
+  return { files: [...files], applied, skipped };
+}
+
+async function applyFlag(dir: string, flag: MemoryFlag): Promise<{ file: string } | { reason: string }> {
+  if (flag.kind === 'conflict') return { reason: '冲突只做标记' };
+  const where = new Set(flag.ids.map((entry) => entry.where));
+  if (where.size !== 1) return { reason: '条目跨全局和本会话，不自动改' };
+  const target = flag.ids[0]!.where;
+  if (target === 'profile' && !flag.sources.some((source) => source.admin)) {
+    return { reason: '改全局记忆需要管理员本人的直接发言作依据' };
+  }
+  if (flag.kind === 'merge' && (flag.ids.length < 2 || !flag.text)) return { reason: '合并建议不完整' };
+  const rel = target === 'profile' ? 'MEMORY.md' : `chats/${sanitizeScopeId(flag.scopeId)}.md`;
+  if (!KNOWLEDGE_PATH_RE.test(rel)) return { reason: `路径越界：${rel}` };
+  const file = join(dir, ...rel.split('/'));
+  if (!(await isInsideReal(dir, dirname(file))) || (await isSymlink(file))) return { reason: `路径越界：${rel}` };
+  const current = await readIfExists(file);
+  if (!current) return { reason: '最新基线里没有这个记忆文件' };
+  const lines = current.split('\n');
+  const at = new Map<string, number>();
+  lines.forEach((line, index) => {
+    const match = ENTRY_LINE_RE.exec(line.trim());
+    if (match?.[1] && !at.has(match[1])) at.set(match[1], index);
+  });
+  for (const entry of flag.ids) {
+    const index = at.get(entry.id);
+    const match = index === undefined ? null : ENTRY_LINE_RE.exec(lines[index]!.trim());
+    if (!match || normalizeText(match[2] ?? '') !== normalizeText(entry.text)) {
+      return { reason: `最新基线里 ${entry.id} 已被改动或删除` };
+    }
+  }
+  const drop = new Set(flag.ids.map((entry) => at.get(entry.id)!));
+  if (flag.kind === 'merge') {
+    const keep = at.get(flag.ids[0]!.id)!;
+    drop.delete(keep);
+    lines[keep] = `- [${flag.ids[0]!.id}] ${flag.text}`;
+  }
+  const next = lines.filter((_, index) => !drop.has(index)).join('\n').replace(/\s*$/, '');
+  await writeFile(file, `${next}\n`, 'utf8');
+  return { file: rel };
 }
 
 export function knowledgePath(addition: Pick<MemoryAddition, 'target' | 'scopeId' | 'note'>): string {

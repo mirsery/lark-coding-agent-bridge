@@ -379,6 +379,18 @@ export interface DreamTuning {
   skillLibrary?: string;
   /** Only these chat / topic scopes. Absent: every chat scope. */
   scopes?: string[];
+  /**
+   * 精炼: merge / stale proposals rewrite the entries they name in the draft
+   * (merge keeps the first id with the merged text, stale removes them) instead
+   * of only being listed for review. Conflicts are always only listed. Default off.
+   */
+  refine?: boolean;
+  /**
+   * Knowledge-repo-relative `.md` files (an index of notes kept by hand, say)
+   * every scope's run reads as reference, so it does not propose what they
+   * already say. Read from the local knowledge directory; at most 20 files.
+   */
+  referenceNotes?: string[];
   /** 自动整理: hours a run may start in, `HH:MM-HH:MM` (may wrap midnight). Default `01:00-07:00`. */
   window?: string;
   /** IANA time zone of {@link window}. Default: the host's. */
@@ -420,6 +432,8 @@ export interface DreamSettings {
   minIdleMinutes: number;
   skillLibrary?: string;
   scopes?: string[];
+  refine: boolean;
+  referenceNotes: string[];
   auto: DreamAutoSettings;
 }
 
@@ -440,6 +454,8 @@ export const DREAM_DEFAULTS: DreamSettings = {
   maxInputChars: 120_000,
   maxRunMinutes: 20,
   minIdleMinutes: 30,
+  refine: false,
+  referenceNotes: [],
   auto: DREAM_AUTO_DEFAULTS,
 };
 
@@ -738,6 +754,16 @@ export function resolveDreamSettings(tuning: DreamTuning | undefined): DreamSett
   const scopes = Array.isArray(raw.scopes)
     ? raw.scopes.filter((scope): scope is string => typeof scope === 'string' && scope.trim() !== '').map((scope) => scope.trim())
     : [];
+  const referenceNotes = Array.isArray(raw.referenceNotes)
+    ? [
+        ...new Set(
+          raw.referenceNotes
+            .filter((path): path is string => typeof path === 'string')
+            .map((path) => path.trim())
+            .filter(isSafeReferenceNote),
+        ),
+      ].slice(0, 20)
+    : [];
   return {
     maxSessions: pick(raw.maxSessions, 1, 200, DREAM_DEFAULTS.maxSessions),
     maxInputChars: pick(raw.maxInputChars, 10_000, 1_000_000, DREAM_DEFAULTS.maxInputChars),
@@ -745,6 +771,8 @@ export function resolveDreamSettings(tuning: DreamTuning | undefined): DreamSett
     minIdleMinutes: pick(raw.minIdleMinutes, 0, 7 * 24 * 60, DREAM_DEFAULTS.minIdleMinutes),
     ...(library ? { skillLibrary: library } : {}),
     ...(scopes.length > 0 ? { scopes } : {}),
+    refine: raw.refine === true,
+    referenceNotes,
     auto: {
       window: (typeof raw.window === 'string' ? parseDreamWindow(raw.window) : undefined) ?? DREAM_AUTO_DEFAULTS.window,
       timezone: typeof raw.timezone === 'string' && isTimeZone(raw.timezone.trim()) ? raw.timezone.trim() : DREAM_AUTO_DEFAULTS.timezone,
@@ -757,6 +785,11 @@ export function resolveDreamSettings(tuning: DreamTuning | undefined): DreamSett
       maxQuotaPercent: pick(raw.maxQuotaPercent, 10, 100, DREAM_AUTO_DEFAULTS.maxQuotaPercent),
     },
   };
+}
+
+/** A relative `.md` path inside the knowledge repository: no `..`, no absolute path, no hidden segment. */
+export function isSafeReferenceNote(path: string): boolean {
+  return /^[\w-][\w.-]*(?:\/[\w-][\w.-]*)*\.md$/.test(path) && !path.split('/').some((part) => part === '..' || part.startsWith('.'));
 }
 
 /** `HH:MM-HH:MM` → minutes after midnight; a window that ends where it starts is refused. */

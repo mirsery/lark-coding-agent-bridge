@@ -55,7 +55,11 @@ export function knowledgePrBody(input: {
   batchId: string;
   profile: string;
   written: readonly MemoryAddition[];
+  /** 精炼: merge / stale flags already applied to the entries in this draft. */
+  applied?: readonly MemoryFlag[];
   flags: readonly MemoryFlag[];
+  /** Why a flag was not applied, by hash, when 精炼 is on. */
+  skippedReasons?: ReadonlyMap<string, string>;
   duplicates: number;
   rejected: readonly DreamRejection[];
   legend: readonly SessionLegend[];
@@ -81,12 +85,30 @@ export function knowledgePrBody(input: {
     }
     lines.push('');
   }
+  const applied = input.applied ?? [];
+  if (applied.length > 0) {
+    lines.push(`## 精炼：已改写原条目（${applied.length}）`, '');
+    lines.push('合并的保留第一个 id、换成合并后的写法并删掉其余条目；过时的直接删除。不同意哪条，在这个 PR 里把那处改回去。', '');
+    for (const flag of applied) {
+      lines.push(`- ${appliedLine(flag)}`);
+      lines.push(`  - 理由：${flag.reason}`, `  - 来源：${sources(flag.sources)}`);
+    }
+    lines.push('');
+  }
   if (input.flags.length > 0) {
+    const refining = input.skippedReasons !== undefined;
     lines.push(`## 待人工确认（${input.flags.length}）`, '');
-    lines.push('合并 / 冲突 / 疑似过时只做标记，写在对应范围的 `notes/<scope>/dream-review.md` 里，不改原条目。', '');
+    lines.push(
+      refining
+        ? '下面这些没有自动改（原因写在每条下面），只记在对应范围的 `notes/<scope>/dream-review.md` 里，原条目不动。'
+        : '合并 / 冲突 / 疑似过时只做标记，写在对应范围的 `notes/<scope>/dream-review.md` 里，不改原条目。',
+      '',
+    );
     for (const flag of input.flags) {
       lines.push(`- ${flagLine(flag)}`);
       lines.push(`  - 理由：${flag.reason}`, `  - 来源：${sources(flag.sources)}`);
+      const reason = input.skippedReasons?.get(flag.hash);
+      if (reason) lines.push(`  - 未自动改：${reason}`);
     }
     lines.push('');
   }
@@ -116,6 +138,15 @@ export function skillsPrBody(input: {
 }
 
 /** Bullet text for the review file: what a merge / conflict / stale flag says. */
+/** A merge / stale flag that was applied, in words. */
+export function appliedLine(flag: MemoryFlag): string {
+  const where = flag.ids[0]?.where === 'profile' ? '全局 `MEMORY.md`' : '本会话';
+  const ids = flag.ids.map((entry) => `\`${entry.id}\`「${entry.text}」`).join('、');
+  return flag.kind === 'merge'
+    ? `合并（${where}）${ids} → \`${flag.ids[0]?.id ?? ''}\`「${flag.text ?? ''}」`
+    : `删除过时条目（${where}）${ids}`;
+}
+
 export function flagLine(flag: MemoryFlag): string {
   const ids = flag.ids.map((entry) => `\`${entry.id}\`（${entry.where === 'profile' ? '全局' : '本会话'}）「${entry.text}」`).join('、');
   switch (flag.kind) {

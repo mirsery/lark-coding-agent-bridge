@@ -84,6 +84,8 @@ interface HarnessOptions {
   openPrs?: () => number | undefined;
   busy?: () => boolean;
   memoryScopeOf?: (scopeId: string) => string;
+  /** Extra `dreamTuning` fields. */
+  tuning?: Record<string, unknown>;
 }
 
 async function harness(opts: HarnessOptions = {}) {
@@ -108,7 +110,7 @@ async function harness(opts: HarnessOptions = {}) {
     preferences: {
       dream: opts.dream ?? true,
       ...(opts.auto ? { dreamAuto: true } : {}),
-      dreamTuning: { minIdleMinutes: 0, window: '11:00-13:00', timezone: 'UTC', ...opts.auto },
+      dreamTuning: { minIdleMinutes: 0, window: '11:00-13:00', timezone: 'UTC', ...opts.tuning, ...opts.auto },
     },
   } as unknown as AppConfig;
   const clock = { now: NOW };
@@ -178,6 +180,7 @@ async function harness(opts: HarnessOptions = {}) {
   disposers.push(() => service.dispose());
   return {
     service,
+    memoryIds: { a: String(a.id), b: String(b.id) },
     catalog,
     executor,
     submits,
@@ -212,6 +215,52 @@ function talk(h: Awaited<ReturnType<typeof harness>>, sessionId: string, scopeId
 }
 
 describe('DreamService', { timeout: TIMEOUT }, () => {
+  it('精炼: rewrites merged entries in the draft, reads the reference notes and keeps conflicts as marks', async () => {
+    const h = await harness({
+      tuning: { refine: true, referenceNotes: ['notes/cc-memory/MEMORY.md', '../outside.md', 'notes/missing.md'] },
+      answer: () =>
+        JSON.stringify({
+          memory: [
+            { action: 'merge', ids: [h.memoryIds.a, h.memoryIds.b], text: '周五把周报发到群里', reason: '重复', sources: ['S1#2'] },
+            { action: 'conflict', ids: [h.memoryIds.a], text: '周报改周四发', reason: '说法不同', sources: ['S1#2'] },
+          ],
+          skills: [],
+        }),
+    });
+    await mkdir(join(h.store.dir, 'notes', 'cc-memory'), { recursive: true });
+    await writeFile(join(h.store.dir, 'notes', 'cc-memory', 'MEMORY.md'), '# 索引\n- [发布流程](deploy.md) — 走 ship.md\n');
+    await writeFile(join(root, 'profile', 'outside.md'), '不该被读到');
+    // the remote holds the chat memory the run saw, as a synced knowledge repo does
+    await git(h.store.dir, ['add', 'chats']);
+    await git(h.store.dir, ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'memory']);
+    expect((await git(h.store.dir, ['push', '-q', 'origin', 'HEAD:main'])).ok).toBe(true);
+    talk(h, 's-refine');
+    const started = await h.service.start({ id: 'ou-admin' });
+    if ('error' in started) throw new Error(started.error);
+    await h.service.idle();
+    const run = h.service.runs()[0]!;
+    expect(run.status).toBe('succeeded');
+
+    expect(h.prompts[0]).toContain('reference_notes');
+    expect(h.prompts[0]).toContain('走 ship.md');
+    expect(h.prompts[0]).not.toContain('不该被读到');
+    expect(h.prompts[0]).toContain('merge 和 stale 会直接改写');
+
+    const branch = `dream/${run.id}`;
+    const chat = await showFile(h.knowledgeRemote, branch, 'chats/oc_team.md');
+    expect(chat).toContain(`- [${h.memoryIds.a}] 周五把周报发到群里`);
+    expect(chat).not.toContain(h.memoryIds.b);
+    expect(chat).not.toContain('本群周五发周报');
+    // main is untouched until a human merges
+    expect(await showFile(h.knowledgeRemote, 'main', 'chats/oc_team.md')).toContain(h.memoryIds.b);
+    const review = await showFile(h.knowledgeRemote, branch, 'notes/oc_team/dream-review.md');
+    expect(review).toContain('冲突');
+    expect(review).not.toContain('建议合并');
+    const bodies = (await gh.calls()).map((c) => c.body).filter(Boolean).join('\n');
+    expect(bodies).toContain('精炼：已改写原条目（1）');
+    expect(bodies).toContain('未自动改：冲突只做标记');
+  });
+
   it('turns finished chats into Draft PRs on both repositories and moves the cursors', async () => {
     const h = await harness();
     talk(h, 'sess-1');

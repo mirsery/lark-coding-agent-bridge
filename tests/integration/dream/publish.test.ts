@@ -2,8 +2,10 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { SkillProposal, MemoryAddition } from '../../../src/dream/proposal.js';
+import type { DreamSourceRef } from '../../../src/dream/prompt.js';
+import type { MemoryFlag, SkillProposal, MemoryAddition } from '../../../src/dream/proposal.js';
 import {
+  applyFlagsDraft,
   checkPullRequestAccess,
   commitDraft,
   openDraftPullRequest,
@@ -71,7 +73,55 @@ const skill = (patch: Partial<SkillProposal>): SkillProposal => ({
   ...patch,
 });
 
+const ref = (admin: boolean): DreamSourceRef => ({ ref: 'S1#1', sessionKey: 'k', sessionRef: 'S1', index: 1, admin });
+const flag = (patch: Partial<MemoryFlag>): MemoryFlag => ({
+  kind: 'stale',
+  scopeId: 'oc_team',
+  ids: [],
+  reason: 'r',
+  sources: [ref(false)],
+  hash: Math.random().toString(16),
+  ...patch,
+});
+
 describe('dream publishing', { timeout: TIMEOUT }, () => {
+  it('精炼: applies merge / stale to the entries they name, and hands back what it cannot apply safely', async () => {
+    const remote = await remoteWith('knowledge', {
+      'MEMORY.md': '# Memory\n\n- [aaa111] 回复用中文\n- [aaa222] 旧的全局约定\n',
+      'chats/oc_team.md': '# 本会话\n\n- [bbb111] 本群周五发周报\n- [bbb222] 周报发到群里\n- [bbb333] 已废弃的流程\n- [bbb444] 说法已被人改过\n',
+    });
+    const dir = join(root, 'batches', 'b2', 'knowledge');
+    expect(await prepareCheckout({ repo: 'knowledge', label: '知识库', url: remote }, dir, 'dream/b2')).toEqual({ base: 'main' });
+    const chat = (id: string, text: string) => ({ id, where: 'chat' as const, text });
+    const profile = (id: string, text: string) => ({ id, where: 'profile' as const, text });
+
+    const result = await applyFlagsDraft(dir, [
+      flag({ kind: 'merge', ids: [chat('bbb111', '本群周五发周报'), chat('bbb222', '周报发到群里')], text: '周五把周报发到群里' }),
+      flag({ kind: 'stale', ids: [chat('bbb333', '已废弃的流程')] }),
+      flag({ kind: 'stale', ids: [chat('bbb444', '原来的说法')] }),
+      flag({ kind: 'stale', ids: [profile('aaa222', '旧的全局约定')] }),
+      flag({ kind: 'stale', ids: [profile('aaa222', '旧的全局约定')], sources: [ref(true)] }),
+      flag({ kind: 'conflict', ids: [chat('bbb111', '本群周五发周报')], text: '周四发' }),
+      flag({ kind: 'merge', ids: [profile('aaa111', '回复用中文'), chat('bbb444', '说法已被人改过')], text: 'x', sources: [ref(true)] }),
+      flag({ kind: 'stale', ids: [chat('bbb111', '本群周五发周报')] }),
+    ]);
+
+    expect(result.files.sort()).toEqual(['MEMORY.md', 'chats/oc_team.md']);
+    expect(result.applied).toHaveLength(3);
+    expect(result.skipped.map((item) => item.reason)).toEqual([
+      '最新基线里 bbb444 已被改动或删除',
+      '改全局记忆需要管理员本人的直接发言作依据',
+      '冲突只做标记',
+      '条目跨全局和本会话，不自动改',
+      // the merge before already rewrote this entry
+      '最新基线里 bbb111 已被改动或删除',
+    ]);
+    expect(await readFile(join(dir, 'chats', 'oc_team.md'), 'utf8')).toBe(
+      '# 本会话\n\n- [bbb111] 周五把周报发到群里\n- [bbb444] 说法已被人改过\n',
+    );
+    expect(await readFile(join(dir, 'MEMORY.md'), 'utf8')).toBe('# Memory\n\n- [aaa111] 回复用中文\n');
+  });
+
   it('drafts knowledge on a new branch, pushes it and opens a Draft PR without touching main', async () => {
     const remote = await remoteWith('knowledge', { 'MEMORY.md': '# Memory\n\n- [abc123] 回复用中文\n' });
     const dir = join(root, 'batches', 'b1', 'knowledge');

@@ -122,3 +122,27 @@ describe('resolveDreamSettings auto', () => {
     });
   });
 });
+
+describe('resolveDreamSettings 精炼', () => {
+  it('is off by default and keeps only safe, distinct relative .md reference paths', () => {
+    expect(resolveDreamSettings(undefined)).toMatchObject({ refine: false, referenceNotes: [] });
+    expect(resolveDreamSettings({ refine: 'yes' as unknown as boolean }).refine).toBe(false);
+    const settings = resolveDreamSettings({
+      refine: true,
+      referenceNotes: [
+        'notes/cc-memory/MEMORY.md',
+        ' notes/cc-memory/MEMORY.md ',
+        '../secrets.md',
+        '/etc/passwd.md',
+        'notes/.hidden/x.md',
+        'notes/a/../b.md',
+        'notes/plain.txt',
+        'TOPICS.md',
+        42 as unknown as string,
+      ],
+    });
+    expect(settings.refine).toBe(true);
+    expect(settings.referenceNotes).toEqual(['notes/cc-memory/MEMORY.md', 'TOPICS.md']);
+    expect(resolveDreamSettings({ referenceNotes: Array.from({ length: 30 }, (_, i) => `n${i}.md`) }).referenceNotes).toHaveLength(20);
+  });
+});
