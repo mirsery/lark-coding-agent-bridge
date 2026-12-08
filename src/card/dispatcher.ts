@@ -81,6 +81,8 @@ export interface CardDispatchDeps {
   clearAgentHandoff?: (scope: string) => void;
   callbackPolicyFingerprint?: string;
   callbackPolicyFingerprintForScope?: (scope: string) => string | undefined;
+  /** 应答前已经发起的话题查询（channel.ts 为 toast 查过一次），有就复用。 */
+  threadLookup?: Promise<string | undefined>;
 }
 
 export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
@@ -217,7 +219,7 @@ async function resolveScope(
   // Match message intake: a carrier thread_id is stronger than cached chat
   // mode (groups converted to topics can still resolve as ordinary groups).
   // One API call per click; could cache by messageId if it ever becomes hot.
-  const threadId = await lookupMessageThreadId(deps.channel, deps.evt.messageId);
+  const threadId = await (deps.threadLookup ?? lookupMessageThreadId(deps.channel, deps.evt.messageId));
   if (!threadId) {
     // Fall back to plain chatId. Better to land in the chat's "default"
     // scope than fail the click silently.

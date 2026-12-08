@@ -30,7 +30,13 @@ import {
   type BridgePromptQuotedMessage,
 } from '../agent/prompt';
 import type { AgentAdapter, AgentEvent, RunRequester } from '../agent/types';
-import { ackThenRun, cardActionLagMs } from '../card/ack';
+import {
+  ackThenRun,
+  callbackClickToast,
+  cardActionLagMs,
+  isAgentCallbackClick,
+  withLookupTimeout,
+} from '../card/ack';
 import { handleCardAction } from '../card/dispatcher';
 import { CallbackAuth, operatorForAction } from '../card/callback-auth';
 import { CallbackNonceStore } from '../card/callback-store';
@@ -832,6 +838,10 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       if (lagMs !== undefined && lagMs > 2_000) {
         log.warn('cardAction', 'late-delivery', { chatId: evt.chatId, msgId: evt.messageId, lagMs });
       }
+      // 转给 agent 的点击先查卡片所在话题，应答时用它说明是否在排队（见 callbackClickToast）。
+      const threadLookup = isAgentCallbackClick(evt.action.value)
+        ? lookupMessageThreadId(channel, evt.messageId)
+        : undefined;
       ackThenRun(() => withTrace({ chatId: evt.chatId, msgId: evt.messageId }, async () => {
         await handleCardAction({
           channel,
@@ -849,8 +859,14 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           callbackAuth,
           clearAgentHandoff,
           callbackPolicyFingerprintForScope: (scope) => activePolicyFingerprints.get(scope),
+          ...(threadLookup ? { threadLookup } : {}),
         });
       }), (err) => log.fail('cardAction', err));
+      if (!threadLookup) return undefined;
+      // 飞书 3 秒内要应答，话题查询最多等 1.5 秒。
+      return withLookupTimeout(threadLookup, 1_500).then((threadId) =>
+        callbackClickToast(evt.chatId, threadId, (scope) => activeRuns.get(scope) !== undefined),
+      );
     },
     comment: async (evt) => {
       await withTrace({ chatId: 'comment' }, async () => {
