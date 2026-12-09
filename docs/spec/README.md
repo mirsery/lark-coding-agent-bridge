@@ -1,0 +1,12 @@
+# Bridge 行为规格
+
+这里记录能从飞书、控制台或命令行观察和验证的行为。以 README、实现和回归测试为起点建立基线。规则使用稳定编号，测试和变更说明引用编号。改动取舍见 [BDR](../bdr/README.md)，开发步骤见 [STDD](../dev/stdd.md)。
+
+| 规则 | 行为 | 验证位置 |
+| --- | --- | --- |
+| IM-01 | 同一飞书会话的消息依序处理。当前任务支持追加时，同一发起人或 bot 主人的显式补充进入当前任务。 | [消息流](../../tests/integration/bot/markdown-stream-startup-failure.test.ts) |
+| IM-02 | 每个 profile 可选择回复方式。普通回复、进度更新和最终结果按该选择发送。卡片更新失败时，回复仍应通过现有补发路径送达。 | [消息流](../../tests/integration/bot/markdown-stream-startup-failure.test.ts)、[飞书回复方式](../../README.zh.md#回复展示与-cot) |
+| IM-03 | 交互回复卡展示运行状态和最终结果。运行中可终止，适用时在最终卡提供代码复制。 | [运行卡测试](../../tests/unit/card/live-card.test.ts) |
+| CFG-01 | 每个 profile 独立保存回复等偏好。缺失的偏好使用默认值，飞书配置面板和 Web 控制台读取并更新同一份 profile 配置。 | [配置卡测试](../../tests/unit/card/config-card.test.ts)、[控制台测试](../../tests/integration/ui/server.test.ts) |
+| AUTH-01 | bridge 按请求身份、会话和 profile 策略决定权限。需要授权的按钮点击和工具审批沿用各自的权限与状态检查。 | [访问控制](../../README.zh.md#访问控制)、[卡片分发实现](../../src/card/dispatcher.ts)、[审批卡测试](../../tests/unit/card/approval-cards.test.ts) |
+| OPS-01 | 系统服务可单独启动、重启或查询指定 profile。重启后应重新连到飞书，未完成任务按现有恢复约定处理。 | [后台运行](../../README.zh.md#后台运行)、[重启说明](../dev/restart-bridge.md) |

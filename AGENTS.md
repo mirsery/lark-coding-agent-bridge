@@ -18,6 +18,8 @@
 
 ## 迭代流程
 
+行为改动遵循 [STDD 开发流程](docs/dev/stdd.md)。从 [项目 spec](docs/spec/README.md) 查现状，先写行为规格和验收测试。涉及持久取舍时维护 [BDR](docs/bdr/README.md)。
+
 每个改动按这个顺序走，不跳步：
 
 1. **独立 worktree**：`git -C ~/workspace/lark-coding-agent-bridge worktree add ~/workspace/.worktrees/bridge-<topic> -b <type>/<topic> main`，再 `ln -s ~/workspace/lark-coding-agent-bridge/node_modules node_modules`。不在主 checkout 上直接改。
