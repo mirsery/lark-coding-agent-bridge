@@ -56,6 +56,8 @@ import {
 import { renderText } from '../card/text-renderer';
 import { tryHandleCommand, type Controls } from '../commands';
 import { coffeeLeadInKey, coffeeLeadIns, parseCoffeeRequest } from '../commands/coffee-intent';
+import { getCardTheme } from '../config/card-theme';
+import { readProfileCardTheme } from '../config/profile-store';
 import type { AppConfig } from '../config/schema';
 import {
   effortPrefForChat,
@@ -2469,7 +2471,11 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       reasoning: { content: '', active: false },
     };
   };
+  const configuredTheme = replyMode === 'card'
+    ? await readProfileCardTheme(controls.configPath, controls.profile).catch(() => undefined)
+    : undefined;
   const cardRenderOptions: RunCardRenderOptions = {
+    theme: configuredTheme ?? getCardTheme(controls.cfg.preferences?.cardTheme),
     meta: {
       title: channel.botIdentity?.name ?? controls.profile,
       agent: capability.agentId,

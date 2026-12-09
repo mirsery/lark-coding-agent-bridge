@@ -1,3 +1,4 @@
+import { CARD_THEMES, getCardTheme, type CardTheme } from '../config/card-theme';
 import type { EffortSource } from '../config/schema';
 import { runningToolLabel } from './run-activity';
 import { extractCodeBlocks } from './code-snippets';
@@ -44,6 +45,7 @@ export interface RunCardMeta {
 }
 
 export interface RunCardRenderOptions {
+  theme?: CardTheme;
   signCallback?: (action: string) => string;
   meta?: RunCardMeta;
   /** Live clock for the running footer. See {@link RunActivity}. */
@@ -77,6 +79,7 @@ export interface RunActivity {
 export const STALL_WARN_MS = 3 * 60_000;
 
 export function renderCard(state: RunState, options: RunCardRenderOptions = {}): object {
+  const palette = CARD_THEMES[getCardTheme(options.theme)];
   const elements: object[] = [];
 
   if (state.reasoning.content) {
@@ -89,7 +92,7 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
         elements.push(markdown(group.content));
       }
     } else {
-      elements.push(...renderToolGroup(group.tools, state.terminal !== 'running'));
+      elements.push(...renderToolGroup(group.tools, state.terminal !== 'running', palette.accent));
     }
   }
 
@@ -125,21 +128,21 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
       streaming_mode: state.terminal === 'running',
       summary: { content: summaryText(state) },
     },
-    ...(options.meta ? { header: cardHeader(options.meta.title, state.terminal) } : {}),
+    ...(options.meta ? { header: cardHeader(options.meta.title, state.terminal, palette.header) } : {}),
     body: { elements },
   });
 }
 
-/** Coloured title bar: purple while healthy, red on failure, orange while
+/** Coloured title bar: themed while healthy, red on failure, orange while
  * paused for quota, grey when cut short. */
-function cardHeader(title: string, terminal: Terminal): object {
+function cardHeader(title: string, terminal: Terminal, themeColor: string): object {
   const template =
     terminal === 'error'
       ? 'red'
       : terminal === 'paused'
         ? 'orange'
         : terminal === 'running' || terminal === 'done'
-          ? 'purple'
+          ? themeColor
           : 'grey';
   return {
     template,
@@ -190,19 +193,19 @@ function* groupBlocks(blocks: Block[]): Generator<Group> {
   if (toolBuf.length > 0) yield { kind: 'tools', tools: toolBuf };
 }
 
-function renderToolGroup(tools: ToolEntry[], finalized: boolean): object[] {
+function renderToolGroup(tools: ToolEntry[], finalized: boolean, accent: string): object[] {
   if (tools.length === 0) return [];
   if (tools.length < COLLAPSE_TOOL_THRESHOLD) {
     return tools.map((t) => toolPanel(t, false));
   }
   if (finalized) {
-    return [collapsedToolSummary(tools, true)];
+    return [collapsedToolSummary(tools, true, accent)];
   }
   // Running: collapse prior tools, keep latest visible.
   const prior = tools.slice(0, -1);
   const latest = tools[tools.length - 1];
   const out: object[] = [];
-  if (prior.length > 0) out.push(collapsedToolSummary(prior, false));
+  if (prior.length > 0) out.push(collapsedToolSummary(prior, false, accent));
   if (latest) out.push(toolPanel(latest, true));
   return out;
 }
@@ -238,7 +241,7 @@ function toolPanel(tool: ToolEntry, expanded: boolean): object {
  * The latest-running tool, when applicable, is rendered separately via
  * `toolPanel(latest, true)` so live observation isn't sacrificed.
  */
-function collapsedToolSummary(tools: ToolEntry[], finalized: boolean): object {
+function collapsedToolSummary(tools: ToolEntry[], finalized: boolean, accent: string): object {
   const suffix = finalized ? '（已结束）' : '';
   const title = `☕ **${tools.length} 个工具调用${suffix}**`;
   const headerList = tools.map((t) => `- ${toolHeaderText(t)}`).join('\n');
@@ -246,7 +249,7 @@ function collapsedToolSummary(tools: ToolEntry[], finalized: boolean): object {
     tag: 'collapsible_panel',
     expanded: false,
     header: panelHeader(title),
-    border: { color: 'blue', corner_radius: '5px' },
+    border: { color: accent, corner_radius: '5px' },
     vertical_spacing: '8px',
     padding: '8px 8px 8px 8px',
     elements: [{ tag: 'markdown', content: headerList, text_size: 'notation' }],

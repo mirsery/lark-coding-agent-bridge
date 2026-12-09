@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 import * as lockfile from 'proper-lockfile';
 import { isAgentKind } from '../agent/registry';
 import { writeFileAtomic } from '../platform/atomic-write';
+import { getCardTheme, type CardTheme } from './card-theme';
 import { resolveAppPaths } from './app-paths';
 import {
   normalizeProfileConfig,
@@ -20,6 +21,13 @@ export async function loadRootConfig(path: string): Promise<RootConfig | undefin
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw err;
   }
+}
+
+/** Read the current preference, including saves made by a separate console process. */
+export async function readProfileCardTheme(path: string, profile: string): Promise<CardTheme | undefined> {
+  const profiles = (await loadRootConfig(path))?.profiles;
+  if (!profiles || !Object.hasOwn(profiles, profile)) return undefined;
+  return getCardTheme(profiles[profile]?.preferences.cardTheme);
 }
 
 function normalizeRootConfig(root: RootConfig): RootConfig {

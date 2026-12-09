@@ -1,3 +1,5 @@
+import type { CardTheme } from "../../../src/config/card-theme";
+
 /** An agent id from the backend registry (src/agent/registry.ts); the server validates it. */
 export type AgentKind = string;
 export type ProfileMode = "personal" | "team";
@@ -59,6 +61,7 @@ export interface ConfigView {
   effortOptions: ModelOption[];
   effortHint: string;
   messageReply: MessageReply;
+  cardTheme: CardTheme;
   showToolCalls: boolean;
   forceReplyInThread: boolean;
   smartSession: boolean;

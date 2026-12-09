@@ -21,6 +21,16 @@ const base: ConfigFormOpts = {
   knownChats: [],
 };
 
+describe('CARD-01 theme setting', () => {
+  it('offers the three themes and shows the saved selection', () => {
+    const opts = { ...base, cardTheme: 'turquoise' as const };
+    const select = findNamedSelect(configFormCard(opts), 'card_theme');
+    expect(select?.options?.map((option) => option.value)).toEqual(['classic', 'blue', 'turquoise']);
+    expect(select?.initial_option).toBe('turquoise');
+    expect(JSON.stringify(configSavedCard(opts))).toContain('青绿');
+  });
+});
+
 describe('configFormCard approvals switch', () => {
   it('offers the non-admin approvals switch, set to the current state', () => {
     expect(findNamedSelect(configFormCard(base), 'approvals_enabled')?.initial_option).toBe('off');

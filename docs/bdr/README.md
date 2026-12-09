@@ -5,3 +5,4 @@
 | 编号 | 决定 | 状态 |
 | --- | --- | --- |
 | [0001](0001-spec-and-test-driven-development.md) | 规范和测试先于实现 | 已采用 |
+| [0002](0002-card-theme.md) | 回复与确认卡共用 profile 主题 | 已采用 |

@@ -6,6 +6,7 @@ import type { AgentEvent } from '../../../src/agent/types.js';
 import type { AutoResumer } from '../../../src/bot/auto-resume.js';
 import type { FakeAgentEvents, FakeBackgroundTurn, FakePause } from '../../helpers/fake-agent.js';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema.js';
+import { createRootConfig, saveRootConfig } from '../../../src/config/profile-store.js';
 import { log } from '../../../src/core/logger.js';
 import { SessionStore } from '../../../src/session/store.js';
 import { WorkspaceStore } from '../../../src/workspace/store.js';
@@ -869,6 +870,9 @@ describe('markdown stream startup failures', () => {
         });
       }),
     });
+    h.controls.configPath = join(h.tmp.root, 'config.json');
+    const saved = { ...h.profileConfig, preferences: { ...h.profileConfig.preferences, cardTheme: 'turquoise' as const } };
+    await saveRootConfig(createRootConfig(h.controls.profile, saved), h.controls.configPath);
     await startTestBridge(h);
 
     await h.channel.handlers.message?.(message('om_card_broken', 'run'));
@@ -880,6 +884,7 @@ describe('markdown stream startup failures', () => {
     // …and the frozen card is replaced with the answer.
     expect(h.channel.updated[0]?.messageId).toBe('om_card_msg');
     expect(JSON.stringify(h.channel.updated[0]?.card)).toContain('ANSWER_SENTINEL');
+    expect(h.channel.updated[0]?.card).toMatchObject({ header: { template: 'turquoise' } });
   });
 
   it('takes the stuck-card notice back once the card updates again', async () => {

@@ -274,6 +274,12 @@ describe('profile schema', () => {
     });
   });
 
+  it('CARD-01 keeps known card themes and drops invalid stored values', () => {
+    const profile = { schemaVersion: 2, agentKind: 'claude', accounts: { app } };
+    expect(normalizeProfileConfig({ ...profile, preferences: { cardTheme: 'blue' } }).preferences.cardTheme).toBe('blue');
+    expect(normalizeProfileConfig({ ...profile, preferences: { cardTheme: 'constructor' } }).preferences.cardTheme).toBeUndefined();
+  });
+
   it('drops invalid legacy message reply values instead of blocking config load', () => {
     const cfg = normalizeProfileConfig({
       schemaVersion: 2,

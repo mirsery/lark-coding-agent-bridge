@@ -1,3 +1,5 @@
+import type { CardTheme } from './card-theme';
+
 export type TenantBrand = 'feishu' | 'lark';
 
 /**
@@ -115,6 +117,7 @@ export interface AppPreferences {
   forceReplyInThread?: boolean;
   /** Reply rendering mode for IM (group/p2p) messages. Default 'card'. */
   messageReply?: MessageReplyMode;
+  cardTheme?: CardTheme;
   /**
    * Internal marker: pre-0.1.27 the value `'text'` meant "lightweight
    * streaming markdown card" (what's now called `'markdown'`). On upgrade

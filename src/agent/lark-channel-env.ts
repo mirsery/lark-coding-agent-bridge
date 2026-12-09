@@ -34,9 +34,12 @@ export function buildLarkChannelEnv(context?: LarkChannelEnvContext): NodeJS.Pro
   const rootDir = nonEmpty(context?.rootDir);
   if (rootDir) env.LARK_CHANNEL_HOME = rootDir;
 
+  const bridgeConfigPath = nonEmpty(context?.configPath);
+  if (bridgeConfigPath) env.LARK_CHANNEL_BRIDGE_CONFIG = bridgeConfigPath;
+
   const configPath =
     nonEmpty(context?.larkCliSourceConfigFile) ??
-    nonEmpty(context?.configPath) ??
+    bridgeConfigPath ??
     (rootDir ? join(rootDir, 'config.json') : undefined);
   if (configPath) env.LARK_CHANNEL_CONFIG = configPath;
 

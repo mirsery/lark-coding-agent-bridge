@@ -15,6 +15,7 @@ import { isMeetingNo } from '../meeting/api';
 import { checkMeetingPreflight, type MeetingPreflight } from '../meeting/preflight';
 import { describeMeetingError, type MeetingManager, type MeetingPushHealth } from '../meeting/manager';
 import type { MeetingSessionStatus } from '../meeting/session';
+import { getCardTheme, isCardTheme, type CardTheme } from '../config/card-theme';
 import { resolveAppPaths } from '../config/app-paths';
 import { loadRootConfig, runtimeProfileConfig } from '../config/profile-store';
 import {
@@ -72,6 +73,7 @@ export interface ConfigView {
   /** What "跟随默认" means for this agent's CLI, shown under the effort picker. */
   effortHint: string;
   messageReply: MessageReplyMode;
+  cardTheme: CardTheme;
   showToolCalls: boolean;
   forceReplyInThread: boolean;
   smartSession: boolean;
@@ -120,6 +122,7 @@ export function buildConfigView(state: MutableProfileState, live = false): Confi
     })),
     effortHint: agentDescriptor(agentKind).effortDefaultHint,
     messageReply: getMessageReplyMode(state.cfg),
+    cardTheme: getCardTheme(state.cfg.preferences?.cardTheme),
     showToolCalls: getShowToolCalls(state.cfg),
     forceReplyInThread: state.profileConfig.preferences.forceReplyInThread === true,
     smartSession: Boolean(getSmartSession(state.cfg)),
@@ -343,6 +346,7 @@ function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfi
       model,
       effort,
       messageReply,
+      cardTheme: isCardTheme(fv.cardTheme) ? fv.cardTheme : undefined,
       messageReplyMigrated: true,
       forceReplyInThread: typeof fv.forceReplyInThread === 'boolean' ? fv.forceReplyInThread : state.profileConfig.preferences.forceReplyInThread === true,
       showToolCalls,

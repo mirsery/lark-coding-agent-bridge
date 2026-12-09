@@ -1,6 +1,7 @@
 import type { agentFailoverView } from '../runtime/agent-failover';
 import { agentDescriptor } from '../agent/registry';
 import { modelLabel, supportedEfforts, supportedModels } from '../agent/models';
+import { CARD_THEMES, getCardTheme, type CardTheme } from '../config/card-theme';
 import type { KnownChat } from '../bot/lark-info';
 import type { AgentKind, LarkCliIdentityPreset, ProfileMode } from '../config/profile-schema';
 import { EFFORT_LEVEL_LABELS, type CotMessagesMode, type EffortLevel, type MessageReplyMode } from '../config/schema';
@@ -16,6 +17,7 @@ export interface ConfigFormOpts {
   /** Current effort level, or `undefined` for "follow the CLI default". Options come from the profile's agent kind. */
   effort: EffortLevel | undefined;
   messageReply: MessageReplyMode;
+  cardTheme?: CardTheme;
   showToolCalls: boolean;
   forceReplyInThread?: boolean;
   cotMessages: CotMessagesMode;
@@ -337,6 +339,16 @@ export function configFormCard(opts: ConfigFormOpts): object {
                   { text: { tag: 'plain_text', content: '交互卡片' }, value: 'card' },
                 ],
               },
+              { tag: 'markdown', content: '**卡片主题**\n<font color="grey">适用于交互回复卡片和已接入的待确认卡片</font>' },
+              {
+                tag: 'select_static',
+                name: 'card_theme',
+                initial_option: getCardTheme(opts.cardTheme),
+                options: Object.entries(CARD_THEMES).map(([value, theme]) => ({
+                  text: { tag: 'plain_text', content: theme.label },
+                  value,
+                })),
+              },
               { tag: 'markdown', content: '**强制话题回复**\n<font color="grey">群聊和私聊的新请求在独立话题中处理</font>' },
               {
                 tag: 'select_static', name: 'force_reply_in_thread',
@@ -647,6 +659,7 @@ export function configSavedCard(opts: ConfigFormOpts): object {
         ]),
         kvBlock('💬 **消息展示**', [
           ['消息回复方式', replyLabel],
+          ['卡片主题', CARD_THEMES[getCardTheme(opts.cardTheme)].label],
           ['工具调用显示', opts.showToolCalls ? '显示' : '隐藏'],
           ['COT 过程消息', cotLabel],
         ]),

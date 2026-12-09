@@ -13,6 +13,29 @@ function cardText(card: object): string {
   return JSON.stringify(card);
 }
 
+describe('CARD-02 reply theme', () => {
+  it.each([
+    ['running', 'turquoise'],
+    ['done', 'turquoise'],
+    ['error', 'red'],
+    ['paused', 'orange'],
+    ['interrupted', 'grey'],
+  ] as const)('uses the expected title for %s', (terminal, template) => {
+    const card = renderCard({ ...initialState, terminal }, { meta: { title: 'Poki' }, theme: 'turquoise' });
+    expect(card).toMatchObject({ header: { template } });
+  });
+
+  it('applies the custom theme to the tools summary', () => {
+    const state = stateFrom(
+      Array.from({ length: 4 }, (_, i): AgentEvent => ({
+        type: 'tool_use', id: String(i), name: 'Read', input: {},
+      })),
+    );
+    expect(cardText(renderCard(state, { theme: 'turquoise' }))).toContain('"border":{"color":"turquoise"');
+    expect(cardText(renderCard(state))).toContain('"border":{"color":"blue"');
+  });
+});
+
 describe('running card footer clock', () => {
   it('shows elapsed time, time since the last event, and the running tool', () => {
     const state = stateFrom([

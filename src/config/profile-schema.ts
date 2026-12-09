@@ -1,3 +1,4 @@
+import { isCardTheme } from './card-theme';
 import { AGENT_KINDS, isAgentKind, type AgentKind } from '../agent/registry';
 import type {
   AppCredentials,
@@ -647,6 +648,7 @@ function normalizePreferences(
     access: _access,
     requireMentionInGroup: _mention,
     messageReply,
+    cardTheme,
     forceReplyInThread,
     memoryPressureGate,
     codingBoardRoots,
@@ -675,6 +677,7 @@ function normalizePreferences(
     ...(codingBoardRoots?.length ? { codingBoardRoots } : {}),
     ...(topicSessionRetentionMonths !== undefined ? { topicSessionRetentionMonths } : {}),
     ...(messageReply !== undefined && isMessageReply(messageReply) ? { messageReply } : {}),
+    ...(isCardTheme(cardTheme) ? { cardTheme } : {}),
   };
 }
 

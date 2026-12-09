@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { CARD_THEMES, isCardTheme } from "../../../src/config/card-theme";
 import { QRCodeSVG } from "qrcode.react";
 import { apiGet, apiPost } from "@/lib/api";
 import type {
@@ -213,6 +214,7 @@ export function ConfigView({ profile }: { profile: string }) {
         model: cfg.model,
         effort: cfg.effort,
         messageReply: cfg.messageReply,
+        cardTheme: cfg.cardTheme,
         showToolCalls: cfg.showToolCalls,
         forceReplyInThread: cfg.forceReplyInThread,
         smartSession: cfg.smartSession,
@@ -231,7 +233,9 @@ export function ConfigView({ profile }: { profile: string }) {
       setCfg(next);
       setRootsText((next.codingBoardRoots ?? []).join(", "));
       setSavedCount((n) => n + 1);
-      toast.success(next.live ? "已保存，立即生效" : "已保存，下次启动该 profile 生效");
+      toast.success(next.live
+        ? "已保存"
+        : "已保存。卡片主题从下张卡生效，其他设置下次启动生效");
     } catch (e) {
       toast.error(String((e as Error).message ?? e));
     } finally {
@@ -299,6 +303,10 @@ export function ConfigView({ profile }: { profile: string }) {
           <Field label="消息回复方式">
             <SelectRow value={cfg.messageReply} onChange={(v) => set("messageReply", v as ConfigData["messageReply"])}
               options={[["markdown", "消息卡片（默认）"], ["text", "纯文本"], ["card", "交互卡片"]]} />
+          </Field>
+          <Field label="卡片主题" hint="适用于交互回复卡片和已接入的待确认卡片。">
+            <SelectRow value={cfg.cardTheme} onChange={(v) => { if (isCardTheme(v)) set("cardTheme", v); }}
+              options={Object.entries(CARD_THEMES).map(([value, theme]) => [value, theme.label])} />
           </Field>
           <ToggleRow label="强制话题回复" hint="群聊和私聊的新请求在独立话题中处理。" checked={cfg.forceReplyInThread}
             onChange={(v) => set("forceReplyInThread", v)} />

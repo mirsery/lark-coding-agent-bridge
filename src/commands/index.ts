@@ -129,6 +129,8 @@ import {
 } from '../scheduler/command';
 import { formatTime, jobScopeId } from '../scheduler/runner';
 import type { ScheduledJob } from '../scheduler/types';
+import { getCardTheme, isCardTheme } from '../config/card-theme';
+import { readProfileCardTheme } from '../config/profile-store';
 import type { AppConfig, AppPreferences, EffortLevel, MessageReplyMode, TenantBrand } from '../config/schema';
 import {
   getAgentStopGraceMs,
@@ -4290,6 +4292,8 @@ async function showConfigForm(ctx: CommandContext): Promise<void> {
     ),
     effort: getEffort(ctx.controls.cfg),
     messageReply: getMessageReplyMode(ctx.controls.cfg),
+    cardTheme: await readProfileCardTheme(ctx.controls.configPath, ctx.controls.profile).catch(() => undefined)
+      ?? getCardTheme(ctx.controls.cfg.preferences?.cardTheme),
     showToolCalls: getShowToolCalls(ctx.controls.cfg),
     forceReplyInThread: ctx.controls.profileConfig.preferences.forceReplyInThread === true,
     cotMessages: getCotMessages(ctx.controls.cfg),
@@ -4486,6 +4490,7 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
       model,
       effort,
       messageReply,
+      cardTheme: isCardTheme(fv.card_theme) ? fv.card_theme : undefined,
       // Mark the messageReply value as living in the new (post-0.1.27)
       // semantic — `text` now means real plain text, not the lightweight
       // markdown card. Set unconditionally on every submit so a user who
@@ -4581,6 +4586,7 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
         model: modelSelection,
         effort,
         messageReply,
+        cardTheme: getCardTheme(ctx.controls.cfg.preferences?.cardTheme),
         showToolCalls,
         forceReplyInThread,
         cotMessages,

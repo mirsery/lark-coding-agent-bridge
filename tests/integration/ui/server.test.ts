@@ -261,6 +261,20 @@ describe('ui server (supervisor-backed)', () => {
     expect(saved.profiles.claude.mode).toBe('team');
   });
 
+  it('CARD-01 persists a theme for one bot without switching its reply mode', async () => {
+    const url = '/api/config?profile=claude';
+    const before = await json(await get(url, handle.token));
+    expect(before.cardTheme).toBe('classic');
+    const saved = await json(await post(url, handle.token, { cardTheme: 'turquoise' }));
+    expect(saved.cardTheme).toBe('turquoise');
+    expect(saved.messageReply).toBe(before.messageReply);
+    expect((await loadRootConfig(configPath))!.profiles.claude!.preferences.cardTheme).toBe('turquoise');
+    expect(online.get('claude').profileConfig.preferences.cardTheme).toBe('turquoise');
+    expect((await json(await get('/api/config?profile=work', handle.token))).cardTheme).toBe('classic');
+    expect((await json(await post(url, handle.token, { cardTheme: 'invalid' }))).cardTheme).toBe('turquoise');
+    expect((await json(await post(url, handle.token, { cardTheme: 'classic' }))).cardTheme).toBe('classic');
+  });
+
   it('round-trips the memory pressure protection switch', async () => {
     const url = '/api/config?profile=claude';
     expect((await json(await get(url, handle.token))).memoryPressureGate).toBe(false);

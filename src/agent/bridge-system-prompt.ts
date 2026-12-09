@@ -132,6 +132,7 @@ bridge 维护着一份**跨会话**的记忆与 skill 目录，每轮都会注�
 1. 用 \`lark-cli\` 把卡发到 \`bridge_context.chat_id\`：
    \`lark-cli im send-card --chat-id <chat_id> --card '<json>'\`
 2. 卡片用 CardKit 2.0 schema（\`schema: "2.0"\`）。
+   需要对方确认下一步时，卡片写清确认人、要做的事和确认后的结果，回复到原话题。可将待确认卡 JSON 经 stdin 传给 \`lark-channel-bridge card theme-confirmation\`，用返回的 JSON 发送；主题命令失败时使用原卡。点击处理完成后，在原卡或原话题反馈结果。
 3. **如果你希望用户点按钮后回调到你（让你在同一会话里继续处理）**：
    - 按钮的 \`value\` 对象**必须**同时包含 \`__bridge_cb: true\` 和 \`bridge_token: "<signed token>"\`。
    - \`bridge_token\` 必须由 bridge-aware 的 lark-cli 回调签名能力生成；不要猜测、伪造、复用或手写 token。

@@ -10,3 +10,12 @@
 | CFG-01 | 每个 profile 独立保存回复等偏好。缺失的偏好使用默认值，飞书配置面板和 Web 控制台读取并更新同一份 profile 配置。 | [配置卡测试](../../tests/unit/card/config-card.test.ts)、[控制台测试](../../tests/integration/ui/server.test.ts) |
 | AUTH-01 | bridge 按请求身份、会话和 profile 策略决定权限。需要授权的按钮点击和工具审批沿用各自的权限与状态检查。 | [访问控制](../../README.zh.md#访问控制)、[卡片分发实现](../../src/card/dispatcher.ts)、[审批卡测试](../../tests/unit/card/approval-cards.test.ts) |
 | OPS-01 | 系统服务可单独启动、重启或查询指定 profile。重启后应重新连到飞书，未完成任务按现有恢复约定处理。 | [后台运行](../../README.zh.md#后台运行)、[重启说明](../dev/restart-bridge.md) |
+| SESSION-01 | 不同私聊、群或话题的会话独立，继续处理时使用所属会话的历史。主动开新会话或轮换后，后续运行进入新的会话。 | [会话恢复](../../tests/integration/session/resume.test.ts)、[会话轮换](../../tests/integration/session/smart-session-rotation.test.ts) |
+| WORK-01 | 启动任务前按当前会话的工作区和权限策略检查可用路径，工作目录决定本轮执行位置。 | [工作区说明](../../README.zh.md#工作目录)、[路径策略](../../tests/unit/policy/workspace.test.ts) |
+| SCHED-01 | 定时任务按登记的时间和目标会话发起运行。任务使用自己的会话范围，可配置连续运行是否复用会话。 | [定时任务说明](../../README.zh.md#定时任务)、[定时集成测试](../../tests/integration/scheduler/scheduler.test.ts) |
+| KNOW-01 | 会话使用所在 profile 的技能和记忆。订阅库按配置同步，第三方技能固定到审核通过的版本。 | [记忆与技能说明](../../README.zh.md#记忆与-skills)、[技能库集成测试](../../tests/integration/knowledge/libraries.test.ts) |
+| KNOW-02 | 梦境整理只从本次有依据的材料提出变更。成果通过草稿 PR 供人工查看，审核合并后才生效。 | [整理集成测试](../../tests/integration/dream/service.test.ts)、[发布测试](../../tests/integration/dream/publish.test.ts) |
+| MEET-01 | 已配置的会议智能体按会议区分实时会话和产物，各会议独立收集上下文。 | [多会议测试](../../tests/unit/meeting/multi-meeting.test.ts) |
+| BOARD-01 | 编码看板按工作区汇总编码任务、构建与 PR 的状态。终端视图与控制台以看板的快照为输入。 | [看板快照](../../tests/unit/coding-board/snapshot.test.ts)、[命令和看板说明](../../README.zh.md) |
+
+扩展规格：[飞书回复与确认卡主题](card-theme.md)。

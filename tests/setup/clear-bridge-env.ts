@@ -7,6 +7,7 @@ for (const key of [
   'LARK_CHANNEL_PROFILE',
   'LARK_CHANNEL_HOME',
   'LARK_CHANNEL_CONFIG',
+  'LARK_CHANNEL_BRIDGE_CONFIG',
   'LARKSUITE_CLI_CONFIG_DIR',
 ]) {
   delete process.env[key];

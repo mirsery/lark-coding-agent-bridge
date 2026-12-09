@@ -1,3 +1,4 @@
+import { runThemeConfirmation } from './commands/card';
 import { runMonitor } from './commands/monitor';
 import { registerCodingBoard } from './commands/coding-board';
 import { Command } from 'commander';
@@ -85,6 +86,16 @@ program
   .action(runMonitor);
 
 registerCodingBoard(program);
+
+program
+  .command('card')
+  .description('Style bridge cards')
+  .command('theme-confirmation')
+  .description('Apply the profile theme to a CardKit 2.0 confirmation card from stdin')
+  .option('--profile <name>', 'bot profile (defaults to the current bridge context)')
+  .option('-c, --config <path>', 'bridge config file')
+  .action(runThemeConfirmation);
+
 
 program
   .command('migrate')

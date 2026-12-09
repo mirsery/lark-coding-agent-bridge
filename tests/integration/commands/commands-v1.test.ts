@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AutoResumer } from '../../../src/bot/auto-resume';
 import type { NormalizedMessage } from '@larksuite/channel';
 import { ActiveRuns } from '../../../src/bot/active-runs.js';
-import { tryHandleCommand, type CommandContext, type Controls } from '../../../src/commands/index.js';
+import { runCommandHandler, tryHandleCommand, type CommandContext, type Controls } from '../../../src/commands/index.js';
 import { coffeeLeadInKey, coffeeLeadIns } from '../../../src/commands/coffee-intent.js';
 import { createDefaultProfileConfig, type ProfileConfig } from '../../../src/config/profile-schema.js';
 import { createRootConfig, loadRootConfig, saveRootConfig } from '../../../src/config/profile-store.js';
@@ -425,6 +425,31 @@ describe('Bridge command contracts', () => {
     ).resolves.toBe(true);
 
     expect(lastMarkdown(h.channel)).toContain('仅管理员可用');
+  });
+
+  it('CARD-01 saves the theme submitted from the Feishu configuration card', async () => {
+    const h = await createHarness();
+    expect(await h.run('/config', { senderId: 'ou-owner' })).toBe(true);
+    const ctx: CommandContext = {
+      channel: h.channel as unknown as CommandContext['channel'],
+      msg: { ...message('/config', { chatId: 'chat-1', senderId: 'ou-owner' }), messageId: 'om_fake_1' },
+      scope: 'chat-1',
+      chatMode: 'p2p',
+      sessions: h.sessions,
+      workspaces: h.workspaces,
+      agent: h.agent,
+      activeRuns: h.activeRuns,
+      controls: h.controls,
+      formValue: { card_theme: 'blue' },
+      fromCardAction: true,
+    };
+
+    expect(await runCommandHandler('config', 'submit', ctx)).toBe(true);
+    await vi.waitFor(() => {
+      const update = h.channel.rawClient.requests.find(({ method }) => method === 'cardkit.v1.card.update');
+      expect(JSON.stringify(update?.params)).toContain('清爽蓝');
+    }, { timeout: 3000 });
+    expect((await loadRootConfig(h.controls.configPath))?.profiles.claude?.preferences.cardTheme).toBe('blue');
   });
 
   it('does not expose access allowlists through the Lark /config form', async () => {
