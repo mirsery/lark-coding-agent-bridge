@@ -4,6 +4,8 @@ import { catPatch, conversationLabel } from '../../terminal/dashboard';
 import type { MonitorSnapshot } from '../../terminal/monitor';
 import { resolveAppPaths } from '../../config/app-paths';
 import { createMonitorReader, renderMonitor, renderCodingBoard } from '../../terminal/monitor';
+import { selectedProject, type BoardView } from '../../terminal/coding-board';
+import { projectsDir, setProjectMode, type ProjectMode } from '../../coding-board/projects';
 
 export function monitorFrame(text: string): string {
   // Overwrite in place: ED2 may archive the cleared screen in iTerm scrollback.
@@ -11,9 +13,22 @@ export function monitorFrame(text: string): string {
   return '\x1b[H' + text.replace(/\r?\n/g, '\x1b[K\r\n') + '\x1b[K\x1b[J';
 }
 
-/** Coding-board navigation; returns true when the view changed. `o` opens the task's chat in the Feishu / Lark client. */
-export function boardKey(text: string, view: { cursor: number; expanded: boolean }, snapshot?: MonitorSnapshot, open: (url: string) => void = openUrl): boolean {
+/**
+ * Coding-board navigation; returns true when the view changed. `o` opens the task's chat in the Feishu / Lark client,
+ * `p` cycles the selected project, `m` flips its gear (shown at once, written by `toggleMode`).
+ */
+export function boardKey(text: string, view: BoardView, snapshot?: MonitorSnapshot, open: (url: string) => void = openUrl, toggleMode?: (id: string, mode: ProjectMode) => void): boolean {
   const tasks = snapshot?.codingBoard?.tasks ?? [];
+  const projects = (snapshot?.codingBoard?.projects ?? []).filter(p => !p.error);
+  const at = selectedProject(snapshot?.codingBoard, view);
+  if (text === 'p' && at !== undefined) { if (projects.length < 2) return false; view.project = (at + 1) % projects.length; return true; }
+  if (text === 'm' && at !== undefined) {
+    const project = projects[at]!;
+    project.mode = project.mode === 'auto' ? 'manual' : 'auto';
+    view.notice = undefined;
+    toggleMode?.(project.id, project.mode);
+    return true;
+  }
   if (text === 'j' || text === '\x1b[B') { view.cursor = Math.min(view.cursor + 1, Math.max(0, tasks.length - 1)); return true; }
   if (text === 'k' || text === '\x1b[A') { view.cursor = Math.max(0, view.cursor - 1); return true; }
   if (text === '\r' || text === '\n') { view.expanded = !view.expanded; return true; }
@@ -47,7 +62,7 @@ export async function runMonitor(opts: { profile?: string; interval?: string; on
     console.log(opts.json ? JSON.stringify(snap, null, 2) : renderMonitor(snap, process.stdout.columns || 110, 1000, false));
     return;
   }
-  let board = false; const boardView = { cursor: 0, expanded: false };
+  let board = false; const boardView: BoardView = { cursor: 0, expanded: false };
   let paused = false; let stopped = false; let timer: NodeJS.Timeout | undefined;
   let animation: NodeJS.Timeout | undefined;
   let snapshot: MonitorSnapshot | undefined;
@@ -83,7 +98,13 @@ export async function runMonitor(opts: { profile?: string; interval?: string; on
     try { if (!paused) await refresh(); } catch (err) { restore(); console.error((err as Error).message); }
     if (!stopped) timer = setTimeout(() => void tick(), seconds * 1000);
   };
-  const key = (data: Buffer) => { const before = terminalTheme.mode; const text = terminalTheme.input(data.toString()); if (before !== terminalTheme.mode) draw(); if (text === 'q' || text === '\x03') restore(); else if (text === ' ') { paused = !paused; draw(); } else if (text === 'b') { board = !board; draw(); } else if (board && boardKey(text, boardView, snapshot)) draw(); else if (text === 'r') void refresh().catch(restore); };
+  const key = (data: Buffer) => { const before = terminalTheme.mode; const text = terminalTheme.input(data.toString()); if (before !== terminalTheme.mode) draw(); if (text === 'q' || text === '\x03') restore(); else if (text === ' ') { paused = !paused; draw(); } else if (text === 'b') { board = !board; draw(); } else if (board && boardKey(text, boardView, snapshot, openUrl, toggleMode)) draw(); else if (text === 'r') void refresh().catch(restore); };
+  // The gear is written with source `tui`; a failed write is shown in the footer and the refresh restores the stored gear.
+  const toggleMode = (id: string, mode: ProjectMode) => {
+    setProjectMode(projectsDir(root), id, mode, 'tui')
+      .catch((err: unknown) => { boardView.notice = `切换挡位失败：${(err as Error).message}`; })
+      .finally(() => void refresh().catch(restore));
+  };
   const resize = () => { draw(); };
   process.stdout.write('\x1b[?1049h\x1b[?25l');
   process.stdin.setRawMode(true); process.stdin.resume(); process.stdin.on('data', key);

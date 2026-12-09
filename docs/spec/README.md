@@ -17,5 +17,6 @@
 | KNOW-02 | 梦境整理只从本次有依据的材料提出变更。成果通过草稿 PR 供人工查看，审核合并后才生效。 | [整理集成测试](../../tests/integration/dream/service.test.ts)、[发布测试](../../tests/integration/dream/publish.test.ts) |
 | MEET-01 | 已配置的会议智能体按会议区分实时会话和产物，各会议独立收集上下文。 | [多会议测试](../../tests/unit/meeting/multi-meeting.test.ts) |
 | BOARD-01 | 编码看板按工作区汇总编码任务、构建与 PR 的状态。终端视图与控制台以看板的快照为输入。 | [看板快照](../../tests/unit/coding-board/snapshot.test.ts)、[命令和看板说明](../../README.zh.md) |
+| BOARD-02 | 按开发方案登记的项目（里程碑和切片）在看板上显示整体与各里程碑进度、进行中 / 等确认 / 阻塞的切片、下一项和逾期数。项目有自动挡和手动挡，默认自动挡；命令行、终端看板（`m`）和控制台都能切换，开发 skill 在每个检查点用 `coding-board project mode` 读取。重新登记只更新方案结构，保留挡位和已有切片的状态。项目文件损坏时跳过该项目并提示，不覆盖。 | [项目存储与汇总](../../tests/unit/coding-board/projects.test.ts)、[项目命令](../../tests/unit/cli/coding-board-project.test.ts)、[终端看板](../../tests/unit/terminal/coding-board.test.ts)、[控制台接口](../../tests/integration/ui/server.test.ts)、[命令说明](../../README.zh.md#编码任务看板) |
 
 扩展规格：[飞书回复与确认卡主题](card-theme.md)。

@@ -1,9 +1,17 @@
-import type { BoardJob, BoardWorktree, CodingBoardSnapshot, CodingBoardTask, Phase } from '../coding-board/snapshot';
+import type { BoardJob, BoardProject, BoardWorktree, CodingBoardSnapshot, CodingBoardTask, Phase } from '../coding-board/snapshot';
 import { clean, fit, width } from './text';
 import { foreground, type MonitorTheme } from './theme';
 
-/** `cursor: -1` renders a static board (no selection, no key footer) for one-shot output. */
-export interface BoardView { cursor: number; expanded: boolean; offset?: number }
+/** `cursor: -1` renders a static board (no selection, no key footer) for one-shot output. `project` selects the project `m` acts on. */
+export interface BoardView { cursor: number; expanded: boolean; offset?: number; project?: number; notice?: string }
+
+export const GEAR_LABEL = { auto: '自动挡', manual: '手动挡' } as const;
+/** The project `m` / `p` act on: the selected one, clamped; undefined without projects. */
+export function selectedProject(board: CodingBoardSnapshot | undefined, view: Pick<BoardView, 'project'>): number | undefined {
+  const n = board?.projects?.filter(p => !p.error).length ?? 0;
+  return n ? Math.min(Math.max(0, view.project ?? 0), n - 1) : undefined;
+}
+const MD = (date: string) => date.slice(5);
 
 /** Theme colour per phase: cyan running, yellow waiting, red failing, magenta waiting on people, gray done. */
 const PHASE_COLOR: Record<Phase, number> = {
@@ -48,6 +56,14 @@ export function renderCodingBoard(s: { now: number; codingBoard?: CodingBoardSna
   const now = s.now;
   const out: string[] = [];
   const counts = board ? Object.entries(board.counts).map(([k, v]) => `${k} ${v}`).join(' · ') : '';
+  const projects = board?.projects ?? [];
+  if (projects.length) {
+    out.push(heading('项目进度'));
+    const selected = view.cursor < 0 ? undefined : selectedProject(board, view);
+    const many = projects.filter(p => !p.error).length > 1;
+    const choosing = many && selected !== undefined;
+    projects.forEach(p => out.push(...projectLines(p, choosing && projects.filter(x => !x.error)[selected!] === p, choosing)));
+  }
   out.push(heading(`编码任务  ${counts || '无进行中任务'}`));
   if (!board) { out.push(cell('读取中…', w, 90)); }
   else {
@@ -88,6 +104,29 @@ export function renderCodingBoard(s: { now: number; codingBoard?: CodingBoardSna
     if (board.idle) out.push(cell(`另有 ${board.idle} 个闲置 worktree 未显示`, w, 90));
   }
 
+  function projectLines(p: BoardProject, selected: boolean, choosing: boolean): string[] {
+    const mark = selected ? paint('◆', 36) : choosing ? paint('◇', 90) : paint('◆', 35);
+    if (p.error) return [`${mark} ${cell(`${p.id}  ${p.error}`, w - 2, 91)}`];
+    const t = p.totals;
+    const gear = `[${GEAR_LABEL[p.mode]}]`;
+    const count = `${t.done}/${t.total - t.cut}  ${t.percent}%`;
+    const tail = `${p.due ? `截止 ${MD(p.due)}` : ''}`;
+    const late = p.overdue ? `逾期 ${p.overdue}` : '';
+    const titleW = Math.max(8, Math.min(30, w - 60));
+    const barW = Math.max(6, Math.min(20, w - titleW - 50));
+    const filled = Math.round(Math.max(0, Math.min(100, t.percent)) / 100 * barW);
+    const bar = paint('▓'.repeat(filled), 92) + paint('░'.repeat(barW - filled), 90);
+    const head = w < 66 ? `${mark} ${cell(`${p.title} ${gear} ${count} ${tail} ${late}`, w - 2, late ? 91 : 37)}`
+      : `${mark} ${cell(p.title, titleW, selected ? 36 : 37)}  ${paint(gear, p.mode === 'manual' ? 93 : 92)}  ${cell(count, 11)}  ${bar}  ${paint(tail, 90)}${late ? `  ${paint(late, 91)}` : ''}`;
+    const milestones = p.milestones.map(m => `${m.id} ${m.done}/${m.total - m.cut}`).join(' · ');
+    const label = { waiting: '等确认', blocked: '阻塞', doing: '进行中' } as const;
+    const current = p.current.map(i => `${label[i.state as keyof typeof label] ?? i.state} ${i.id} ${i.title}`).join(' · ');
+    const waiting = p.current.some(i => i.state === 'waiting');
+    const now3 = current ? cell(current, w - 4, waiting ? 35 : p.current.some(i => i.state === 'blocked') ? 91 : 36)
+      : cell(p.next ? `下一项 ${p.next.id} ${p.next.title}` : t.total && t.done + t.cut === t.total ? '全部完成' : '没有待做项', w - 4, 90);
+    return [head, `    ${cell(milestones || '没有里程碑', w - 4, 90)}`, `    ${now3}`];
+  }
+
   function detail(task: CodingBoardTask): string[] {
     const lines: string[] = [];
     if (task.nextStep) lines.push(`      ${paint('下一步', 35)}  ${cell(task.nextStep, Math.max(0, w - 14))}`);
@@ -103,7 +142,8 @@ export function renderCodingBoard(s: { now: number; codingBoard?: CodingBoardSna
     return lines;
   }
 
-  const footer = paint(fit('↑↓/jk 选择 · ⏎ 展开 · o 打开话题 · b 返回 · r 刷新 · q 退出', w), 90);
+  const projectKeys = projects.some(p => !p.error) ? `${projects.filter(p => !p.error).length > 1 ? ' · p 切换项目' : ''} · m 切换挡位` : '';
+  const footer = view.notice ? paint(fit(view.notice, w), 91) : paint(fit(`↑↓/jk 选择 · ⏎ 展开 · o 打开话题${projectKeys} · b 返回 · r 刷新 · q 退出`, w), 90);
   // Keep the selected task visible: scroll so its first line sits inside the window.
   const body = height - 1;
   let start = 0;

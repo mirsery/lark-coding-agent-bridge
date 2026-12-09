@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ExternalLink, MessageSquare } from "lucide-react";
-import { apiGet } from "@/lib/api";
-import type { CodingJob, CodingPhase, CodingTask, CodingWorktree, MonitorInfo } from "@/lib/types";
+import { apiGet, apiPost } from "@/lib/api";
+import type { CodingJob, CodingPhase, CodingProject, CodingProjectItem, CodingTask, CodingWorktree, MonitorInfo, ProjectItemState, ProjectMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Card, CardContent } from "@/components/ui/card";
 
@@ -188,6 +188,154 @@ function Detail({ task, now }: { task: CodingTask; now: number }) {
   );
 }
 
+const ITEM_STATE: Record<ProjectItemState, { label: string; tone: string }> = {
+  todo: { label: "待做", tone: "bg-muted text-muted-foreground" },
+  doing: { label: "进行中", tone: "bg-sky-500/15 text-sky-700 dark:text-sky-300" },
+  waiting: { label: "等你确认", tone: "bg-violet-500/20 text-violet-700 dark:text-violet-300" },
+  blocked: { label: "阻塞", tone: "bg-red-500/15 text-red-700 dark:text-red-300" },
+  done: { label: "完成", tone: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" },
+  cut: { label: "砍掉", tone: "bg-muted text-muted-foreground line-through" },
+};
+const GEARS: { mode: ProjectMode; label: string }[] = [{ mode: "auto", label: "自动挡" }, { mode: "manual", label: "手动挡" }];
+
+/** `done/denominator (percent%)`; cut items leave the denominator, as in the percent. */
+const progress = (c: { done: number; total: number; cut: number; percent: number }) => `${c.done}/${c.total - c.cut}（${c.percent}%）`;
+const prHref = (pr: string) => { const m = /^([\w.-]+\/[\w.-]+)#(\d+)$/.exec(pr); return m ? `https://github.com/${m[1]}/pull/${m[2]}` : undefined; };
+
+function Bar({ percent, className }: { percent: number; className?: string }) {
+  return (
+    <div className={cn("h-2 overflow-hidden rounded-full bg-muted", className)} role="progressbar" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
+      <div className="h-full rounded-full bg-emerald-500 transition-[width]" style={{ width: `${Math.max(0, Math.min(100, percent))}%` }} />
+    </div>
+  );
+}
+
+function GearToggle({ mode, busy, onChange }: { mode: ProjectMode; busy: boolean; onChange: (mode: ProjectMode) => void }) {
+  return (
+    <div role="radiogroup" aria-label="挡位" className="inline-flex shrink-0 rounded-lg border bg-muted/40 p-0.5 text-xs">
+      {GEARS.map((g) => (
+        <button
+          key={g.mode}
+          role="radio"
+          aria-checked={mode === g.mode}
+          disabled={busy}
+          onClick={() => { if (mode !== g.mode) onChange(g.mode); }}
+          className={cn("rounded-md px-2.5 py-1 font-medium transition-colors disabled:opacity-60",
+            mode === g.mode ? (g.mode === "manual" ? "bg-amber-500 text-white shadow-sm" : "bg-emerald-600 text-white shadow-sm") : "text-muted-foreground hover:text-foreground")}
+        >
+          {g.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function ItemRow({ item }: { item: CodingProjectItem }) {
+  const href = item.pr ? prHref(item.pr) : undefined;
+  return (
+    <div className="grid grid-cols-[4.5rem_minmax(0,1fr)_5rem_4.5rem_5rem] items-start gap-2 py-1 text-xs">
+      <span className="truncate font-mono text-muted-foreground" title={item.id}>{item.id}</span>
+      <span className="min-w-0">
+        <span className={cn(item.state === "cut" && "text-muted-foreground line-through")}>{item.title}</span>
+        {item.note && <span className="block text-muted-foreground">{item.note}</span>}
+      </span>
+      <span className="truncate text-muted-foreground">{item.track ?? ""}</span>
+      <span className="text-muted-foreground">{item.due ? item.due.slice(5) : ""}</span>
+      <span className="flex flex-col items-start gap-0.5">
+        <span className={cn("whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] font-medium", ITEM_STATE[item.state].tone)}>{ITEM_STATE[item.state].label}</span>
+        {item.pr && (href ? <a className="font-mono text-primary hover:underline" href={href} target="_blank" rel="noreferrer">#{item.pr.split("#")[1]}</a> : <span className="font-mono">{item.pr}</span>)}
+      </span>
+    </div>
+  );
+}
+
+function ProjectCard({ project, mode, busy, error, onMode }: { project: CodingProject; mode: ProjectMode; busy: boolean; error?: string; onMode: (mode: ProjectMode) => void }) {
+  const [open, setOpen] = useState<string | null>(null);
+  if (project.error) {
+    return <Card><CardContent className="p-4 text-sm"><span className="font-mono">{project.id}</span> <span className="text-destructive">{project.error}</span></CardContent></Card>;
+  }
+  const t = project.totals;
+  const chip = (state: ProjectItemState, items: CodingProjectItem[]) => items.map((i) => (
+    <span key={i.id} title={i.note} className={cn("inline-flex max-w-full items-center gap-1 truncate rounded-md px-2 py-0.5 text-xs font-medium", ITEM_STATE[state].tone, state === "waiting" && "ring-1 ring-violet-500/60")}>
+      {ITEM_STATE[state].label} · <span className="font-mono">{i.id}</span> {i.title}
+    </span>
+  ));
+  return (
+    <Card>
+      <CardContent className="space-y-3 p-4">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="min-w-0 flex-1">
+            <p className="truncate font-semibold" title={project.repo}>{project.title}</p>
+            <p className="text-xs text-muted-foreground">
+              {project.due ? `截止 ${project.due}` : "未设截止日期"}
+              {project.overdue > 0 && <span className="ml-2 font-medium text-red-600 dark:text-red-400">逾期 {project.overdue} 项</span>}
+            </p>
+          </div>
+          <GearToggle mode={mode} busy={busy} onChange={onMode} />
+        </div>
+        {error && <p className="text-xs text-destructive">切换挡位失败：{error}</p>}
+        <div className="flex items-center gap-3">
+          <Bar percent={t.percent} className="h-2.5 flex-1" />
+          <span className="shrink-0 text-sm font-medium tabular-nums">{progress(t)}</span>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {chip("waiting", project.current.filter((i) => i.state === "waiting"))}
+          {chip("blocked", project.current.filter((i) => i.state === "blocked"))}
+          {chip("doing", project.current.filter((i) => i.state === "doing"))}
+          {project.next && <span className="text-xs text-muted-foreground">下一项 · <span className="font-mono">{project.next.id}</span> {project.next.title}</span>}
+          {!project.current.length && !project.next && <span className="text-xs text-muted-foreground">{t.total ? "全部完成" : "还没有切片"}</span>}
+        </div>
+        <div className="divide-y divide-border rounded-lg border">
+          {project.milestones.map((m) => (
+            <div key={m.id}>
+              <button onClick={() => setOpen(open === m.id ? null : m.id)} aria-expanded={open === m.id} className="flex w-full items-center gap-3 px-3 py-2 text-left text-xs hover:bg-accent/40">
+                <span className="w-10 shrink-0 font-mono font-semibold">{m.id}</span>
+                <span className="min-w-0 flex-1 truncate">{m.title}</span>
+                <Bar percent={m.percent} className="h-1.5 w-24 shrink-0" />
+                <span className="w-24 shrink-0 text-right tabular-nums text-muted-foreground">{progress(m)}</span>
+                <span className="w-16 shrink-0 text-right text-muted-foreground">{m.due ? m.due.slice(5) : ""}</span>
+              </button>
+              {open === m.id && (
+                <div className="border-t border-border bg-muted/20 px-3 py-1">
+                  {m.items.map((i) => <ItemRow key={i.id} item={i} />)}
+                  {!m.items.length && <p className="py-2 text-xs text-muted-foreground">没有切片</p>}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+/** 项目进度: plan projects registered by the dev skill, with the 自动挡 / 手动挡 gear (BOARD-02). */
+function ProjectsSection({ projects, reload }: { projects: CodingProject[]; reload: () => Promise<void> }) {
+  const [pending, setPending] = useState<Record<string, ProjectMode>>({});
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  if (!projects.length) return null;
+  const change = async (id: string, mode: ProjectMode) => {
+    setPending((p) => ({ ...p, [id]: mode }));
+    setErrors(({ [id]: _, ...rest }) => rest);
+    try { await apiPost(`/api/coding/projects/${encodeURIComponent(id)}/mode`, { mode }); }
+    catch (e) { setErrors((x) => ({ ...x, [id]: String((e as Error).message ?? e) })); }
+    finally {
+      await reload();
+      setPending(({ [id]: _, ...rest }) => rest);
+    }
+  };
+  return (
+    <section className="space-y-2">
+      <h3 className="text-sm font-semibold text-muted-foreground">项目进度</h3>
+      <div className="grid gap-3 xl:grid-cols-2">
+        {projects.map((p) => (
+          <ProjectCard key={p.id} project={p} mode={pending[p.id] ?? p.mode} busy={p.id in pending} error={errors[p.id]} onMode={(m) => void change(p.id, m)} />
+        ))}
+      </div>
+    </section>
+  );
+}
+
 /** 编码任务: discovered worktrees, builds, PRs and sessions, grouped by Jira key. */
 export function CodingView() {
   const [info, setInfo] = useState<MonitorInfo | null>(null);
@@ -236,6 +384,7 @@ export function CodingView() {
         <>
           {board.error && <p className="text-sm text-destructive">{board.error}</p>}
           {board.loading && <p className="text-sm text-muted-foreground">首次扫描仓库中，稍后自动刷新…</p>}
+          <ProjectsSection projects={board.projects ?? []} reload={load} />
           <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
             {[
               { n: board.tasks.length, label: "进行中任务", tone: "" },

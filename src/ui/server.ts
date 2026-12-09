@@ -29,6 +29,7 @@ import { dreamView, mutateDream } from './dream';
 import { knowledgeView, mutateKnowledge, mutateSkills, skillsView } from './knowledge';
 import { listRuns, stopRun } from './runs';
 import { monitorView, type MonitorReader } from './monitor';
+import { setProjectModeView } from './coding';
 import { createMonitorReader } from '../terminal/snapshot';
 import { onboardCreate, onboardState, onboardValidate } from './onboard';
 import { finishQrRegistration, qrStatus, startQrRegistration } from './qr-register';
@@ -165,6 +166,15 @@ async function route(
   // --- status page: bots with quota and sessions, host metrics ---
   if (path === '/api/monitor' && g) {
     sendJson(res, 200, await monitorView(sup, deps.readMonitor, deps.rootDir));
+    return;
+  }
+
+  // --- coding board: plan project gear (自动挡 / 手动挡) ---
+  const projectMode = /^\/api\/coding\/projects\/([^/]+)\/mode$/.exec(path);
+  if (projectMode && p) {
+    let id: string;
+    try { id = decodeURIComponent(projectMode[1]!); } catch { throw new HttpError(404, 'project not found'); }
+    sendJson(res, 200, await setProjectModeView(deps.rootDir, id, await readJsonBody(req)));
     return;
   }
 

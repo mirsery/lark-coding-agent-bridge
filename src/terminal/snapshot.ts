@@ -93,7 +93,7 @@ export function createMonitorReader(intervalMs = 10_000) {
   const metrics = await sampleHost(now);
   const tenants = Object.fromEntries(Object.entries(root?.profiles ?? {}).map(([name, p]) => [name, (p as { accounts?: { app?: { tenant?: string } } }).accounts?.app?.tenant]));
   if (extra.waitForBoard ?? waitForSubscription) await readBoard.settle(rootDir, bots);
-  const codingBoard = await readBoard(rootDir, now, bots, tenants).catch((): CodingBoardSnapshot => ({ observedAt: now, tasks: [], merged: [], queue: [], counts: {}, idle: 0, error: '编码任务读取失败' }));
+  const codingBoard = await readBoard(rootDir, now, bots, tenants).catch((): CodingBoardSnapshot => ({ observedAt: now, tasks: [], merged: [], queue: [], counts: {}, idle: 0, error: '编码任务读取失败', projects: [] }));
   return { now, host: hostname(), cores: cpus().length, load: loadavg()[0] ?? 0, bots, metrics, codingBoard };
   };
 }

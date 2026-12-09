@@ -1,0 +1,16 @@
+import { resolveAppPaths } from '../config/app-paths';
+import { isProjectMode, PROJECT_ID, ProjectNotFoundError, projectsDir, setProjectMode, summarizeProject, type BoardProject } from '../coding-board/projects';
+import { HttpError } from './http';
+
+/** `POST /api/coding/projects/:id/mode` — the console's 自动挡 / 手动挡 toggle (BOARD-02). */
+export async function setProjectModeView(rootDir: string | undefined, id: string, body: unknown): Promise<BoardProject> {
+  if (!PROJECT_ID.test(id)) throw new HttpError(404, 'project not found');
+  const mode = (body as { mode?: unknown } | null)?.mode;
+  if (!isProjectMode(mode)) throw new HttpError(400, 'mode must be auto or manual');
+  try {
+    return summarizeProject(await setProjectMode(projectsDir(resolveAppPaths({ rootDir }).rootDir), id, mode, 'web'));
+  } catch (err) {
+    if (err instanceof ProjectNotFoundError) throw new HttpError(404, 'project not found');
+    throw new HttpError(409, err instanceof Error ? err.message : String(err));
+  }
+}

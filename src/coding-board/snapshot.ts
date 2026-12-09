@@ -7,6 +7,9 @@ import { createRefresher } from './cache';
 import { readBuildJobs, tailLog, type BuildJob } from './jobs';
 import { codingRoots, jiraKey, readConfiguredRoots, listRepoPrs, listRepos, readRepo, readSessionScopes, readWorktreeState, type RepoInfo, type RepoPr, type WorktreeState } from './sources';
 import { readTasks, type CodingTask } from './store';
+import { readBoardProjects, type BoardProject } from './projects';
+
+export type { BoardProject, BoardProjectItem, BoardProjectMilestone, ProjectCounts } from './projects';
 
 /**
  * Coding task board, discovered rather than registered: linked git worktrees
@@ -52,6 +55,8 @@ export interface CodingBoardSnapshot {
   /** Repositories still being scanned for the first time. */
   loading?: boolean;
   error?: string;
+  /** Registered plan projects (BOARD-02), not archived, newest first; small local files read on every snapshot. */
+  projects: BoardProject[];
 }
 
 const expand = (p: string) => p.startsWith('~/') ? join(homedir(), p.slice(2)) : p;
@@ -233,7 +238,8 @@ export function createCodingBoardReader(opts: CodingBoardReaderOptions = {}) {
       return { name: basename(e.path), path: e.path, state: e.state, ...(e.position ? { position: e.position } : {}),
         ...(job ? { cmd: job.cmd, startedAt: job.startedAt, label: job.label } : {}) };
     });
-    return { observedAt: now, tasks, merged, queue, counts, idle, ...(loading ? { loading: true } : {}), ...(error ? { error } : {}) };
+    const projects = await readBoardProjects(rootDir, now);
+    return { observedAt: now, tasks, merged, queue, counts, idle, ...(loading ? { loading: true } : {}), ...(error ? { error } : {}), projects };
   };
   return Object.assign(read, {
     /** Wait for first-time probes (one-shot `--once` / `--json` output and tests). */

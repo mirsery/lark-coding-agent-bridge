@@ -472,10 +472,26 @@ describe('ui server (supervisor-backed)', () => {
   });
 
   it('exposes the shared coding board only to an authenticated client', async () => {
-    snapshot.codingBoard = { observedAt: 123, tasks: [{ key: 'ABC-1', jira: 'ABC-1', title: 'Example', repo: 'repo', phase: '等 review', worktrees: [] }], merged: [], queue: [], counts: { '等 review': 1 }, idle: 0 };
+    snapshot.codingBoard = { observedAt: 123, tasks: [{ key: 'ABC-1', jira: 'ABC-1', title: 'Example', repo: 'repo', phase: '等 review', worktrees: [] }], merged: [], queue: [], counts: { '等 review': 1 }, idle: 0, projects: [] };
     expect((await get('/api/monitor')).status).toBe(401);
     const result = await json(await get('/api/monitor', handle.token));
     expect(result.codingBoard).toMatchObject({ observedAt: 123, tasks: [{ key: 'ABC-1', jira: 'ABC-1', phase: '等 review' }] });
+  });
+
+  it('BOARD-02 switches a project gear from the console with auth, validation and 404', async () => {
+    const { projectsDir, readProject, registerProject } = await import('../../../src/coding-board/projects');
+    const dir = projectsDir(resolveAppPaths({ rootDir }).rootDir);
+    await registerProject(dir, { id: 'ems-sim-p1', title: 'ems-sim 一期', repo: '/w/ems-sim', milestones: [{ id: 'M0', title: 'm', items: [{ id: 'a', title: 'a', state: 'done' }, { id: 'b', title: 'b' }] }] });
+    const unauth = await fetch(`${base}/api/coding/projects/ems-sim-p1/mode`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'manual' }) });
+    expect(unauth.status).toBe(401);
+    expect((await post('/api/coding/projects/ems-sim-p1/mode', handle.token, { mode: 'turbo' })).status).toBe(400);
+    expect((await post('/api/coding/projects/missing/mode', handle.token, { mode: 'manual' })).status).toBe(404);
+    expect((await post('/api/coding/projects/..%2Fetc/mode', handle.token, { mode: 'manual' })).status).toBe(404);
+    expect((await readProject(dir, 'ems-sim-p1')).mode).toBe('auto');
+    const res = await post('/api/coding/projects/ems-sim-p1/mode', handle.token, { mode: 'manual' });
+    expect(res.status).toBe(200);
+    expect(await json(res)).toMatchObject({ id: 'ems-sim-p1', mode: 'manual', totals: { done: 1, total: 2, percent: 50 } });
+    expect(await readProject(dir, 'ems-sim-p1')).toMatchObject({ mode: 'manual', modeChangedBy: 'web' });
   });
 
   it('stops a hosted run and rejects stop for a non-hosted profile', async () => {

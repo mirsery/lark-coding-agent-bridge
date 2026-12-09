@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { renderCodingBoard, prLabel } from '../../../src/terminal/coding-board';
 import { boardKey } from '../../../src/cli/commands/monitor';
-import type { CodingBoardSnapshot } from '../../../src/coding-board/snapshot';
+import type { BoardProject, CodingBoardSnapshot } from '../../../src/coding-board/snapshot';
 import type { MonitorSnapshot } from '../../../src/terminal/monitor';
 
 const now = new Date(2026, 10, 18, 13, 45).getTime();
@@ -11,6 +11,7 @@ const board: CodingBoardSnapshot = {
   idle: 2,
   queue: [{ name: '8387-fields', path: '/w/8387-fields', state: 'running', cmd: 'mvnd -q install', startedAt: now - 89_000 }],
   merged: [{ key: 'ANTELOPE-8404', title: '电价', worktrees: ['/w/8404'] }],
+  projects: [],
   tasks: [
     { key: 'ANTELOPE-8387', jira: 'ANTELOPE-8387', title: 'real-status 接入 EEBUS', repo: 'antelope', phase: '构建中', activityAt: now - 60_000, nextStep: '等门禁',
       worktrees: [{ path: '/w/8387-fields', name: '8387-fields', repo: 'antelope', branch: 'feature/ANTELOPE-8387-fields', dirty: 18, phase: '构建中',
@@ -68,5 +69,67 @@ describe('coding board page', () => {
     expect(view.expanded).toBe(true);
     boardKey('o', view, snap, open);
     expect(open).toHaveBeenCalledWith('https://applink.feishu.cn/client/chat/open?openChatId=oc_1');
+  });
+});
+
+const item = (id: string, state: BoardProject['current'][number]['state'], milestone = 'M1') => ({ id, title: `切片 ${id}`, state, milestone });
+const project = (over: Partial<BoardProject> = {}): BoardProject => ({
+  id: 'ems-sim-p1', title: 'ems-sim 一期', mode: 'auto', due: '2026-12-31', repo: '/w/ems-sim', updatedAt: now,
+  totals: { total: 22, done: 9, cut: 0, doing: 1, waiting: 1, blocked: 0, todo: 11, percent: 41 },
+  milestones: [
+    { id: 'M0', title: '骨架', total: 9, done: 9, cut: 0, percent: 100, items: [] },
+    { id: 'M1', title: '核心', total: 13, done: 0, cut: 0, percent: 0, items: [] },
+  ],
+  current: [item('T1.3a', 'waiting'), item('T1.2', 'doing')],
+  next: item('T1.4', 'todo'),
+  overdue: 2,
+  ...over,
+});
+const withProjects = (projects: BoardProject[]) => ({ ...snap, codingBoard: { ...board, projects } }) as MonitorSnapshot;
+
+describe('project progress on the coding board (BOARD-02)', () => {
+  it('renders gear, counts, milestones and the waiting item above the tasks', () => {
+    const out = renderCodingBoard(withProjects([project()]), 140, 60, { cursor: 0, expanded: false }, false);
+    expect(out).toContain('项目进度');
+    expect(out.indexOf('项目进度')).toBeLessThan(out.indexOf('编码任务'));
+    expect(out).toContain('ems-sim 一期');
+    expect(out).toContain('[自动挡]');
+    expect(out).toContain('9/22');
+    expect(out).toContain('41%');
+    expect(out).toContain('截止 12-31');
+    expect(out).toContain('逾期 2');
+    expect(out).toContain('M0 9/9 · M1 0/13');
+    expect(out).toContain('等确认 T1.3a');
+    expect(out).toContain('m 切换挡位');
+    for (const line of out.split('\n')) expect([...line].length).toBeLessThanOrEqual(140);
+  });
+
+  it('shows the next item when nothing is in flight, and no key hints in static output', () => {
+    const out = renderCodingBoard(withProjects([project({ mode: 'manual', current: [], overdue: 0 })]), 140, 60, { cursor: -1, expanded: false }, false);
+    expect(out).toContain('[手动挡]');
+    expect(out).toContain('T1.4');
+    expect(out).not.toContain('逾期');
+    expect(out).not.toContain('切换挡位');
+  });
+
+  it('omits the section when there are no projects', () => {
+    expect(renderCodingBoard(snap, 140, 40, { cursor: 0, expanded: false }, false)).not.toContain('项目进度');
+  });
+
+  it('m toggles the selected project gear, p cycles projects', () => {
+    const s = withProjects([project(), project({ id: 'two', title: '二期', mode: 'manual' })]);
+    const view: { cursor: number; expanded: boolean; project?: number } = { cursor: 0, expanded: false };
+    const toggle = vi.fn();
+    expect(boardKey('m', view, s, vi.fn(), toggle)).toBe(true);
+    expect(toggle).toHaveBeenLastCalledWith('ems-sim-p1', 'manual');
+    expect(boardKey('p', view, s, vi.fn(), toggle)).toBe(true);
+    expect(view.project).toBe(1);
+    boardKey('m', view, s, vi.fn(), toggle);
+    expect(toggle).toHaveBeenLastCalledWith('two', 'auto');
+    boardKey('p', view, s, vi.fn(), toggle);
+    expect(view.project).toBe(0);
+    expect(renderCodingBoard(s, 140, 60, view, false)).toContain('p 切换项目');
+    // Without projects the keys do nothing.
+    expect(boardKey('m', { cursor: 0, expanded: false }, snap, vi.fn(), toggle)).toBe(false);
   });
 });

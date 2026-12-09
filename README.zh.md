@@ -201,6 +201,24 @@ TUI 中 `↑` / `↓` 或 `j` / `k` 选择任务，回车展开（下一步、�
 
 `coding-board` 命令还保留为覆盖手段：`add` 给任务起标题或把指定 worktree 并入某个任务，`link <任务ID> --archive` 从看板隐藏某个任务，`--unarchive` 恢复。
 
+#### 项目进度与自动挡 / 手动挡
+
+按开发方案推进的整个项目（里程碑 + 切片）可以登记到看板上，存在 `~/.lark-channel/coding-board/projects/<id>.json`，一个项目一个文件。登记和更新状态由开发 skill 通过命令完成：
+
+```bash
+lark-channel-bridge coding-board project register <定义.json>   # 新建；再次登记只更新方案结构，保留挡位和已有切片的状态
+lark-channel-bridge coding-board project list [--json] [--all]   # --all 含已归档
+lark-channel-bridge coding-board project show <id> [--json]
+lark-channel-bridge coding-board project item <id> <切片ID> --state <todo|doing|waiting|blocked|done|cut> [--note <说明>] [--pr <owner/repo#n>]
+lark-channel-bridge coding-board project mode <id>               # 只输出 auto 或 manual，供脚本读取
+lark-channel-bridge coding-board project mode <id> manual        # 切换挡位
+lark-channel-bridge coding-board project archive <id>            # unarchive 恢复
+```
+
+定义文件字段：`id`（小写字母、数字、`.`、`-`）、`title`、`repo`（`~` 会展开成绝对路径）、可选 `plan`、`ledger`、`due`（`YYYY-MM-DD`）、`mode`（新项目默认 `auto`），以及 `milestones[].items[]`（`id`、`title`，可选 `track`、`due`、`state`、`note`、`pr`）。切片 ID 在项目内唯一。`waiting` 表示等主人确认（方案门、手动挡停下的检查点），`cut` 不计入进度分母。
+
+看板「项目进度」区显示每个项目的挡位、完成数与百分比、各里程碑进度、等确认 / 阻塞 / 进行中的切片、下一项和逾期数。TUI 中 `m` 切换选中项目的挡位，多个项目时 `p` 换选中的项目；Web 控制台「编码任务」页在项目卡片上用「自动挡 / 手动挡」开关切换，点里程碑展开切片清单。挡位记录是谁改的（`cli` / `web` / `tui`）。
+
 ### Web 控制台（`--web-ui`）
 
 给 `start` 加上 `--web-ui` 会启动全机唯一的 supervisor，提供本地 Web 控制台来启动、停止和配置 supervisor 托管的 profile。

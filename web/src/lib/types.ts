@@ -174,6 +174,19 @@ export interface CodingBoardInfo {
   idle: number;
   loading?: boolean;
   error?: string;
+  /** Plan projects (BOARD-02); absent from bridge versions before it. */
+  projects?: CodingProject[];
+}
+
+/** Mirrors `BoardProject` in src/coding-board/projects.ts. */
+export type ProjectItemState = "todo" | "doing" | "waiting" | "blocked" | "done" | "cut";
+export type ProjectMode = "auto" | "manual";
+export interface CodingProjectItem { id: string; title: string; track?: string; due?: string; state: ProjectItemState; note?: string; pr?: string; updatedAt?: number; milestone: string }
+export interface CodingProjectCounts { total: number; done: number; cut: number; doing: number; waiting: number; blocked: number; todo: number; percent: number }
+export interface CodingProjectMilestone { id: string; title: string; due?: string; total: number; done: number; cut: number; percent: number; items: CodingProjectItem[] }
+export interface CodingProject {
+  id: string; title: string; mode: ProjectMode; due?: string; plan?: string; ledger?: string; repo: string; updatedAt: number; error?: string;
+  totals: CodingProjectCounts; milestones: CodingProjectMilestone[]; current: CodingProjectItem[]; next?: CodingProjectItem; overdue: number;
 }
 
 export interface MonitorInfo {
