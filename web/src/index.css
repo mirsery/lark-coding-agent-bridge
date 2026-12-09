@@ -205,3 +205,42 @@
     background-clip: content-box;
   }
 }
+
+/* CardKit color approximations for the theme thumbnails. */
+[data-header="purple"] {
+  --card-preview-header-bg: #f4f0ff;
+  --card-preview-header-fg: #6b3bb3;
+}
+[data-header="blue"] {
+  --card-preview-header-bg: #f0f4ff;
+  --card-preview-header-fg: #1456f0;
+}
+[data-header="turquoise"] {
+  --card-preview-header-bg: #e9f8f7;
+  --card-preview-header-fg: #087c7a;
+}
+.dark [data-header="purple"] {
+  --card-preview-header-bg: #31234a;
+  --card-preview-header-fg: #cfacf9;
+}
+.dark [data-header="blue"] {
+  --card-preview-header-bg: #152340;
+  --card-preview-header-fg: #75a4ff;
+}
+.dark [data-header="turquoise"] {
+  --card-preview-header-bg: #143533;
+  --card-preview-header-fg: #62d7cf;
+}
+[data-accent="blue"] {
+  --card-preview-accent: #4d85f0;
+}
+[data-accent="turquoise"] {
+  --card-preview-accent: #279b96;
+}
+.card-theme-preview-header {
+  background: var(--card-preview-header-bg);
+  color: var(--card-preview-header-fg);
+}
+.card-theme-preview-accent {
+  border-color: var(--card-preview-accent);
+}

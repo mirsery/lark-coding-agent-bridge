@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { CARD_THEMES, isCardTheme } from "../../../src/config/card-theme";
+import { CardThemePicker } from "@/components/CardThemePicker";
 import { QRCodeSVG } from "qrcode.react";
 import { apiGet, apiPost } from "@/lib/api";
 import type {
@@ -304,10 +304,7 @@ export function ConfigView({ profile }: { profile: string }) {
             <SelectRow value={cfg.messageReply} onChange={(v) => set("messageReply", v as ConfigData["messageReply"])}
               options={[["markdown", "消息卡片（默认）"], ["text", "纯文本"], ["card", "交互卡片"]]} />
           </Field>
-          <Field label="卡片主题" hint="适用于交互回复卡片和已接入的待确认卡片。">
-            <SelectRow value={cfg.cardTheme} onChange={(v) => { if (isCardTheme(v)) set("cardTheme", v); }}
-              options={Object.entries(CARD_THEMES).map(([value, theme]) => [value, theme.label])} />
-          </Field>
+          <CardThemePicker value={cfg.cardTheme} onChange={(theme) => set("cardTheme", theme)} />
           <ToggleRow label="强制话题回复" hint="群聊和私聊的新请求在独立话题中处理。" checked={cfg.forceReplyInThread}
             onChange={(v) => set("forceReplyInThread", v)} />
           <ToggleRow label="工具调用显示" hint="显示 bot 执行的命令与文件读写过程" checked={cfg.showToolCalls}
