@@ -10,6 +10,7 @@ import { mergeProcessEnv, spawnProcess, type SpawnedProcessByStdio } from '../..
 import { claudeGuardArgs, type ClaudeHookSettings } from '../../policy/owner-guard';
 import { buildBridgeSystemPrompt } from '../bridge-system-prompt';
 import { buildLarkChannelEnv, requesterEnv, type LarkChannelEnvContext } from '../lark-channel-env';
+import { withLarkCliShim } from '../lark-cli-shim';
 import { checkAgentAvailability, type AgentAvailability } from '../preflight';
 import {
   CLAUDE_DEFAULT_PERMISSION_MODE,
@@ -150,17 +151,20 @@ export class ClaudeAdapter implements AgentAdapter {
     const costBaseline = opts.sessionId ? (restoredSessionCost(opts.sessionId, opts.cwd) ?? 0) : 0;
     const child = spawnProcess(this.binary, args, {
       cwd: opts.cwd,
-      env: mergeProcessEnv(process.env, {
-        ...claudeArtifactEnv(process.env),
-        ...buildLarkChannelEnv(this.larkChannel),
-        ...requesterEnv(opts.requester),
-        ...(guard?.env ?? {}),
-        // 会话智能压缩: Claude Code auto-compacts against this window instead
-        // of the model's full (up to 1M-token) one.
-        ...(opts.compactWindowTokens ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(opts.compactWindowTokens) } : {}),
-        // Another subscription account: its token outranks the CLI's own login.
-        ...(account?.env ?? {}),
-      }),
+      // IM-04: `lark-cli` resolves to the bridge's shim (idempotent sends).
+      env: withLarkCliShim(
+        mergeProcessEnv(process.env, {
+          ...claudeArtifactEnv(process.env),
+          ...buildLarkChannelEnv(this.larkChannel),
+          ...requesterEnv(opts.requester),
+          ...(guard?.env ?? {}),
+          // 会话智能压缩: Claude Code auto-compacts against this window instead
+          // of the model's full (up to 1M-token) one.
+          ...(opts.compactWindowTokens ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(opts.compactWindowTokens) } : {}),
+          // Another subscription account: its token outranks the CLI's own login.
+          ...(account?.env ?? {}),
+        }),
+      ),
       stdio: ['pipe', 'pipe', 'pipe'],
     }) as ClaudeChild;
 

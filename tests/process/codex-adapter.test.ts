@@ -1,8 +1,9 @@
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CodexAdapter } from '../../src/agent/codex/adapter.js';
+import { larkCliShimDir } from '../../src/agent/lark-cli-shim.js';
 import { buildCodexArgs } from '../../src/agent/codex/argv.js';
 import type { AgentEvent } from '../../src/agent/types.js';
 
@@ -134,6 +135,8 @@ describe('CodexAdapter process contract', () => {
       LARKSUITE_CLI_CONFIG_DIR: larkCliConfigDir,
       CODEX_HOME: '/outer/codex-home',
     });
+    // IM-04: agent shells resolve `lark-cli` to the bridge's shim first.
+    expect(record.env.PATH?.split(delimiter)[0]).toBe(larkCliShimDir());
   });
 
   it('passes codex.env to the child but never lets it shadow bridge-managed variables', async () => {

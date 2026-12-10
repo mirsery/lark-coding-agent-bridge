@@ -1,0 +1,7 @@
+#!/bin/sh
+# `lark-cli` as agent runs see it: the bridge puts this directory first on PATH
+# (src/agent/lark-cli-shim.ts). It adds an idempotency key to message sends and
+# hands every call to the real lark-cli further down PATH — see shim.mjs.
+# LARK_CHANNEL_NODE is the bridge's own node: a sandboxed guest run's PATH has
+# no node on it.
+exec "${LARK_CHANNEL_NODE:-node}" "$(dirname "$0")/shim.mjs" "$@"

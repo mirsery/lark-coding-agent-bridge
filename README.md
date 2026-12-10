@@ -675,6 +675,14 @@ Each profile uses a profile-local lark-cli directory at `~/.lark-channel/profile
 
 The default policy is `bot-only`: lark-cli uses the app/bot identity and does not access personal resources. When a user authorizes personal resources such as calendar, mail, or drive, the current profile can switch to `user-default`, which keeps app identity available and also allows the authorized user identity. Owner/admin users can inspect or change this policy in `/config`; `/status` shows the current summary as `lark-cli: app` or `lark-cli: user-ready`.
 
+### Duplicate-free message sends
+
+Agent processes get the bridge's own `lark-cli` wrapper (`bin/lark-cli-shim/`) first on PATH, so `lark-cli` from the agent's shell and from skill scripts goes through it. An `im +messages-send` / `im +messages-reply` without `--idempotency-key`, or an `im messages create` / `reply` whose `--data` has no `uuid`, gets a key derived from target, message type, content (local files by their bytes), identity and profile before the real lark-cli runs. Feishu posts one message per key within an hour and answers a repeat with the original message, so an agent re-running a send to read its output never posts it twice; the repeat prints a notice on stderr.
+
+- Only sends are touched; output-only flags (`--format`, `--jq`, `--json`, `--dry-run`) do not change the key.
+- To send the same content again within the hour on purpose, pass your own `--idempotency-key`; commands that carry one are left as they are.
+- Set `LARK_CHANNEL_SEND_DEDUP=0` in the host environment to turn the wrapper into a plain pass-through.
+
 ## Working directories
 
 Each profile may define a default working directory through `workspaces.default`. New profiles may be created with `--workspace <path>`; if omitted, the bridge creates a profile-managed default working directory.

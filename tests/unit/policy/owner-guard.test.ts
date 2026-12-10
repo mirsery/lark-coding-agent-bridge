@@ -680,6 +680,8 @@ describe('sandboxed guest runs (access.guestSandbox)', () => {
         `${HOME}/.nvm/versions/node/v24.0.0`,
         `${HOME}/.pyenv`,
         `${LC}/profiles/claude/broker-bin`,
+        // IM-04: the lark-cli shim, and only it, of the bridge checkout.
+        `${HOME}/workspace/lark-coding-agent-bridge/bin/lark-cli-shim`,
       ]),
     );
     // Nested regions closed again inside the read-only workspace.

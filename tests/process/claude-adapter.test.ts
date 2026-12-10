@@ -1,8 +1,9 @@
 import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ClaudeAdapter } from '../../src/agent/claude/adapter.js';
+import { larkCliShimDir } from '../../src/agent/lark-cli-shim.js';
 import type { AgentEvent } from '../../src/agent/types.js';
 import { ownerOnlyGuard } from '../../src/policy/owner-guard.js';
 
@@ -117,6 +118,8 @@ describe('ClaudeAdapter process contract', () => {
       LARK_CHANNEL_CONFIG: larkCliSourceConfigFile,
       LARKSUITE_CLI_CONFIG_DIR: larkCliConfigDir,
     });
+    // IM-04: agent shells resolve `lark-cli` to the bridge's shim first.
+    expect(record.env.PATH?.split(delimiter)[0]).toBe(larkCliShimDir());
   });
 
   it('passes resume and model after the base CLI contract', async () => {
@@ -562,6 +565,7 @@ async function createFakeClaude(options: {
       '      LARK_CHANNEL_HOME: process.env.LARK_CHANNEL_HOME,',
       '      LARK_CHANNEL_CONFIG: process.env.LARK_CHANNEL_CONFIG,',
       '      LARKSUITE_CLI_CONFIG_DIR: process.env.LARKSUITE_CLI_CONFIG_DIR,',
+      '      PATH: process.env.PATH,',
       '    },',
       '  }));',
       `  const lines = ${JSON.stringify(options.lines)};`,
@@ -593,6 +597,7 @@ async function readRecord(path: string): Promise<{
     LARK_CHANNEL_HOME?: string;
     LARK_CHANNEL_CONFIG?: string;
     LARKSUITE_CLI_CONFIG_DIR?: string;
+    PATH?: string;
   };
 }> {
   return JSON.parse(await readFile(path, 'utf8')) as {
@@ -607,6 +612,7 @@ async function readRecord(path: string): Promise<{
       LARK_CHANNEL_HOME?: string;
       LARK_CHANNEL_CONFIG?: string;
       LARKSUITE_CLI_CONFIG_DIR?: string;
+      PATH?: string;
     };
   };
 }

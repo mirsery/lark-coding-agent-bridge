@@ -11,6 +11,7 @@ import { mergeProcessEnv, spawnProcess, type SpawnedProcessByStdio } from '../..
 import { SpawnFailed } from '../../runtime/errors';
 import { prefixBridgeSystemPrompt } from '../bridge-system-prompt';
 import { buildLarkChannelEnv, requesterEnv, type LarkChannelEnvContext } from '../lark-channel-env';
+import { withLarkCliShim } from '../lark-cli-shim';
 import { checkAgentAvailability, type AgentAvailability } from '../preflight';
 import type {
   AgentAdapter,
@@ -154,7 +155,8 @@ export class CodexAdapter implements AgentAdapter {
     } else if (!this.inheritCodexHome) {
       envOverrides.CODEX_HOME = join(this.profileStateDir, 'codex-home');
     }
-    return mergeProcessEnv(process.env, envOverrides);
+    // IM-04: `lark-cli` resolves to the bridge's shim (idempotent sends).
+    return withLarkCliShim(mergeProcessEnv(process.env, envOverrides));
   }
 
   private readBaseline(threadId: string): Promise<CodexUsageTotals | undefined> {

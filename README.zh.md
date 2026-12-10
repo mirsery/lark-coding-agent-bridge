@@ -708,6 +708,14 @@ bridge 每 3 秒取走一份：重新校验 `senderId` 的权限，当作他在�
 
 默认策略是 `bot-only`：lark-cli 使用应用 / bot 身份，不访问个人资源。当用户为了日历、邮箱、云盘等个人资源完成授权后，当前 profile 可以切到 `user-default`，保留应用身份，同时允许已授权的用户身份。owner/admin 可以在 `/config` 查看或切换这个策略；`/status` 会用 `lark-cli: app` 或 `lark-cli: user-ready` 展示当前摘要。
 
+### 发消息自动去重
+
+agent 子进程的 PATH 最前面是 bridge 自带的 `lark-cli` 包装（`bin/lark-cli-shim/`），agent 的 shell 和它跑的 skill 脚本调用 `lark-cli` 都先经过它。`im +messages-send` / `im +messages-reply` 没带 `--idempotency-key`、`im messages create` / `reply` 的 `--data` 里没有 `uuid` 时，包装按「发送对象 + 消息类型 + 内容（本地文件按内容）+ 身份 + profile」补一个 key 再交给真正的 lark-cli。飞书 1 小时内同一个 key 只发一条，重复调用返回原消息，所以 agent 为了看输出、或没拿到结果而重跑同一条发送命令，不会发出第二条；重跑时 stderr 会提示已经发过。
+
+- 只改发消息，其他 lark-cli 命令原样转交；输出格式类参数（`--format`、`--jq`、`--json`、`--dry-run`）不影响 key。
+- 确实要在 1 小时内把同样内容再发一次：自己带一个不同的 `--idempotency-key`，包装不改已带 key 的命令。
+- 宿主环境设 `LARK_CHANNEL_SEND_DEDUP=0` 可整体关闭（包装原样转交）。
+
 ## 工作目录
 
 每个 profile 都可以有一个默认工作目录：`workspaces.default`。新建 profile 时可以传 `--workspace <path>` 作为初始目录；没传时 bridge 会创建一个 profile 托管的默认工作目录。

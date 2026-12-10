@@ -291,6 +291,9 @@ function guestSandbox(o: {
     ...profileDirs.flatMap((p) => [join(p, 'media'), join(p, 'skill-libraries'), join(p, 'knowledge-libraries')]),
     ...(memoryDir ? [memoryDir] : []),
     ...(o.broker ? [o.broker.binDir] : []),
+    // The `lark-cli` shim agent runs find first on PATH (IM-04); the rest of
+    // the bridge stays closed (`denyRead` below).
+    join(o.root, 'bin', 'lark-cli-shim'),
     ...o.allowRead,
   ];
   const denyRead = [
