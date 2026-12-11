@@ -91,12 +91,29 @@ export async function readWorktreeState(path: string): Promise<WorktreeState | u
   if (!status.ok) return undefined;
   const parsed = parsePorcelainV2(status.stdout);
   const ts = Number(log.ok ? log.stdout.trim() : NaN);
+  const { staged, unstaged, untracked, conflicted } = parsed.dirty;
+  const stale = staged > 0 && unstaged + untracked + conflicted === 0 && await indexAlreadyCommitted(path);
   return {
-    dirty: parsed.dirty.staged + parsed.dirty.unstaged + parsed.dirty.untracked + parsed.dirty.conflicted,
+    dirty: stale ? 0 : staged + unstaged + untracked + conflicted,
     ...(parsed.head ? { head: parsed.head } : {}),
     ...(parsed.branch ? { branch: parsed.branch } : {}),
     ...(Number.isFinite(ts) && ts > 0 ? { lastCommitAt: ts * 1000 } : {}),
   };
+}
+
+/**
+ * True when everything "staged" is in fact a commit this worktree already had:
+ * the branch ref was moved from elsewhere (reset / re-merge in another checkout)
+ * without updating this worktree, so status diffs the old files against the new HEAD.
+ */
+export async function indexAlreadyCommitted(path: string): Promise<boolean> {
+  const [tree, reflog] = await Promise.all([
+    git(path, ['write-tree']),
+    git(path, ['log', '-g', '-n', '30', '--format=%T', 'HEAD']),
+  ]);
+  if (!tree.ok || !reflog.ok) return false;
+  const t = tree.stdout.trim();
+  return Boolean(t) && reflog.stdout.split('\n').some(l => l.trim() === t);
 }
 
 export interface RepoPr {

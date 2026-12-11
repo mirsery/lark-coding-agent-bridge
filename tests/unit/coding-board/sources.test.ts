@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { codingRoots, listRepos, parseRootsInput, profileCodingRoots, readConfiguredRoots } from '../../../src/coding-board/sources';
 import { createCodingBoardReader } from '../../../src/coding-board/snapshot';
 
@@ -65,4 +65,24 @@ it('scans the configured roots of the bridge root it reads', async () => {
     await read.settle(root);
   } finally { process.env.LARK_CODING_ROOTS = saved; }
   expect(seen[0]).toEqual(['/x/antelope']);
+});
+
+describe('readWorktreeState stale index', () => {
+  it('does not count files left behind when the branch ref was moved from another checkout', async () => {
+    const { mkdtempSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { execFileSync } = await import('node:child_process');
+    const { join } = await import('node:path');
+    const { readWorktreeState } = await import('../../../src/coding-board/sources');
+    const dir = mkdtempSync(join(tmpdir(), 'cb-stale-'));
+    const g = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: dir });
+    g('init', '-q', '-b', 'main');
+    writeFileSync(join(dir, 'a.txt'), '1'); g('add', '.'); g('commit', '-qm', 'one');
+    writeFileSync(join(dir, 'a.txt'), '2'); g('commit', '-qam', 'two');
+    const two = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir }).toString().trim();
+    g('update-ref', 'refs/heads/main', `${two}~1`);
+    expect((await readWorktreeState(dir))?.dirty).toBe(0);
+    writeFileSync(join(dir, 'a.txt'), '3'); g('add', '.');
+    expect((await readWorktreeState(dir))?.dirty).toBe(1);
+  });
 });
