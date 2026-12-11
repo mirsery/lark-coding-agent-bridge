@@ -87,6 +87,9 @@ describe('pending messages during an agent switch', () => {
       controls: h.controls, appPaths,
     });
     try {
+      // The tool broker lists its tools (brain tools.yaml included) on listen,
+      // before the channel exists; that must not keep it from starting.
+      expect((h.controls as { toolBroker?: unknown }).toolBroker).toBeDefined();
       await original.prepareAgentSwitch?.(false);
       await h.channel.handlers.message?.(message({ messageId: 'om_queued', content: '@Bridge queued-before-switch' }));
       expect(h.agent.runOptions).toHaveLength(0);

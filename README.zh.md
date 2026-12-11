@@ -935,6 +935,21 @@ bridge 会检查所选目录存在、是目录，并且不是 `/`、Home 根、�
 - 工具在沙箱外以主人身份运行，只登记审过、参数不能拿来执行任意命令或写任意路径的脚本。
 - 沙箱里内网 IP 直连不通（外网放开），访问内网服务的工具都要登记成代理工具。Codex 任务暂不支持，仍用上面的 hook。
 
+工具也可以写在大脑仓库（profile 的知识库）根目录的 `tools.yaml` 里，装了同一份大脑的机器都有同一套 `bt` 工具。字段和上面 `tools` 一样，另可加 `runOn`（写法同 `jobs.yaml`，不写就是所有 bot）；`command` 写相对路径时指仓库里的脚本。仓库只有主人能改，所以里面的工具照写照用，和 profile 配置里同名的工具以仓库为准；只在本机有的工具继续写在 profile 配置里。改完同步后下一次调用就生效，不用重启。沙箱开不开（`enabled`、`chats`）仍在 profile 配置里，凭据文件只写本机路径，不进仓库。写错的条目跳过并记日志。
+
+```yaml
+tools:
+  - name: prod_mysql
+    interpreter: python3
+    command: ~/.lark-channel/profiles/claude/skill-libraries/lark-bot-skills/skills/prod-mysql-query/scripts/prod_mysql.py
+    secretFiles: [~/workspace/.secrets/cloudbeaver.cred]
+    deniedArgs: ["^--owner$", "^--unmask$"]
+    adminOnly: true
+  - name: write-ledger
+    command: bin/write-ledger      # 仓库里的脚本
+    runOn: [CC]
+```
+
 Codex 经它的 PreToolUse hook 拦截 shell、`apply_patch` 和看图（`bin/codex-hook.mjs`，与 Claude 共用同一套判断）：
 
 - 第一次用时，bridge 在 Codex 配置目录（默认 `~/.codex`）的 `config.toml` 里登记信任这个 hook（`hooks.state`；Codex 只跑受信任的 hook）；登记不上的访客任务改走 `codex exec`，不会不设防地跑。

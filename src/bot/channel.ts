@@ -162,6 +162,7 @@ import { armSkillReadHook, KnowledgeLibraries } from '../knowledge/knowledge-lib
 import { getSkillSyncIntervalMinutes, SkillLibraries } from '../knowledge/libraries';
 import { KnowledgeStore } from '../knowledge/store';
 import { brainMemoryDirs } from '../agent/brain-memory';
+import { BrainTools, mergeBrokerTools } from '../runtime/brain-tools';
 import { BRAIN_JOBS_FILE } from '../scheduler/brain-jobs';
 import { Scheduler } from '../scheduler/scheduler';
 import { DreamService } from '../dream/service';
@@ -505,11 +506,26 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       })
     : undefined;
   // Credentialed tools of sandboxed guest runs (`bt …`); the tool list is read
-  // per call, so editing `access.guestSandbox.tools` needs no restart.
+  // per call, so editing `access.guestSandbox.tools` or the brain repo's
+  // `tools.yaml` needs no restart.
+  // The broker lists its tools as soon as it listens, before the channel
+  // exists; the bot's IM name joins the match once the channel is up.
+  let botName: () => string | undefined = () => undefined;
+  const brainTools = deps.appPaths?.knowledgeDir
+    ? new BrainTools(deps.appPaths.knowledgeDir, () => {
+        const name = botName();
+        return {
+          profile: controls.profile,
+          appId: controls.profileConfig.accounts.app.id,
+          ...(name ? { botName: name } : {}),
+        };
+      })
+    : undefined;
   const toolBroker = deps.appPaths?.profileDir
     ? await ToolBrokerServer.listen(
         new ToolBroker({
-          tools: () => controls.profileConfig.access.guestSandbox?.tools ?? [],
+          tools: () =>
+            mergeBrokerTools(controls.profileConfig.access.guestSandbox?.tools ?? [], brainTools?.current() ?? []),
           ...(auditLog ? { audit: auditLog } : {}),
           // Same lark-channel env as agent runs, so `bt lark-cli` and the
           // scripts that shell out to it use this profile's lark-cli config.
@@ -650,6 +666,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   };
 
   const channel = createLarkChannel(opts);
+  botName = () => channel.botIdentity?.name;
   channelRef = channel;
   // 撤回消息: recently recalled ids, for messages caught between queue and run.
   const recalled = new RecalledMessages();

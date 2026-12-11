@@ -729,13 +729,15 @@ function normalizeSkillAccess(input: unknown): Record<string, SkillAccessLevel> 
   return out;
 }
 
-/** Keep usable tool entries; drop the block when it says nothing. */
-export function normalizeGuestSandbox(input: unknown): GuestSandbox | undefined {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
-  const raw = input as Record<string, unknown>;
+/**
+ * Usable tool entries, in order: a malformed entry or a repeated name is
+ * dropped. Shared by `access.guestSandbox.tools` and the brain repo's
+ * `tools.yaml`.
+ */
+export function normalizeBrokerTools(list: readonly unknown[]): BrokerTool[] {
   const tools: BrokerTool[] = [];
   const seen = new Set<string>();
-  for (const entry of Array.isArray(raw.tools) ? raw.tools : []) {
+  for (const entry of list) {
     if (!entry || typeof entry !== 'object') continue;
     const t = entry as Record<string, unknown>;
     const name = typeof t.name === 'string' ? t.name.trim() : '';
@@ -763,6 +765,14 @@ export function normalizeGuestSandbox(input: unknown): GuestSandbox | undefined 
       ...(typeof t.timeoutSec === 'number' && t.timeoutSec > 0 ? { timeoutSec: Math.floor(t.timeoutSec) } : {}),
     });
   }
+  return tools;
+}
+
+/** Keep usable tool entries; drop the block when it says nothing. */
+export function normalizeGuestSandbox(input: unknown): GuestSandbox | undefined {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
+  const raw = input as Record<string, unknown>;
+  const tools = normalizeBrokerTools(Array.isArray(raw.tools) ? raw.tools : []);
   const allowRead = stringArray(raw.allowRead);
   const chats = stringArray(raw.chats);
   const enabled = raw.enabled === true;

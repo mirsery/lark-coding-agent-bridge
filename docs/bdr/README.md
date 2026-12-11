@@ -7,3 +7,4 @@
 | [0001](0001-spec-and-test-driven-development.md) | 规范和测试先于实现 | 已采用 |
 | [0002](0002-card-theme.md) | 回复与确认卡共用 profile 主题 | 已采用 |
 | [0003](0003-brain-jobs.md) | 定时任务可以写在大脑仓库里，按 bot 分配 | 已采用 |
+| [0004](0004-brain-tools.md) | 凭据工具可以写在大脑仓库里，仓库为准 | 已采用 |
