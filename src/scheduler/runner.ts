@@ -1,5 +1,6 @@
 import type { LarkChannel } from '@larksuite/channel';
 import { agentAccountName } from '../agent/account';
+import { readBrainVersion } from '../agent/brain-version';
 import type { RequesterRole } from '../agent/types';
 import { agentCapability } from '../agent/capability';
 import { agentDescriptor } from '../agent/registry';
@@ -311,6 +312,7 @@ async function cardOptions(deps: JobRunnerDeps, job: ScheduledJob): Promise<RunC
       ...(effort && picked.source ? { effortSource: picked.source } : {}),
       provider: agentDescriptor(profileConfig.agentKind).provider,
       sponsor: await agentAccountName(profileConfig),
+      brain: await readBrainVersion(profileConfig),
     },
     ...(deps.controls.codeSnippets ? { copyCode: (code: string) => deps.controls.codeSnippets!.put(code) } : {}),
   };

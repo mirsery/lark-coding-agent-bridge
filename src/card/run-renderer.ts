@@ -38,6 +38,8 @@ export interface RunCardMeta {
   provider?: string;
   /** Account paying for the run, e.g. the logged-in Claude account name. */
   sponsor?: string;
+  /** Version of the brain (shared rules / memory) the agent CLI loaded, e.g. `2026.12.11-2`. */
+  brain?: string;
   /** This turn's consumption, e.g. `24.8k in / 51 out · ≈$0.03`. */
   usage?: string;
   /** One-off note about the conversation itself, e.g. that 会话智能压缩 started a fresh one. */
@@ -164,6 +166,7 @@ function byline(meta: RunCardMeta | undefined): object[] {
   const parts = [
     meta.agent ? `Agent: ${meta.agent}` : undefined,
     meta.model ? `Model: ${meta.model}${meta.stage ? `（阶段 ${meta.stage}）` : ''}` : undefined,
+    meta.brain ? `Brain: ${meta.brain}` : undefined,
     meta.effort ? `Effort: ${meta.effort}${meta.effortSource ? `（${EFFORT_SOURCE_LABELS[meta.effortSource]}）` : ''}` : undefined,
     meta.provider ? `Provider: ${meta.provider}` : undefined,
     meta.sponsor ? `Sponsor: ${meta.sponsor}` : undefined,

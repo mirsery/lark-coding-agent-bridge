@@ -8,6 +8,7 @@ import { createLarkChannel, LarkChannelError } from '@larksuite/channel';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { agentAccountName } from '../agent/account';
+import { readBrainVersion } from '../agent/brain-version';
 import { agentCapability } from '../agent/capability';
 import { agentDescriptor } from '../agent/registry';
 import {
@@ -2507,6 +2508,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // so resolve the paying account in the background instead of delaying the run.
   void agentAccountName(controls.profileConfig).then((sponsor) => {
     if (cardRenderOptions.meta) cardRenderOptions.meta.sponsor = sponsor;
+  });
+  void readBrainVersion(controls.profileConfig).then((brain) => {
+    if (cardRenderOptions.meta && brain) cardRenderOptions.meta.brain = brain;
   });
 
   // Set once a background turn of this run was stopped by the quota.
