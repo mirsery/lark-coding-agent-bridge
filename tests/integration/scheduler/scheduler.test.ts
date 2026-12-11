@@ -238,3 +238,99 @@ describe('scheduler ticking', () => {
     expect(scheduler.armJob(created.id)?.nextRunAt).toBeUndefined();
   });
 });
+
+describe('brain jobs (jobs.yaml)', () => {
+  const brainJob = (overrides: Partial<ScheduledJob> = {}): ScheduledJob =>
+    ({ ...job({ creatorId: 'ou_owner' }), id: 'weekly', source: 'brain', runOn: ['CC'], ...overrides }) as ScheduledJob;
+
+  it('keeps run state across a reload and re-arms only when the cron changed', async () => {
+    expect(store.setBrainJobs([brainJob()])).toEqual(['weekly']);
+    store.update('weekly', { nextRunAt: 1000, lastRun: ok(), failureStreak: 0 });
+    expect(store.setBrainJobs([brainJob({ prompt: '改了内容' })])).toEqual([]);
+    expect(store.get('weekly')).toMatchObject({ prompt: '改了内容', nextRunAt: 1000 });
+
+    expect(store.setBrainJobs([brainJob({ schedule: { kind: 'cron', expr: '0 10 * * *' } })])).toEqual(['weekly']);
+    expect(store.get('weekly')?.nextRunAt).toBeUndefined();
+    expect(store.get('weekly')?.lastRun?.ok).toBe(true);
+  });
+
+  it('writes only run state to jobs.json and restores a local pause after restart', async () => {
+    store.setBrainJobs([brainJob()]);
+    store.update('weekly', { enabled: false });
+    await store.flush();
+    const raw = JSON.parse(await readFile(join(dir, 'jobs.json'), 'utf8')) as {
+      jobs: Record<string, unknown>;
+      brainState: Record<string, unknown>;
+    };
+    expect(raw.jobs).toEqual({});
+    expect(raw.brainState.weekly).toMatchObject({ paused: true });
+
+    const reloaded = new JobStore(join(dir, 'jobs.json'));
+    await reloaded.load();
+    expect(reloaded.setBrainJobs([brainJob()])).toEqual([]);
+    expect(reloaded.get('weekly')?.enabled).toBe(false);
+    await reloaded.flush();
+  });
+
+  it('cannot be removed locally, cannot shadow a local job, and drops state when it leaves the file', async () => {
+    store.add({ ...job(), id: 'local1' });
+    store.setBrainJobs([brainJob(), brainJob({ id: 'local1' })]);
+    expect(store.brainErrors[0]).toContain('local1');
+    expect(store.get('local1')?.source).toBeUndefined();
+    expect(store.remove('weekly')).toBe(false);
+    expect(store.isBrain('weekly')).toBe(true);
+
+    store.setBrainJobs([]);
+    expect(store.get('weekly')).toBeUndefined();
+    await store.flush();
+    const raw = JSON.parse(await readFile(join(dir, 'jobs.json'), 'utf8')) as { brainState?: Record<string, unknown> };
+    expect(raw.brainState ?? {}).toEqual({});
+  });
+
+  it('does not let a local resume turn on a job the repo disables', () => {
+    store.setBrainJobs([brainJob({ enabled: false })]);
+    store.update('weekly', { enabled: true });
+    expect(store.get('weekly')?.enabled).toBe(false);
+  });
+
+  it('scheduler loads the file once the owner is known and picks up edits', async () => {
+    const file = join(dir, 'jobs.yaml');
+    const entry = (id: string) =>
+      `  - id: ${id}\n    runOn: CC\n    cron: "0 9 * * *"\n    chat: oc_chat\n    prompt: 早报\n`;
+    await writeFile(file, `jobs:\n${entry('daily')}`);
+    let owner: string | undefined;
+    const now = new Date('2026-09-22T08:00:00').getTime();
+    const scheduler = new Scheduler({
+      store,
+      channel: channel as never,
+      executor: {} as never,
+      sessions: {} as never,
+      workspaces: {} as never,
+      controls: {} as never,
+      now: () => now,
+      runJob: async () => ok(),
+      brainJobs: { file, bot: () => ({ profile: 'claude', botName: 'CC' }), ownerId: () => owner },
+    });
+
+    await scheduler.reloadBrainJobs();
+    expect(store.list()).toHaveLength(0);
+
+    owner = 'ou_owner';
+    await scheduler.reloadBrainJobs();
+    expect(store.get('daily')).toMatchObject({
+      creatorId: 'ou_owner',
+      nextRunAt: new Date('2026-09-22T09:00:00').getTime(),
+    });
+
+    await writeFile(file, `jobs:\n${entry('daily')}${entry('second')}`);
+    // Force a different mtime: some filesystems round to the second.
+    const { utimes } = await import('node:fs/promises');
+    await utimes(file, new Date(), new Date(Date.now() + 5000));
+    await scheduler.reloadBrainJobs();
+    expect(store.list().map((j) => j.id)).toEqual(['daily', 'second']);
+
+    await rm(file);
+    await scheduler.reloadBrainJobs();
+    expect(store.list()).toHaveLength(0);
+  });
+});

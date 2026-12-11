@@ -161,6 +161,7 @@ import { getKnowledgeSyncIntervalMinutes, KnowledgeAutoSync } from '../knowledge
 import { armSkillReadHook, KnowledgeLibraries } from '../knowledge/knowledge-libraries';
 import { getSkillSyncIntervalMinutes, SkillLibraries } from '../knowledge/libraries';
 import { KnowledgeStore } from '../knowledge/store';
+import { BRAIN_JOBS_FILE } from '../scheduler/brain-jobs';
 import { Scheduler } from '../scheduler/scheduler';
 import { DreamService } from '../dream/service';
 import { jobOriginScope } from '../scheduler/runner';
@@ -1080,6 +1081,19 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       controls,
       ...(runs ? { runs } : {}),
       autoResumer,
+      ...(deps.appPaths?.knowledgeDir
+        ? {
+            brainJobs: {
+              file: join(deps.appPaths.knowledgeDir, BRAIN_JOBS_FILE),
+              bot: () => ({
+                profile: controls.profile,
+                appId: controls.profileConfig.accounts.app.id,
+                ...(channel.botIdentity?.name ? { botName: channel.botIdentity.name } : {}),
+              }),
+              ownerId: () => controls.botOwnerId,
+            },
+          }
+        : {}),
     });
     scheduler.start();
     controls.scheduler = scheduler;

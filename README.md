@@ -589,6 +589,12 @@ Refs that arrive from chat are validated before they reach git, so a message can
 
 Jobs are stored per profile in `jobs.json` (see Data directories).
 
+### Scheduled jobs in the brain repo
+
+When several bots share one brain repo (the profile's knowledge clone), declare jobs in `jobs.yaml` at the repo root and pin each to a bot with `runOn` (profile name, Feishu app id or bot name; a list is fine). Synced changes apply on the next scheduler tick, no restart. Fields: `id`, `name?`, `runOn`, `cron`, `chat`, `chatType` (default `group`), `thread?`, `session` (`fresh` | `continue`), `effort?`, `enabled` (default `true`), `prompt`.
+
+These jobs run as the bot owner and load only once the owner is known. In `/cron` they are marked and can be run, paused and resumed; remove, rename and effort changes go through the repo. Run state and a local pause live in the profile's `jobs.json`. Invalid entries are listed at the top of `/cron list`.
+
 
 ## Reply Display and COT
 

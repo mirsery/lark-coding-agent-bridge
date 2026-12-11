@@ -943,6 +943,8 @@ export interface CronJobView {
   lastRun?: string;
   prompt: string;
   enabled: boolean;
+  /** Declared in the brain repo's `jobs.yaml`: edited there, so no delete button. */
+  brain?: boolean;
 }
 
 /**
@@ -950,8 +952,11 @@ export interface CronJobView {
  * run it now, pause/resume it, delete it — so the common edits never need
  * anyone to retype an id.
  */
-export function cronCard(jobs: CronJobView[], hint: string): object {
+const BRAIN_TAG = " <font color='blue'>· 大脑仓库</font>";
+
+export function cronCard(jobs: CronJobView[], hint: string, notes: string[] = []): object {
   const elements: object[] = [];
+  for (const note of notes) elements.push(divText(note));
 
   if (jobs.length === 0) {
     elements.push(divMd('本会话还没有定时任务。'));
@@ -966,8 +971,8 @@ export function cronCard(jobs: CronJobView[], hint: string): object {
     elements.push(
       divMd(
         job.name
-          ? `**${escapeMd(job.name)}** <font color='grey'>${escapeMd(job.id)}</font>`
-          : `**${escapeMd(job.id)}**`,
+          ? `**${escapeMd(job.name)}** <font color='grey'>${escapeMd(job.id)}</font>${job.brain ? BRAIN_TAG : ''}`
+          : `**${escapeMd(job.id)}**${job.brain ? BRAIN_TAG : ''}`,
       ),
     );
     elements.push(divText(`${job.schedule}\n${job.status}`));
@@ -979,7 +984,7 @@ export function cronCard(jobs: CronJobView[], hint: string): object {
         job.enabled
           ? { text: '暂停', value: { cmd: 'cron.pause', arg: job.id } }
           : { text: '恢复', value: { cmd: 'cron.resume', arg: job.id } },
-        { text: '删除', value: { cmd: 'cron.remove', arg: job.id }, style: 'danger' },
+        ...(job.brain ? [] : [{ text: '删除', value: { cmd: 'cron.remove', arg: job.id }, style: 'danger' as const }]),
       ]),
     );
     if (i < jobs.length - 1) elements.push(HR);

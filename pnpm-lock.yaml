@@ -29,6 +29,9 @@ importers:
       qrcode-terminal:
         specifier: ^0.12.0
         version: 0.12.0
+      yaml:
+        specifier: 2.8.1
+        version: 2.8.1
     devDependencies:
       '@radix-ui/react-dialog':
         specifier: ^1.1.19
@@ -56,7 +59,7 @@ importers:
         version: 1.2.12(@types/react-dom@19.2.3(@types/react@19.2.17))(@types/react@19.2.17)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
       '@tailwindcss/vite':
         specifier: ^4.3.2
-        version: 4.3.2(vite@8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0))
+        version: 4.3.2(vite@8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0)(yaml@2.8.1))
       '@types/cross-spawn':
         specifier: ^6.0.6
         version: 6.0.6
@@ -80,7 +83,7 @@ importers:
         version: 19.2.3(@types/react@19.2.17)
       '@vitejs/plugin-react':
         specifier: ^6.0.3
-        version: 6.0.3(vite@8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0))
+        version: 6.0.3(vite@8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0)(yaml@2.8.1))
       class-variance-authority:
         specifier: ^0.7.1
         version: 0.7.1
@@ -110,16 +113,16 @@ importers:
         version: 4.3.2
       tsup:
         specifier: ^8.3.5
-        version: 8.5.1(jiti@2.7.0)(postcss@8.5.19)(typescript@5.9.3)
+        version: 8.5.1(jiti@2.7.0)(postcss@8.5.19)(typescript@5.9.3)(yaml@2.8.1)
       typescript:
         specifier: ^5.6.3
         version: 5.9.3
       vite:
         specifier: ^8.1.5
-        version: 8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0)
+        version: 8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0)(yaml@2.8.1)
       vite-plugin-singlefile:
         specifier: ^2.3.3
-        version: 2.3.3(rollup@4.60.2)(vite@8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0))
+        version: 2.3.3(rollup@4.60.2)(vite@8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0)(yaml@2.8.1))
       vitest:
         specifier: ^2.1.8
         version: 2.1.9(@types/node@22.19.17)(lightningcss@1.32.0)
@@ -2145,6 +2148,11 @@ packages:
       utf-8-validate:
         optional: true
 
+  yaml@2.8.1:
+    resolution: {integrity: sha512-lcYcMxX2PO9XMGvAJkJ3OsNMw+/7FKes7/hgerGUYWIoWu5j/+YQqcZr5JnPZWzOsEBgMbSbiSTn/dv/69Mkpw==}
+    engines: {node: '>= 14.6'}
+    hasBin: true
+
 snapshots:
 
   '@clack/core@1.3.1':
@@ -2939,12 +2947,12 @@ snapshots:
       '@tailwindcss/oxide-win32-arm64-msvc': 4.3.2
       '@tailwindcss/oxide-win32-x64-msvc': 4.3.2
 
-  '@tailwindcss/vite@4.3.2(vite@8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0))':
+  '@tailwindcss/vite@4.3.2(vite@8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0)(yaml@2.8.1))':
     dependencies:
       '@tailwindcss/node': 4.3.2
       '@tailwindcss/oxide': 4.3.2
       tailwindcss: 4.3.2
-      vite: 8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0)
+      vite: 8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0)(yaml@2.8.1)
 
   '@tybys/wasm-util@0.10.3':
     dependencies:
@@ -2981,10 +2989,10 @@ snapshots:
 
   '@types/retry@0.12.5': {}
 
-  '@vitejs/plugin-react@6.0.3(vite@8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0))':
+  '@vitejs/plugin-react@6.0.3(vite@8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0)(yaml@2.8.1))':
     dependencies:
       '@rolldown/pluginutils': 1.0.1
-      vite: 8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0)
+      vite: 8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0)(yaml@2.8.1)
 
   '@vitest/expect@2.1.9':
     dependencies:
@@ -3454,12 +3462,13 @@ snapshots:
       mlly: 1.8.2
       pathe: 2.0.3
 
-  postcss-load-config@6.0.1(jiti@2.7.0)(postcss@8.5.19):
+  postcss-load-config@6.0.1(jiti@2.7.0)(postcss@8.5.19)(yaml@2.8.1):
     dependencies:
       lilconfig: 3.1.3
     optionalDependencies:
       jiti: 2.7.0
       postcss: 8.5.19
+      yaml: 2.8.1
 
   postcss@8.5.10:
     dependencies:
@@ -3707,7 +3716,7 @@ snapshots:
 
   tslib@2.8.1: {}
 
-  tsup@8.5.1(jiti@2.7.0)(postcss@8.5.19)(typescript@5.9.3):
+  tsup@8.5.1(jiti@2.7.0)(postcss@8.5.19)(typescript@5.9.3)(yaml@2.8.1):
     dependencies:
       bundle-require: 5.1.0(esbuild@0.27.7)
       cac: 6.7.14
@@ -3718,7 +3727,7 @@ snapshots:
       fix-dts-default-cjs-exports: 1.0.1
       joycon: 3.1.1
       picocolors: 1.1.1
-      postcss-load-config: 6.0.1(jiti@2.7.0)(postcss@8.5.19)
+      postcss-load-config: 6.0.1(jiti@2.7.0)(postcss@8.5.19)(yaml@2.8.1)
       resolve-from: 5.0.0
       rollup: 4.60.2
       source-map: 0.7.6
@@ -3774,10 +3783,10 @@ snapshots:
       - supports-color
       - terser
 
-  vite-plugin-singlefile@2.3.3(rollup@4.60.2)(vite@8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0)):
+  vite-plugin-singlefile@2.3.3(rollup@4.60.2)(vite@8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0)(yaml@2.8.1)):
     dependencies:
       micromatch: 4.0.8
-      vite: 8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0)
+      vite: 8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0)(yaml@2.8.1)
     optionalDependencies:
       rollup: 4.60.2
 
@@ -3791,7 +3800,7 @@ snapshots:
       fsevents: 2.3.3
       lightningcss: 1.32.0
 
-  vite@8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0):
+  vite@8.1.5(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.7.0)(yaml@2.8.1):
     dependencies:
       lightningcss: 1.32.0
       picomatch: 4.0.5
@@ -3803,6 +3812,7 @@ snapshots:
       esbuild: 0.27.7
       fsevents: 2.3.3
       jiti: 2.7.0
+      yaml: 2.8.1
 
   vitest@2.1.9(@types/node@22.19.17)(lightningcss@1.32.0):
     dependencies:
@@ -3849,3 +3859,5 @@ snapshots:
       stackback: 0.0.2
 
   ws@8.20.0: {}
+
+  yaml@2.8.1: {}

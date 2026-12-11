@@ -617,6 +617,30 @@ Web 控制台「配置」页有「梦境整理」卡片：显示目标仓库、�
 
 任务按 profile 存在 `jobs.json`（见数据目录）。
 
+### 大脑仓库里的定时任务
+
+几个 bot 共用一份大脑仓库（profile 的知识库）时，可以把定时任务写进仓库根目录的 `jobs.yaml`，每条用 `runOn` 指定由哪个 bot 跑。仓库同步后自动生效，不用重启。
+
+```yaml
+jobs:
+  - id: weekly-report          # 字母、数字、- 和 _，最长 40 个字符
+    name: 周五周报               # 可选
+    runOn: [CC]                # profile 名、飞书应用 id 或 bot 名字，可写多个
+    cron: "0 17 * * 5"         # 只支持 5 字段 cron 和 @daily 这类别名
+    chat: oc_xxx               # 结果发到哪个会话
+    chatType: group            # p2p / group / topic，默认 group
+    thread: omt_xxx            # 可选，发到指定话题
+    session: fresh             # fresh（默认，每次新会话）/ continue
+    effort: high               # 可选
+    enabled: true              # 默认 true
+    prompt: |
+      汇总本周的工作，写成周报发到群里。
+```
+
+- 任务按 bot 主人的身份运行；主人未确认前不加载。
+- `/cron list` 里带「大脑仓库」标记，只能立即运行、暂停、恢复；删除、改名、改 effort 请改 `jobs.yaml`。写错的条目会显示在 `/cron list` 顶部。
+- 运行状态和本地暂停存在本 profile 的 `jobs.json`，拉取仓库不会重置。
+
 
 ## 回复展示与 COT
 

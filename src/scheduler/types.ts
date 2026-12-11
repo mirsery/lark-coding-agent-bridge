@@ -45,6 +45,14 @@ export interface ScheduledJob {
   lastRun?: JobRunRecord;
   /** Consecutive failures, reset by any successful run. Drives auto-disable. */
   failureStreak?: number;
+  /**
+   * `brain`: declared in the brain repo's `jobs.yaml` (see brain-jobs.ts).
+   * Its definition is read-only here — edit the repo file; only the run state
+   * and a local pause are kept in `jobs.json`. Absent for `/cron add` jobs.
+   */
+  source?: 'brain';
+  /** The `runOn` names a brain job was declared with, for `/cron show`. */
+  runOn?: string[];
 }
 
 export type JobSchedule =

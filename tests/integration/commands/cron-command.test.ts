@@ -211,4 +211,44 @@ describe('/cron', () => {
     await expect(h.run('/cron list')).resolves.toBe(true);
     expect(lastMarkdown(h.channel)).toContain('没有启用定时任务');
   });
+  it('marks brain jobs and refuses to edit them here, but still pauses and resumes them', async () => {
+    const h = await createHarness();
+    h.store.setBrainJobs(
+      [
+        {
+          id: 'weekly',
+          prompt: '写周报',
+          schedule: { kind: 'cron', expr: '0 17 * * 5' },
+          chatId: 'chat-1',
+          chatType: 'p2p',
+          creatorId: 'ou-owner',
+          session: 'fresh',
+          enabled: true,
+          createdAt: 0,
+          source: 'brain',
+          runOn: ['CC'],
+        },
+      ],
+      ['bad：cron 表达式无效'],
+    );
+
+    await h.run('/cron list');
+    const card = lastCardJson(h.channel);
+    expect(card).toContain('大脑仓库');
+    expect(card).toContain('cron 表达式无效');
+    expect(card).not.toContain('cron.remove');
+
+    for (const cmd of ['/cron remove weekly', '/cron rename weekly 新名字', '/cron effort weekly high']) {
+      await h.run(cmd);
+      expect(lastMarkdown(h.channel)).toContain('jobs.yaml');
+    }
+    expect(h.store.get('weekly')).toMatchObject({ prompt: '写周报' });
+    expect(h.store.get('weekly')?.name).toBeUndefined();
+    expect(h.store.get('weekly')?.effort).toBeUndefined();
+
+    await h.run('/cron pause weekly');
+    expect(h.store.get('weekly')?.enabled).toBe(false);
+    await h.run('/cron resume weekly');
+    expect(h.store.get('weekly')?.enabled).toBe(true);
+  });
 });

@@ -3314,6 +3314,20 @@ function cronJobInScope(
   return job;
 }
 
+/**
+ * A brain job's definition lives in the brain repo, shared by every bot that
+ * loads it; an edit made here would be overwritten on the next sync. Pause,
+ * resume and run stay allowed — they are this bot's own run state.
+ */
+async function refuseBrainEdit(job: ScheduledJob, ctx: CommandContext, action: string): Promise<boolean> {
+  if (job.source !== 'brain') return false;
+  await reply(
+    ctx,
+    `${jobTitleMd(job)} 写在大脑仓库的 jobs.yaml 里，不能在这里${action}。请改仓库里的 jobs.yaml，同步后自动生效；只想停掉可以用 \`/cron pause ${job.id}\`。`,
+  );
+  return true;
+}
+
 async function cronList(ctx: CommandContext, scheduler: Scheduler): Promise<void> {
   const jobs = scheduler.jobs.listForChat(
     ctx.msg.chatId,
@@ -3328,8 +3342,10 @@ async function cronList(ctx: CommandContext, scheduler: Scheduler): Promise<void
       ...(lastRunLine(job) ? { lastRun: lastRunLine(job)! } : {}),
       prompt: truncate(job.prompt, 120),
       enabled: job.enabled,
+      ...(job.source === 'brain' ? { brain: true } : {}),
     })),
     '发送 `/cron add 0 9 * * 1-5 | 看一下昨天 CI 的失败并总结` 建一个。',
+    scheduler.jobs.brainErrors.map((e) => `⚠️ 大脑仓库 jobs.yaml 有一条没生效：${e}`),
   );
   await ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
 }
@@ -3402,7 +3418,9 @@ async function cronShow(id: string, ctx: CommandContext, scheduler: Scheduler): 
     `- 工作目录：\`${job.cwd ?? '(profile 默认)'}\``,
     `- 会话：${job.session === 'continue' ? '跨次复用' : '每次新建'}`,
     `- Effort：${job.effort ?? '跟随会话默认'}`,
-    `- 创建于：${formatTime(job.createdAt)}`,
+    job.source === 'brain'
+      ? `- 来源：大脑仓库 jobs.yaml（runOn：${(job.runOn ?? []).join('、')}），改内容去仓库里改`
+      : `- 创建于：${formatTime(job.createdAt)}`,
   ];
   const last = lastRunLine(job);
   if (last) lines.push(`- ${last}`);
@@ -3456,6 +3474,7 @@ async function cronRemove(id: string, ctx: CommandContext, scheduler: Scheduler)
     await reply(ctx, '未找到该任务（只能管理当前会话创建的任务）。');
     return;
   }
+  if (await refuseBrainEdit(job, ctx, '删除')) return;
   scheduler.jobs.remove(job.id);
   const stopped = ctx.activeRuns.interrupt(jobScopeId(job.id));
   log.info('scheduler', 'job-removed', { jobId: job.id, scope: ctx.scope, stoppedRun: stopped });
@@ -3473,6 +3492,7 @@ async function cronRename(
     await reply(ctx, id ? '未找到该任务（只能管理当前会话创建的任务）。' : '用法：`/cron rename <id> <名称>`');
     return;
   }
+  if (await refuseBrainEdit(job, ctx, '改名')) return;
   const parsed = normalizeJobName(rawName.replace(/^["“](.*)["”]$/, '$1'));
   if (!parsed.ok) {
     await reply(ctx, `❌ ${parsed.error}`);
@@ -3495,6 +3515,7 @@ async function cronEffort(id: string, rawLevel: string, ctx: CommandContext, sch
     await reply(ctx, id ? '未找到该任务（只能管理当前会话创建的任务）。' : usage);
     return;
   }
+  if (await refuseBrainEdit(job, ctx, '改 effort')) return;
   const level = rawLevel.trim().toLowerCase();
   if (level === 'default') {
     // An undefined effort is dropped when the store serialises, which clears it.

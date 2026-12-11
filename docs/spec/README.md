@@ -14,6 +14,7 @@
 | SESSION-01 | 不同私聊、群或话题的会话独立，继续处理时使用所属会话的历史。主动开新会话或轮换后，后续运行进入新的会话。 | [会话恢复](../../tests/integration/session/resume.test.ts)、[会话轮换](../../tests/integration/session/smart-session-rotation.test.ts) |
 | WORK-01 | 启动任务前按当前会话的工作区和权限策略检查可用路径，工作目录决定本轮执行位置。 | [工作区说明](../../README.zh.md#工作目录)、[路径策略](../../tests/unit/policy/workspace.test.ts) |
 | SCHED-01 | 定时任务按登记的时间和目标会话发起运行。任务使用自己的会话范围，可配置连续运行是否复用会话。 | [定时任务说明](../../README.zh.md#定时任务)、[定时集成测试](../../tests/integration/scheduler/scheduler.test.ts) |
+| SCHED-02 | 大脑仓库（profile 的知识库 clone）根目录的 `jobs.yaml` 声明的定时任务，`runOn` 写到本 bot（profile 名、飞书应用 id 或 bot 名字之一）时由本 bot 按主人身份运行；仓库同步后自动生效，主人未知时不加载。这类任务在 `/cron` 里只能运行、暂停、恢复，删除、改名、改 effort 要改仓库；运行状态和本地暂停存在本 profile 的 `jobs.json`，与本机 `/cron` 任务 id 冲突时跳过并在 `/cron list` 里说明原因。 | [大脑仓库定时任务](../../README.zh.md#大脑仓库里的定时任务)、[BDR-0003](../bdr/0003-brain-jobs.md)、[解析测试](../../tests/unit/scheduler/brain-jobs.test.ts)、[定时集成测试](../../tests/integration/scheduler/scheduler.test.ts)、[命令测试](../../tests/integration/commands/cron-command.test.ts) |
 | KNOW-01 | 会话使用所在 profile 的技能和记忆。订阅库按配置同步，第三方技能固定到审核通过的版本。 | [记忆与技能说明](../../README.zh.md#记忆与-skills)、[技能库集成测试](../../tests/integration/knowledge/libraries.test.ts) |
 | KNOW-02 | 梦境整理只从本次有依据的材料提出变更。成果通过草稿 PR 供人工查看，审核合并后才生效。 | [整理集成测试](../../tests/integration/dream/service.test.ts)、[发布测试](../../tests/integration/dream/publish.test.ts) |
 | MEET-01 | 已配置的会议智能体按会议区分实时会话和产物，各会议独立收集上下文。 | [多会议测试](../../tests/unit/meeting/multi-meeting.test.ts) |

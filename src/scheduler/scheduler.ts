@@ -1,4 +1,6 @@
+import { stat, readFile } from 'node:fs/promises';
 import { log } from '../core/logger';
+import { parseBrainJobs, type BotMatch } from './brain-jobs';
 import { CronParseError, nextCronTime, parseCron } from './cron';
 import { notifyJobChat, runScheduledJob, scheduleLabel, type JobRunnerDeps } from './runner';
 import type { JobStore } from './store';
@@ -26,6 +28,17 @@ export interface SchedulerOptions extends JobRunnerDeps {
   now?: () => number;
   /** Injectable for tests — defaults to the real agent run. */
   runJob?: (job: ScheduledJob) => Promise<JobRunRecord>;
+  /** The brain repo's `jobs.yaml`; absent when the profile has no knowledge repo. */
+  brainJobs?: BrainJobsSource;
+}
+
+export interface BrainJobsSource {
+  /** Path to `jobs.yaml` in the profile's knowledge clone. */
+  file: string;
+  /** Names this bot answers to in `runOn`. Read each reload: the bot name arrives after connect. */
+  bot: () => BotMatch;
+  /** The bot owner, who brain jobs run as; undefined until the owner is known. */
+  ownerId: () => string | undefined;
 }
 
 /**
@@ -42,6 +55,8 @@ export class Scheduler {
   private timer: NodeJS.Timeout | undefined;
   private ticking = false;
   private readonly inFlight = new Set<string>();
+  /** What the last brain reload saw (file mtime, owner, bot names); unchanged → no re-read. */
+  private brainKey: string | undefined;
 
   constructor(opts: SchedulerOptions) {
     this.opts = opts;
@@ -71,6 +86,42 @@ export class Scheduler {
     // process from exiting; the bridge's own WS connection is what holds it.
     this.timer.unref?.();
     log.info('scheduler', 'started', { jobs: this.store.list().length, armed });
+    void this.reloadBrainJobs().catch((err: unknown) => log.fail('scheduler', err, { step: 'brain-jobs' }));
+  }
+
+  /**
+   * Pick up `jobs.yaml` changes — the knowledge repo syncs on its own, so this
+   * runs on every tick and re-reads only when the file, the owner or the bot's
+   * names changed. Brain jobs wait until the owner is known: they run as the
+   * owner, and an unknown owner would make every fire fail the access check.
+   */
+  async reloadBrainJobs(): Promise<void> {
+    const src = this.opts.brainJobs;
+    if (!src) return;
+    const owner = src.ownerId();
+    if (!owner) return;
+    const bot = src.bot();
+    let mtime: number;
+    try {
+      mtime = (await stat(src.file)).mtimeMs;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      mtime = -1;
+    }
+    const key = JSON.stringify([mtime, owner, bot]);
+    if (key === this.brainKey) return;
+    this.brainKey = key;
+    const parsed = mtime < 0
+      ? { jobs: [], errors: [], otherBots: 0 }
+      : parseBrainJobs(await readFile(src.file, 'utf8'), bot, owner);
+    const toArm = this.store.setBrainJobs(parsed.jobs, parsed.errors);
+    for (const id of toArm) this.armJob(id);
+    for (const error of this.store.brainErrors) log.warn('scheduler', 'brain-job-skipped', { error });
+    log.info('scheduler', 'brain-jobs-loaded', {
+      jobs: parsed.jobs.length,
+      otherBots: parsed.otherBots,
+      skipped: this.store.brainErrors.length,
+    });
   }
 
   stop(): void {
@@ -88,6 +139,7 @@ export class Scheduler {
     if (this.ticking) return;
     this.ticking = true;
     try {
+      await this.reloadBrainJobs().catch((err: unknown) => log.fail('scheduler', err, { step: 'brain-jobs' }));
       const now = this.now();
       for (const job of this.store.list()) {
         if (!job.enabled || job.nextRunAt === undefined) continue;
