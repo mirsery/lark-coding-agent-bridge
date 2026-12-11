@@ -641,6 +641,61 @@ describe('guest runs: own tool output and templates', () => {
   });
 });
 
+describe('admin runs: the installed brain\'s memory', () => {
+  const ALIAS = `${HOME}/.brain/notes/cc-memory`;
+  const REAL = `${LC}/profiles/claude/knowledge/notes/cc-memory`;
+  const LESSONS = `${LC}/profiles/claude/knowledge/notes/lessons`;
+  const brainMemory = [ALIAS, REAL, `${HOME}/.brain/notes/lessons`, LESSONS];
+  const admin = ownerOnlyGuard({ larkChannelHome: LC, workspace: WORKSPACE, home: HOME, root: ROOT, memoryWritable: true, brainMemory });
+  const plain = ownerOnlyGuard({ larkChannelHome: LC, workspace: WORKSPACE, home: HOME, root: ROOT, brainMemory });
+  const run = (g: typeof admin, toolName: string, toolInput: Record<string, unknown>) =>
+    spawnSync(process.execPath, [g.hookScript], {
+      input: JSON.stringify({ tool_name: toolName, tool_input: toolInput, cwd: WORKSPACE }),
+      env: { ...process.env, ...claudeGuardArgs(g).env },
+      encoding: 'utf8',
+    }).status;
+
+  it('lets an admin run read and write memory and cases under both spellings', () => {
+    for (const dir of brainMemory) {
+      expect(run(admin, 'Read', { file_path: `${dir}/MEMORY.md` })).toBe(0);
+      expect(run(admin, 'Write', { file_path: `${dir}/a.md`, content: 'x' })).toBe(0);
+      expect(run(admin, 'Bash', { command: `cat > ${dir}/a.md <<'EOF'\nx\nEOF` })).toBe(0);
+    }
+    expect(claudeGuardArgs(admin).args).not.toContain(`Edit(/${LC}/**)`);
+  });
+
+  it('keeps the rest of the knowledge clone and of the brain fenced for admins', () => {
+    expect(run(admin, 'Write', { file_path: `${LC}/profiles/claude/knowledge/notes/method/METHOD.md` })).toBe(2);
+    expect(run(admin, 'Write', { file_path: `${HOME}/.brain/core/rules/x.md` })).toBe(2);
+    expect(run(admin, 'Bash', { command: `echo x > ${REAL}/../method/METHOD.md` })).toBe(2);
+    expect(run(admin, 'Write', { file_path: `${REAL}x/a.md` })).toBe(2);
+    expect(run(admin, 'Read', { file_path: `${LC}/profiles/claude/sessions.json` })).toBe(2);
+    expect(run(admin, 'Write', { file_path: `${LC}/config.json`, content: '{}' })).toBe(2);
+    expect(run(admin, 'Edit', { file_path: `${LC}/profiles/claude/skill-libraries/x/SKILL.md` })).toBe(2);
+    expect(run(admin, 'Read', { file_path: `${LC}/config.json` })).toBe(2);
+  });
+
+  it('lets other guests read memory and cases but not write them', () => {
+    for (const dir of brainMemory) {
+      expect(run(plain, 'Read', { file_path: `${dir}/MEMORY.md` })).toBe(0);
+      expect(run(plain, 'Bash', { command: `grep -l x ${dir}/*.md` })).toBe(0);
+      expect(run(plain, 'Write', { file_path: `${dir}/a.md`, content: 'x' })).toBe(2);
+      expect(run(plain, 'Bash', { command: `echo x >> ${dir}/MEMORY.md` })).toBe(2);
+    }
+    expect(claudeGuardArgs(plain).args).toContain(`Edit(/${ALIAS}/**)`);
+  });
+
+  it('opens them in the OS sandbox, for writing only to admin runs', () => {
+    const sandbox = { nodeBinary: `${HOME}/.nvm/versions/node/v24.0.0/bin/node` };
+    const fsOf = (memoryWritable: boolean) =>
+      ownerOnlyGuard({ larkChannelHome: LC, workspace: WORKSPACE, home: HOME, root: ROOT, memoryWritable, brainMemory, sandbox })
+        .sandbox!;
+    expect(fsOf(false).allowRead).toEqual(expect.arrayContaining(brainMemory));
+    expect(fsOf(false).allowWrite).not.toContain(REAL);
+    expect(fsOf(true).allowWrite).toEqual(expect.arrayContaining(brainMemory));
+  });
+});
+
 describe('sandboxed guest runs (access.guestSandbox)', () => {
   const caller = { role: 'guest' as const, scopeId: 'oc_x', chatId: 'oc_x', agent: 'claude' };
   const sandboxed = ownerOnlyGuard({

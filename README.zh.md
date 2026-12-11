@@ -883,6 +883,7 @@ bridge 会检查所选目录存在、是目录，并且不是 `/`、Home 根、�
 
 - **不能改**：bridge 源码、`~/.lark-channel`（配置、密钥、日志都读不到，用户发来的附件除外）、`~/.claude` 下的 CLAUDE.md / settings / skills / agents / 记忆、`~/.local/bin`、`~/Library/LaunchAgents`；也不能运行启停 bridge 或 `launchctl` 的命令。claude.ai artifact 只能读别人分享的链接，不能以主人的账户发布、列出或管理（发布会把本机文件传上去）。
 - **只能看主人开放的目录**：主目录下只能读写 `guestRoots`、当前工作目录、skill（含 Codex 的 `~/.agents/skills`、`~/.codex/skills`，只读）和附件；`guestReadOnlyRoots` 只读（可以读文件、搜索、用只读 git 查历史）。主目录以外（系统目录、`/tmp`）不受限。
+- **长期记忆**：agent 的记忆目录（Claude 的 `~/.claude/projects/<项目>/memory/`）所有任务都能读，只有管理员发起的任务能写。装了大脑仓库（`~/.brain` 指向仓库）时，仓库 `brain.toml` 里 `[memory]` 的 `dir`（记忆）和 `lessons`（案例）两个目录按同样规矩开放，`~/.brain/...` 和真实路径两种写法都认，仓库其余部分照旧不能改。
 - `/resume` 只列本会话用过的历史会话，管理员发 `/resume all` 看全部；非管理员发 `/status` 只看到当前任务进度和待续跑时间。
 
 开放范围在 profile 的 `access` 段配置（`~` 可用，改完重启该 profile 生效）：

@@ -161,6 +161,7 @@ import { getKnowledgeSyncIntervalMinutes, KnowledgeAutoSync } from '../knowledge
 import { armSkillReadHook, KnowledgeLibraries } from '../knowledge/knowledge-libraries';
 import { getSkillSyncIntervalMinutes, SkillLibraries } from '../knowledge/libraries';
 import { KnowledgeStore } from '../knowledge/store';
+import { brainMemoryDirs } from '../agent/brain-memory';
 import { BRAIN_JOBS_FILE } from '../scheduler/brain-jobs';
 import { Scheduler } from '../scheduler/scheduler';
 import { DreamService } from '../dream/service';
@@ -2204,6 +2205,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         grantedTools: grantedToolsFor(access.guestToolGrants, batch, (m) => senderTypeOf(m) === 'bot'),
         deniedCommands: access.guestDeniedCommands ?? [],
         memoryWritable: adminRun,
+        brainMemory: brainMemoryDirs(),
         ...(guestWorkspace ? { workspace: guestWorkspace } : {}),
         ...(sandboxRun && controls.toolBroker
           ? { sandbox: guestRunSandbox(controls.toolBroker, access, runSenders, scope, agentKind) }

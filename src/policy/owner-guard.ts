@@ -141,6 +141,12 @@ export function ownerOnlyGuard(opts: {
    * of `projects` (session transcripts) stays fenced.
    */
   memoryWritable?: boolean;
+  /**
+   * The installed brain's memory and case directories (`brainMemoryDirs`),
+   * absolute. Same deal as the memory dir above: every run reads them, admin
+   * runs also write them.
+   */
+  brainMemory?: readonly string[];
   /** The run's working directory. */
   workspace?: string;
   /**
@@ -171,6 +177,13 @@ export function ownerOnlyGuard(opts: {
   // The agent's memory dir of any project (Claude keys projects by cwd).
   const memory = `${escapeRe(projects)}/(?!\\.\\.?/)[^/\\s'"]+/memory(?:/|(?=[\\s'"])|$)`;
   const memoryWritable = opts.memoryWritable === true;
+  const brainMemory = [...(opts.brainMemory ?? [])];
+  const under = (dir: string, root: string): boolean => dir === root || dir.startsWith(`${root}/`);
+  // The resolved spellings sit inside the profile's knowledge clone, under
+  // `lc`; they are carved out of its fences. `~/.brain` spellings sit in home.
+  const brainInLc = brainMemory.filter((d) => under(d, lc));
+  const brainInLcRe = brainInLc.map((d) => `${escapeRe(d)}(?:/|(?=[\\s'"])|$)`);
+  const brainElsewhere = brainMemory.filter((d) => !under(d, lc));
   // Claude Code keeps oversized tool output of a session under
   // `projects/<project>/<session uuid>/tool-results/` and has the agent read it back.
   const toolResults = `${escapeRe(projects)}/(?!\\.\\.?/)[^/\\s'"]+/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/tool-results/`;
@@ -185,6 +198,7 @@ export function ownerOnlyGuard(opts: {
         readOnlyRoots,
         ...(opts.workspace ? { workspace: opts.workspace } : {}),
         memoryWritable,
+        brainMemory,
         allowRead: (opts.sandbox.allowRead ?? []).map(expand),
         deniedReads: [...(opts.sandbox.deniedReads ?? [])],
         nodeBinary: opts.sandbox.nodeBinary ?? process.execPath,
@@ -207,6 +221,7 @@ export function ownerOnlyGuard(opts: {
       join(home, '.codex', 'skills'),
       ...skillTargets(join(claude, 'skills')),
       join(home, '.local', 'bin'),
+      ...brainMemory,
     ],
     // Memory is read by every guest run (the owner's rules point into it);
     // only admin runs may write it (the `projects` rule below).
@@ -216,9 +231,20 @@ export function ownerOnlyGuard(opts: {
       // Attachments the user sent land under media/ and must stay readable;
       // shared skill libraries (`/skills lib`) are read and run like skills,
       // knowledge library mirrors read like the profile's own notes.
-      { path: lc, bash: 'any', allow: [media, libraries, knowledgeLibraries] },
-      // …but nothing may write into a library mirror.
-      { path: lc, bash: 'write', allow: [media] },
+      // Admin runs write the brain's memory, which lives in here; Claude's
+      // deny rules can't spare a sub-path, so then the hook alone fences file
+      // tools in `lc` (as it does `projects` for the memory dir there).
+      ...(memoryWritable && brainInLcRe.length > 0
+        ? [
+            { path: lc, bash: 'any', allow: [media, libraries, knowledgeLibraries, ...brainInLcRe], fileToolsViaHook: true } as GuardRule,
+            // …but nothing may write into a library mirror.
+            { path: lc, bash: 'write', allow: [media, ...brainInLcRe], fileToolsViaHook: true } as GuardRule,
+          ]
+        : [
+            { path: lc, bash: 'any', allow: [media, libraries, knowledgeLibraries, ...brainInLcRe] } as GuardRule,
+            { path: lc, bash: 'write', allow: [media] } as GuardRule,
+          ]),
+      ...(memoryWritable ? [] : brainElsewhere.map((path): GuardRule => ({ path, bash: 'write' }))),
       ...['CLAUDE.md', 'settings.json', 'settings.local.json', 'skills', 'agents', 'scripts', 'templates', 'rules'].map(
         (name): GuardRule => ({ path: join(claude, name), bash: 'write' }),
       ),
@@ -264,6 +290,7 @@ function guestSandbox(o: {
   readOnlyRoots: string[];
   workspace?: string;
   memoryWritable: boolean;
+  brainMemory: string[];
   allowRead: string[];
   deniedReads: string[];
   nodeBinary: string;
@@ -290,6 +317,7 @@ function guestSandbox(o: {
     ...(nodePrefix.startsWith(`${home}/`) ? [nodePrefix] : []),
     ...profileDirs.flatMap((p) => [join(p, 'media'), join(p, 'skill-libraries'), join(p, 'knowledge-libraries')]),
     ...(memoryDir ? [memoryDir] : []),
+    ...o.brainMemory,
     ...(o.broker ? [o.broker.binDir] : []),
     // The `lark-cli` shim agent runs find first on PATH (IM-04); the rest of
     // the bridge stays closed (`denyRead` below).
@@ -312,6 +340,7 @@ function guestSandbox(o: {
     '/tmp',
     '/private/tmp',
     ...(o.memoryWritable && memoryDir ? [memoryDir] : []),
+    ...(o.memoryWritable ? o.brainMemory : []),
   ];
   const denyWrite = [...o.readOnlyRoots, lc, o.root, join(claude, 'skills'), join(claude, 'templates')];
   return {
