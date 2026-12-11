@@ -18,7 +18,7 @@ import {
 import type { BackgroundTurnHandler, RunExecution, RunExecutor } from '../runtime/run-executor';
 import type { GateContext } from '../runtime/approvals';
 import { RunRejected, type RunRejectedCode } from '../runtime/errors';
-import { sessionHasKnowledge, type AgentSessionProbe } from '../agent/session-probe';
+import { isResumeNotFound, sessionHasKnowledge, type AgentSessionProbe } from '../agent/session-probe';
 import { log } from '../core/logger';
 import { findLedger } from './task-ledger';
 import { type EffortLevel, type EffortSource, pickTurnEffort, type SmartSessionSettings } from '../config/schema';
@@ -94,6 +94,12 @@ export interface StartRunFlowInput {
    * resumes still holds this `version` in full (agents that can tell).
    */
   knowledge?: { version: string; full: string; stub: string };
+  /**
+   * Whether the conversation the run would resume is gone from the agent CLI
+   * (its transcript was cleaned up). True starts the run fresh instead of
+   * resuming into an error. Leave unset to always resume.
+   */
+  sessionGone?: (handle: string, cwd: string) => boolean;
   /** IM context from another agent, resolved after the current policy and session. */
   agentHandoff?: (policy: RunPolicyAllow, resumeFrom: string | undefined) => Promise<string | undefined>;
   observability?: {
@@ -193,6 +199,19 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
     if (!resumeFrom && stale?.cwd && stale.cwd !== workspace.cwdRealpath) {
       input.sessions.clear(input.scopeId);
     }
+  }
+  if (resumeFrom && input.sessionGone?.(resumeFrom, workspace.cwdRealpath)) {
+    log.warn('session', 'resume-gone', { scope: input.scopeId, handle: resumeFrom });
+    forgetConversation({
+      scopeId: input.scopeId,
+      sessions: input.sessions,
+      ...(input.sessionCatalog ? { sessionCatalog: input.sessionCatalog } : {}),
+      capability: input.capability,
+      cwdRealpath: workspace.cwdRealpath,
+      policyFingerprint: policy.policyFingerprint,
+      now: input.now,
+    });
+    resumeFrom = undefined;
   }
   let runPolicy = policy;
   let rotated: RotationVerdict | undefined;
@@ -326,6 +345,20 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
 }
 
 export function recordRunSessionEvent(input: RecordRunSessionEventInput): void {
+  if (input.event.type === 'error' && isResumeNotFound(input.event.message)) {
+    // The resumed conversation is gone from the agent CLI: drop it so the
+    // next message starts fresh instead of failing the same way again.
+    log.warn('session', 'resume-not-found', { scope: input.scopeId });
+    forgetConversation({
+      scopeId: input.scopeId,
+      sessions: input.sessions,
+      ...(input.sessionCatalog ? { sessionCatalog: input.sessionCatalog } : {}),
+      capability: input.capability,
+      cwdRealpath: input.policy.cwdRealpath,
+      policyFingerprint: input.policy.policyFingerprint,
+    });
+    return;
+  }
   if (input.event.type !== 'system') return;
   const { descriptor } = input.capability;
   const handle = input.event[descriptor.sessionHandle];
@@ -339,4 +372,29 @@ export function recordRunSessionEvent(input: RecordRunSessionEventInput): void {
     policyFingerprint: input.policy.policyFingerprint,
     [descriptor.sessionHandle]: handle,
   });
+}
+
+/**
+ * Stop resuming the scope's current conversation — what `/new` does, minus the
+ * listing: the conversation is archived (it stays in `/resume`) and the next
+ * run starts fresh.
+ */
+function forgetConversation(input: {
+  scopeId: string;
+  sessions: SessionStore;
+  sessionCatalog?: SessionCatalog;
+  capability: AgentCapability;
+  cwdRealpath: string;
+  policyFingerprint: string;
+  now?: number;
+}): void {
+  input.sessionCatalog?.archiveActive({
+    scopeId: input.scopeId,
+    agentId: input.capability.agentId,
+    cwdRealpath: input.cwdRealpath,
+    policyFingerprint: input.policyFingerprint,
+    ...(input.now !== undefined ? { now: input.now } : {}),
+  });
+  if (input.capability.descriptor.scopeSessionStore) input.sessions.clear(input.scopeId);
+  else input.sessions.clearEffort(input.scopeId);
 }

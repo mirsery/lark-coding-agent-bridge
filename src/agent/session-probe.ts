@@ -1,4 +1,8 @@
 import type { ProfileConfig } from '../config/profile-schema';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { transcriptPath } from './claude/session-cost';
 import { claudeSessionHasKnowledge, probeClaudeSession } from './claude/session-probe';
 import { effectiveCodexHome } from './codex/account';
 import { probeCodexSession } from './codex/session-probe';
@@ -76,4 +80,43 @@ export function sessionHasKnowledge(profileConfig: ProbeProfile, handle: string,
   } catch {
     return false;
   }
+}
+
+const TRANSCRIPT_CHECKS: Record<AgentKind, ((handle: string, cwd: string) => boolean) | undefined> = {
+  agy: undefined,
+  // Claude Code deletes transcripts after `cleanupPeriodDays` (30 by default);
+  // every account shares the CLI's config dir, so a missing file is final.
+  // Only said when the cwd's project dir is there without it: a project dir
+  // under another name (long paths get shortened) leaves it to `--resume`.
+  claude: (handle, cwd) =>
+    existsSync(claudeProjectDir(cwd)) && transcriptPath(handle, cwd) === undefined,
+  // Codex keeps its threads elsewhere; resume as before.
+  codex: undefined,
+};
+
+/**
+ * Whether the conversation `handle` can no longer be resumed because the
+ * agent CLI's own transcript of it is gone. False when the agent cannot tell,
+ * so the caller resumes as before. Never throws.
+ */
+export function agentSessionGone(profileConfig: ProbeProfile, handle: string, cwd: string): boolean {
+  try {
+    return TRANSCRIPT_CHECKS[profileConfig.agentKind]?.(handle, cwd) ?? false;
+  } catch {
+    return false;
+  }
+}
+
+/** Where Claude Code keeps the transcripts of conversations started in `cwd`. */
+function claudeProjectDir(cwd: string): string {
+  const config = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
+  return join(config, 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));
+}
+
+/** What Claude Code prints when `--resume` names a conversation it no longer has. */
+const RESUME_NOT_FOUND = /No conversation found with session ID/;
+
+/** Whether a failed run's error says the conversation it resumed no longer exists. */
+export function isResumeNotFound(message: string | undefined): boolean {
+  return Boolean(message && RESUME_NOT_FOUND.test(message));
 }

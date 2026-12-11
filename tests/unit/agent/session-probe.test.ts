@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { claudeSessionHasKnowledge, probeClaudeSession } from '../../../src/agent/claude/session-probe';
 import { probeCodexSession } from '../../../src/agent/codex/session-probe';
+import { agentSessionGone, isResumeNotFound } from '../../../src/agent/session-probe';
 import { buildAgentPrompt, extractUserInputText } from '../../../src/agent/prompt';
 
 const dirs: string[] = [];
@@ -182,5 +183,34 @@ describe('probeCodexSession', () => {
       lastUserText: 'Codex 的问题',
       ownerDm: { chatId: 'oc_x', senderId: 'ou_x', answer: 'Codex 的回答' },
     });
+  });
+});
+
+describe('agentSessionGone', () => {
+  it('is true only for a Claude conversation whose transcript is missing', async () => {
+    const config = await tmp('claude-config-');
+    const project = join(config, 'projects', '-ws');
+    await mkdir(project, { recursive: true });
+    await writeFile(join(project, 'sess-live.jsonl'), '{}\n');
+    const prev = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = config;
+    try {
+      const claude = { agentKind: 'claude' as const, codex: undefined };
+      expect(agentSessionGone(claude, 'sess-live', '/ws')).toBe(false);
+      expect(agentSessionGone(claude, 'sess-gone', '/ws')).toBe(true);
+      // No project dir under the cwd's name: cannot tell, keep resuming.
+      expect(agentSessionGone(claude, 'sess-gone', '/elsewhere')).toBe(false);
+      // Agents that cannot tell keep resuming.
+      expect(agentSessionGone({ agentKind: 'codex' as const, codex: undefined }, 'sess-gone', '/ws')).toBe(false);
+    } finally {
+      if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = prev;
+    }
+  });
+
+  it('recognizes the resume-not-found error', () => {
+    expect(isResumeNotFound('claude exited with code 1: No conversation found with session ID: abc')).toBe(true);
+    expect(isResumeNotFound('claude exited with code 1')).toBe(false);
+    expect(isResumeNotFound(undefined)).toBe(false);
   });
 });

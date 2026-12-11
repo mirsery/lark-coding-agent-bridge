@@ -77,6 +77,68 @@ describe('IM run flow', () => {
     });
   });
 
+  it('starts fresh instead of resuming a conversation the agent CLI no longer has', async () => {
+    const h = await createHarness();
+    const workspaceRealpath = await realpath(h.tmp.workspace);
+    h.workspaces.setCwd('chat-1', h.tmp.workspace);
+    h.sessions.set('chat-1', 'sess-gone', workspaceRealpath);
+    const asked: Array<[string, string]> = [];
+
+    const result = await startRunFlow({
+      scopeId: 'chat-1',
+      scope: { source: 'im', chatId: 'chat-1', actorId: 'ou_user' },
+      prompt: 'hello',
+      attachments: [],
+      access: { ok: true, reason: 'allowed-user' },
+      capability: claudeCapability(h.profileConfig),
+      profileConfig: h.profileConfig,
+      sessions: h.sessions,
+      workspaces: h.workspaces,
+      executor: h.executor,
+      now: 1000,
+      sessionGone: (handle, cwd) => {
+        asked.push([handle, cwd]);
+        return true;
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error('expected run flow to start');
+    expect(asked).toEqual([['sess-gone', workspaceRealpath]]);
+    expect(result.resumeFrom).toBeUndefined();
+    expect(h.agent.runOptions[0]?.sessionId).toBeUndefined();
+    expect(h.sessions.resumeFor('chat-1', workspaceRealpath)).toBeUndefined();
+  });
+
+  it('forgets the resumed conversation when the agent reports it no longer exists', async () => {
+    const h = await createHarness();
+    const workspaceRealpath = await realpath(h.tmp.workspace);
+    h.sessions.set('chat-1', 'sess-gone', workspaceRealpath);
+    const capability = claudeCapability(h.profileConfig);
+    const policy = { cwdRealpath: workspaceRealpath, policyFingerprint: 'fp' } as Parameters<
+      typeof recordRunSessionEvent
+    >[0]['policy'];
+
+    recordRunSessionEvent({
+      scopeId: 'chat-1',
+      sessions: h.sessions,
+      capability,
+      policy,
+      event: { type: 'error', message: 'claude exited with code 1: No conversation found with session ID: sess-gone', terminationReason: 'failed' },
+    });
+    expect(h.sessions.resumeFor('chat-1', workspaceRealpath)).toBeUndefined();
+
+    h.sessions.set('chat-1', 'sess-ok', workspaceRealpath);
+    recordRunSessionEvent({
+      scopeId: 'chat-1',
+      sessions: h.sessions,
+      capability,
+      policy,
+      event: { type: 'error', message: 'claude exited with code 1: boom', terminationReason: 'failed' },
+    });
+    expect(h.sessions.resumeFor('chat-1', workspaceRealpath)).toBe('sess-ok');
+  });
+
   it('restores the recorded Antigravity session after reopening the catalog', async () => {
     const h = await createHarness({ defaultWorkspace: true });
     const profileConfig = { ...h.profileConfig, agentKind: 'agy' as const };

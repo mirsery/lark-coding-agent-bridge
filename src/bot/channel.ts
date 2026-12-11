@@ -104,7 +104,7 @@ import {
   type BackgroundTurnHandler,
   type RunApprovalGates,
 } from '../runtime/run-executor';
-import { probeAgentSession } from '../agent/session-probe';
+import { agentSessionGone, probeAgentSession } from '../agent/session-probe';
 import type { SessionCatalog } from '../session/catalog';
 import {
   newSessionRequest,
@@ -2242,6 +2242,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     workspaces,
     executor,
     now: Date.now(),
+    sessionGone: (handle, cwd) => agentSessionGone(controls.profileConfig, handle, cwd),
     stopGraceMs: getAgentStopGraceMs(controls.cfg),
     ...(runGuard ? { guard: runGuard } : {}),
     requester: runSenders,

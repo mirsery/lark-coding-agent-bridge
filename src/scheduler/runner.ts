@@ -12,6 +12,7 @@ import { renderCard, type RunCardRenderOptions } from '../card/run-renderer';
 import type { RunState } from '../card/run-state';
 import { renderText } from '../card/text-renderer';
 import { promptSection } from '../agent/prompt';
+import { agentSessionGone } from '../agent/session-probe';
 import { buildKnowledgeContext, withoutSkillWrite } from '../knowledge/inject';
 import { armSkillReadHook } from '../knowledge/knowledge-libraries';
 import type { Controls } from '../commands';
@@ -123,6 +124,7 @@ export async function runScheduledJob(
     workspaces: deps.workspaces,
     executor: deps.executor,
     now: Date.now(),
+    sessionGone: (handle, cwd) => agentSessionGone(deps.controls.profileConfig, handle, cwd),
     ...(readHook ? { readHook } : {}),
     // A job runs on its creator's authority, as their chat turns do.
     requester: { role: jobRole(deps.controls, job), ids: [job.creatorId], chatId: job.chatId },
