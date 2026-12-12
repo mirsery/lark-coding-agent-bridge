@@ -49,8 +49,15 @@ interface AdapterFactoryContext {
 const ADAPTER_FACTORIES: Record<AgentKind, (profileConfig: ProfileConfig, ctx: AdapterFactoryContext) => AgentAdapter> = {
   agy: (profileConfig, ctx) =>
     new AgyAdapter({ binary: profileConfig.agy?.binaryPath ?? 'agy', larkChannel: ctx.larkChannel }),
-  claude: (_profileConfig, ctx) =>
-    new ClaudeAdapter({ larkChannel: ctx.larkChannel, accounts: claudeAccountPool(ctx.profileDir) }),
+  claude: (profileConfig, ctx) =>
+    new ClaudeAdapter({
+      larkChannel: ctx.larkChannel,
+      accounts: claudeAccountPool(ctx.profileDir),
+      skillIsolation: {
+        libraries: (profileConfig.skills?.libraries ?? []).map(({ name, url }) => ({ name, url })),
+        ...(profileConfig.access.skillAccess ? { skillAccess: profileConfig.access.skillAccess } : {}),
+      },
+    }),
   codex: (profileConfig, ctx) => {
     const codex = profileConfig.codex;
     if (!codex?.binaryPath) {

@@ -24,6 +24,7 @@ import { claudeAccountName } from './account';
 import { runWithAccountFailover } from './account-failover';
 import type { ClaudeAccountPool, PickedAccount } from './accounts';
 import { restoredSessionCost } from './session-cost';
+import { claudeIsolationSettings, type ClaudeSkillIsolation } from './skill-isolation';
 import { encodeUserMessage, isFailedResult, isNoTurnResult, replayedUuid, translateEvent } from './stream-json';
 
 export interface ClaudeAdapterOptions {
@@ -33,6 +34,10 @@ export interface ClaudeAdapterOptions {
   accounts?: ClaudeAccountPool;
   /** Test hook: override {@link NEXT_TURN_GUARD_MS}. */
   nextTurnGuardMs?: number;
+  /** Switch off library plugins and hide user skills above the run's role. See `./skill-isolation`. */
+  skillIsolation?: ClaudeSkillIsolation;
+  /** Test hook: the Claude config dir read for plugins and user skills. */
+  claudeConfigDir?: string;
 }
 
 type ClaudeChild = SpawnedProcessByStdio<Writable, Readable, Readable>;
@@ -45,6 +50,8 @@ export class ClaudeAdapter implements AgentAdapter {
   private readonly larkChannel: LarkChannelEnvContext | undefined;
   private readonly accounts: ClaudeAccountPool | undefined;
   private readonly nextTurnGuardMs: number;
+  private readonly skillIsolation: ClaudeSkillIsolation | undefined;
+  private readonly claudeConfigDir: string | undefined;
   private botIdentity: AgentBotIdentity | undefined;
 
   constructor(opts: ClaudeAdapterOptions = {}) {
@@ -52,6 +59,8 @@ export class ClaudeAdapter implements AgentAdapter {
     this.larkChannel = opts.larkChannel;
     this.accounts = opts.accounts;
     this.nextTurnGuardMs = opts.nextTurnGuardMs ?? NEXT_TURN_GUARD_MS;
+    this.skillIsolation = opts.skillIsolation;
+    this.claudeConfigDir = opts.claudeConfigDir;
   }
 
   async prepareRun(): Promise<void> {
@@ -139,7 +148,11 @@ export class ClaudeAdapter implements AgentAdapter {
       opts.readHook ? readHookSettings(opts.readHook) : undefined,
     );
     // A sandboxed guest run (`access.guestSandbox`) carries its OS sandbox in the same file.
-    const settings = hooks && guard?.sandbox ? { ...hooks, sandbox: guard.sandbox } : hooks;
+    const withSandbox = hooks && guard?.sandbox ? { ...hooks, sandbox: guard.sandbox } : hooks;
+    // Plugins installed from a skill library (terminal use) would load each
+    // skill a second time, unfiltered; they are off for every bridge run.
+    const isolation = claudeIsolationSettings(this.skillIsolation, opts.requester?.role, this.claudeConfigDir);
+    const settings = withSandbox || isolation ? { ...withSandbox, ...isolation } : undefined;
     const settingsFile = settings ? writeSettingsFile(settings) : undefined;
     if (settingsFile) args.push('--settings', settingsFile.path);
     if (opts.sessionId) args.push('--resume', opts.sessionId);

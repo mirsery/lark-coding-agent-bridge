@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -493,6 +493,37 @@ describe('ClaudeAdapter process contract', () => {
         ],
       },
     });
+  });
+
+  it('switches off library plugins and, below owner, denies user skills above the role', async () => {
+    const fake = await createFakeClaude({ lines: [{ type: 'result', session_id: 'sess-iso' }] });
+    cleanup.push(fake.dir);
+    const config = join(fake.dir, 'claude-config');
+    await mkdir(join(config, 'plugins'), { recursive: true });
+    await writeFile(
+      join(config, 'plugins', 'installed_plugins.json'),
+      JSON.stringify({ plugins: { 'cc@lark-bot-skills': [], 'eli5@claude-community': [] } }),
+    );
+    await mkdir(join(config, 'skills', 'mine'), { recursive: true });
+    await writeFile(join(config, 'skills', 'mine', 'SKILL.md'), '---\nname: mine\naccess: owner\ndescription: d\n---\n');
+    const adapter = new ClaudeAdapter({
+      binary: fake.path,
+      claudeConfigDir: config,
+      skillIsolation: { libraries: [{ name: 'lark-bot-skills', url: 'git@github.com:o/lark-bot-skills.git' }] },
+    });
+
+    await collect(
+      adapter.run({ runId: 'run-iso', prompt: 'x', cwd: fake.dir, requester: { role: 'guest', ids: [] } }).events,
+    );
+    expect((await readRecord(fake.recordPath)).settings).toEqual({
+      enabledPlugins: { 'cc@lark-bot-skills': false },
+      permissions: { deny: ['Skill(mine)'] },
+    });
+
+    await collect(
+      adapter.run({ runId: 'run-iso-owner', prompt: 'x', cwd: fake.dir, requester: { role: 'owner', ids: [] } }).events,
+    );
+    expect((await readRecord(fake.recordPath)).settings).toEqual({ enabledPlugins: { 'cc@lark-bot-skills': false } });
   });
 
   it('keeps a gated run read-only when no approval hook could be set up', async () => {
