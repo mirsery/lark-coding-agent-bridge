@@ -327,7 +327,7 @@ class ManagedProfile {
       const current = await readFailoverProfile(this.configPath, this.profile);
       const candidate = switchProfileAgent(current, request);
       const target = createRuntimeAgent(candidate, { ...this.appPaths, configPath: this.configPath });
-      if (probe) await probeSwitchTarget(target, candidate);
+      if (probe) await probeSwitchTarget(target, candidate, this.appPaths.profileDir);
 
       onPhase?.(request.interrupt ? 'interrupting' : 'waiting');
       resume = await this.bridge.prepareAgentSwitch?.(request.interrupt);
@@ -595,7 +595,7 @@ export class Supervisor {
     const current = await readFailoverProfile(configPath, profile);
     const candidate = switchProfileAgent(current, request);
     if (this.opts.runPreflight !== false) {
-      await probeSwitchTarget(createRuntimeAgent(candidate, { ...paths, configPath }), candidate);
+      await probeSwitchTarget(createRuntimeAgent(candidate, { ...paths, configPath }), candidate, paths.profileDir);
     }
     const stale = this.managed.get(profile);
     if (stale) {

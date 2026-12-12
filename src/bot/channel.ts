@@ -12,6 +12,7 @@ import { readBrainVersion } from '../agent/brain-version';
 import { agentCapability } from '../agent/capability';
 import { agentDescriptor } from '../agent/registry';
 import {
+  modelCatalogHome,
   modelLabel,
   normalizeModelSelection,
   resolveEffortArg,
@@ -982,6 +983,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           session,
           channel,
           controls,
+          profileDir: deps.appPaths?.profileDir,
           executor,
           activeRuns,
           sessions,
@@ -993,6 +995,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           session,
           channel,
           controls,
+          profileDir: deps.appPaths?.profileDir,
           executor,
           activeRuns,
           sessions,
@@ -1091,6 +1094,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   if (jobs) {
     scheduler = new Scheduler({
       store: jobs,
+      profileDir: deps.appPaths?.profileDir,
       channel,
       executor,
       sessions,
@@ -1997,10 +2001,12 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const agentKind = controls.profileConfig.agentKind;
   // 按阶段切模型: a stage named by the messages (card click, kickoff, command)
   // or by the last answer runs this turn on its own model.
+  const modelHome = modelCatalogHome(controls.profileConfig, deps.profileDir);
   const prevStage = stageStates.get(scope);
   const stage = pickTurnStage({
     prefs: controls.profileConfig.preferences,
     agentKind,
+    modelHome,
     messages: batch,
     state: prevStage,
     backgroundWork: executor.hasBackgroundWork(scope),
@@ -2008,8 +2014,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   });
   if (stage) log.info('session', 'stage', { scope, stage: stage.name, source: stage.source, model: stage.model });
   const modelPref = stage?.model ?? controls.profileConfig.preferences.model;
-  const modelSelection = normalizeModelSelection(agentKind, modelPref);
-  const requestedModel = resolveModelArg(agentKind, modelPref);
+  const modelSelection = normalizeModelSelection(agentKind, modelPref, modelHome);
+  const requestedModel = resolveModelArg(agentKind, modelPref, modelHome);
   const prevModel = lastRunModelByScope.get(scope);
   const modelSwitched = prevModel !== undefined && prevModel !== modelSelection;
   lastRunModelByScope.set(scope, modelSelection);
@@ -2040,10 +2046,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     ...(modelSwitched
       ? [
           (stage
-            ? `本轮进入「${stage.name}」阶段，模型切换为「${modelLabel(agentKind, modelPref)}」。`
+            ? `本轮进入「${stage.name}」阶段，模型切换为「${modelLabel(agentKind, modelPref, modelHome)}」。`
             : prevStage?.ran
-              ? `本轮回到默认模型「${modelLabel(agentKind, modelPref)}」。`
-              : `用户刚把本会话使用的模型切换为「${modelLabel(agentKind, modelPref)}」。`) +
+              ? `本轮回到默认模型「${modelLabel(agentKind, modelPref, modelHome)}」。`
+              : `用户刚把本会话使用的模型切换为「${modelLabel(agentKind, modelPref, modelHome)}」。`) +
             '之前的对话里可能提到别的模型,请以当前模型为准;若被问到你用的是什么模型,据此回答。',
         ]
       : []),
@@ -2271,6 +2277,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     access: accessDecision,
     capability,
     profileConfig: controls.profileConfig,
+    profileDir: deps.profileDir,
     sessions,
     sessionCatalog,
     workspaces,
@@ -2447,7 +2454,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       // Same ground truth for the reader: the byline shows the concrete model
       // (e.g. Opus 5.5) instead of only the "always latest" alias picked in /config.
       if (cardRenderOptions.meta) {
-        cardRenderOptions.meta.model = resolvedModelLabel(agentKind, modelPref, evt.model);
+        cardRenderOptions.meta.model = resolvedModelLabel(agentKind, modelPref, evt.model, modelHome);
       }
     }
     if (evt.type === 'system' && evt.threadId) {
@@ -2514,7 +2521,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     meta: {
       title: channel.botIdentity?.name ?? controls.profile,
       agent: capability.agentId,
-      model: modelLabel(agentKind, modelPref),
+      model: modelLabel(agentKind, modelPref, modelHome),
       ...(stage ? { stage: stage.name } : {}),
       ...(flow.effort ? { effort: flow.effort } : {}),
       ...(flow.effortSource ? { effortSource: flow.effortSource } : {}),
@@ -3030,7 +3037,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     }
     if (runTerminal === 'done') {
       const next = stageRequest(answerTextOf(lastRawState));
-      if (next && stageSpec(controls.profileConfig.preferences, agentKind, next)) {
+      if (next && stageSpec(controls.profileConfig.preferences, agentKind, next, modelHome)) {
         stageStates.set(scope, { ...stageStates.get(scope), next });
         log.info('session', 'stage-request', { scope, stage: next });
       }

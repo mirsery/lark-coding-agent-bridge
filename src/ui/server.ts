@@ -15,7 +15,7 @@ import {
   meetingsView,
   applyConfig,
   applyConfigToDisk,
-  buildConfigView,
+  readConfigView,
   listChats,
   loadProfileState,
   mutateAccess,
@@ -270,7 +270,7 @@ async function route(
   }
   if (path === '/api/config' && g) {
     const { state, live } = await resolveTargetState(deps, url);
-    sendJson(res, 200, buildConfigView(state, live));
+    sendJson(res, 200, await readConfigView(state, live));
     return;
   }
   if (path === '/api/config' && p) {

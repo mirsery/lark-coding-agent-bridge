@@ -15,7 +15,7 @@ import {
   supportedEfforts,
   supportedModels,
 } from '../../../src/agent/models.js';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach } from 'vitest';
@@ -173,6 +173,15 @@ describe('Codex model catalog', () => {
     it('drives the codex model picker from CODEX_HOME/models_cache.json', () => {
       expect(supportedModels('codex').map((m) => m.value)).toEqual([DEFAULT_MODEL, 'gpt-a', 'gpt-b']);
       expect(modelLabel('codex', 'gpt-b')).toBe('GPT-B');
+    });
+
+    it('CFG-02 reads a cache replaced by Codex immediately', () => {
+      expect(resolveModelArg('codex', 'gpt-new')).toBeUndefined();
+      const path = join(process.env.CODEX_HOME!, 'models_cache.json');
+      writeFileSync(`${path}.next`, cache.replace('gpt-a', 'gpt-new'));
+      renameSync(`${path}.next`, path);
+      expect(supportedModels('codex').map((m) => m.value)).toContain('gpt-new');
+      expect(resolveModelArg('codex', 'gpt-new')).toBe('gpt-new');
     });
   });
 

@@ -20,6 +20,7 @@ import { resolveAppPaths } from '../config/app-paths';
 import { loadRootConfig, runtimeProfileConfig } from '../config/profile-store';
 import {
   applyProfileLarkCliIdentity,
+  profileAppPaths,
   saveAccessConfig,
   savePreferencesConfig,
   type MutableProfileState,
@@ -49,7 +50,7 @@ import {
   type ProfileAccess,
   type ProfileMode,
 } from '../config/profile-schema';
-import { DEFAULT_MODEL, normalizeModelSelection, supportedEfforts, supportedModels } from '../agent/models';
+import { DEFAULT_MODEL, modelCatalogHome, normalizeModelSelection, refreshProfileModelCatalog, supportedEfforts, supportedModels } from '../agent/models';
 import { agentDescriptor } from '../agent/registry';
 import { log } from '../core/logger';
 import { HttpError } from './http';
@@ -106,15 +107,21 @@ export interface ConfigView {
   live: boolean;
 }
 
+export async function readConfigView(state: MutableProfileState, live: boolean): Promise<ConfigView> {
+  await refreshProfileModelCatalog(state.profileConfig, profileAppPaths(state).profileDir);
+  return buildConfigView(state, live);
+}
+
 export function buildConfigView(state: MutableProfileState, live = false): ConfigView {
   const agentKind = state.profileConfig.agentKind;
+  const modelHome = modelCatalogHome(state.profileConfig, profileAppPaths(state).profileDir);
   const ms = getRunIdleTimeoutMs(state.cfg);
   return {
     profile: state.profile,
     agentKind,
     mode: state.profileConfig.mode,
-    model: normalizeModelSelection(agentKind, state.cfg.preferences?.model),
-    models: supportedModels(agentKind, state.cfg.preferences?.model),
+    model: normalizeModelSelection(agentKind, state.cfg.preferences?.model, modelHome),
+    models: supportedModels(agentKind, state.cfg.preferences?.model, modelHome),
     effort: getEffort(state.cfg) ?? '',
     effortOptions: supportedEfforts(agentKind).map((level) => ({
       value: level,
@@ -250,6 +257,7 @@ interface ParsedConfig {
 function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfig {
   const fv = asRecord(body);
   const agentKind = state.profileConfig.agentKind;
+  const modelHome = modelCatalogHome(state.profileConfig, profileAppPaths(state).profileDir);
   if (fv.agentKind !== undefined && fv.agentKind !== agentKind) {
     throw new ApiError(409, 'agent 已变更，请刷新设置后重试');
   }
@@ -266,10 +274,10 @@ function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfi
     rawModel !== '' &&
     // Passing the submitted value as `current` also accepts a well-formed pinned
     // Claude id (e.g. `claude-opus-5-5`) that the alias picker no longer lists.
-    supportedModels(agentKind, rawModel).some((m) => m.value === rawModel);
+    supportedModels(agentKind, rawModel, modelHome).some((m) => m.value === rawModel);
   const modelSelection = modelValid
     ? rawModel
-    : normalizeModelSelection(agentKind, state.cfg.preferences?.model);
+    : normalizeModelSelection(agentKind, state.cfg.preferences?.model, modelHome);
   const model = modelSelection === DEFAULT_MODEL ? undefined : modelSelection;
 
   // '' (or omitted) means "follow default"; a value outside this agent's

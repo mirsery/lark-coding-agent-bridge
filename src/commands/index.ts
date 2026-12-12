@@ -27,7 +27,7 @@ import type { ApprovalBroker } from '../runtime/approvals';
 import { toolLabel } from '../card/approval-cards';
 import type { AuditLog } from '../runtime/audit-log';
 import type { ToolBrokerServer } from '../runtime/tool-broker';
-import { DEFAULT_MODEL, normalizeModelSelection, supportedEfforts, supportedModels } from '../agent/models';
+import { DEFAULT_MODEL, modelCatalogHome, normalizeModelSelection, refreshProfileModelCatalog, supportedEfforts, supportedModels } from '../agent/models';
 import type { AgentAdapter } from '../agent/types';
 import type { ActiveRuns } from '../bot/active-runs';
 import { replyTargetOf } from '../bot/forced-topic';
@@ -4284,7 +4284,9 @@ async function runAgentSwitch(
 }
 
 async function showConfigForm(ctx: CommandContext): Promise<void> {
+  const profileDir = commandProfilePaths(ctx).profileDir;
   await Promise.all([
+    refreshProfileModelCatalog(ctx.controls.profileConfig, profileDir),
     ctx.controls.refreshOwner(ctx.channel).catch(() => {}),
     fetchKnownChats(ctx.channel)
       .then((chats) => {
@@ -4303,13 +4305,16 @@ async function showConfigForm(ctx: CommandContext): Promise<void> {
   const agentFailover = ctx.chatMode === 'p2p' && isCreator(ctx.controls, ctx.msg.senderId) && ctx.controls.switchAgent
     ? await readFailoverProfile(ctx.controls.configPath, ctx.controls.profile).then(agentFailoverView).catch(() => undefined)
     : undefined;
+  const modelHome = modelCatalogHome(ctx.controls.profileConfig, profileDir);
   const card = configFormCard({
     agentKind: ctx.controls.profileConfig.agentKind,
     agentFailover,
+    modelHome,
     mode: ctx.controls.profileConfig.mode,
     model: normalizeModelSelection(
       ctx.controls.profileConfig.agentKind,
       ctx.controls.cfg.preferences?.model,
+      modelHome,
     ),
     effort: getEffort(ctx.controls.cfg),
     messageReply: getMessageReplyMode(ctx.controls.cfg),
@@ -4385,15 +4390,16 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
   // selection. Store `undefined` for the "default" sentinel to keep config
   // tidy (resolveModelArg treats both the same way).
   const agentKind = ctx.controls.profileConfig.agentKind;
+  const modelHome = modelCatalogHome(ctx.controls.profileConfig, commandProfilePaths(ctx).profileDir);
   const rawModel = String(fv.model ?? '').trim();
   const modelValid =
     rawModel !== '' &&
     // Passing the submitted value as `current` also accepts a well-formed pinned
     // Claude id (e.g. `claude-opus-5-5`) that the alias picker no longer lists.
-    supportedModels(agentKind, rawModel).some((m) => m.value === rawModel);
+    supportedModels(agentKind, rawModel, modelHome).some((m) => m.value === rawModel);
   const modelSelection = modelValid
     ? rawModel
-    : normalizeModelSelection(agentKind, ctx.controls.cfg.preferences?.model);
+    : normalizeModelSelection(agentKind, ctx.controls.cfg.preferences?.model, modelHome);
   const model = modelSelection === DEFAULT_MODEL ? undefined : modelSelection;
   // Absent/empty means "follow default"; a level outside this agent's own
   // list (e.g. Codex-only `ultra` on a claude form) keeps the current value.
@@ -4603,6 +4609,7 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
       formMsgId,
       configSavedCard({
         agentKind,
+        modelHome,
         mode,
         model: modelSelection,
         effort,

@@ -9,6 +9,7 @@ import { EFFORT_LEVEL_LABELS, type CotMessagesMode, type EffortLevel, type Messa
 export interface ConfigFormOpts {
   /** Profile's agent kind — decides which model catalog the picker shows. */
   agentKind: AgentKind;
+  modelHome?: string | null;
   agentFailover?: ReturnType<typeof agentFailoverView>;
   /** Deployment mode: 'personal' (default) or 'team'. */
   mode: ProfileMode;
@@ -296,7 +297,7 @@ export function configFormCard(opts: ConfigFormOpts): object {
                 tag: 'select_static',
                 name: 'model',
                 initial_option: opts.model,
-                options: supportedModels(opts.agentKind, opts.model).map((m) => ({
+                options: supportedModels(opts.agentKind, opts.model, opts.modelHome).map((m) => ({
                   text: { tag: 'plain_text', content: m.label },
                   value: m.value,
                 })),
@@ -649,7 +650,7 @@ export function configSavedCard(opts: ConfigFormOpts): object {
       elements: [
         kvBlock('🧠 **模型与推理**', [
           ['运行模式', opts.mode === 'team' ? '团队版' : '个人版'],
-          ['模型', modelLabel(opts.agentKind, opts.model)],
+          ['模型', modelLabel(opts.agentKind, opts.model, opts.modelHome)],
           [
             'Effort',
             opts.effort && supportedEfforts(opts.agentKind).includes(opts.effort)

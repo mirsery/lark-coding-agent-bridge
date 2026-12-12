@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AGENT_KINDS, agentDescriptor, isAgentKind } from '../agent/registry';
 import { agentCapability } from '../agent/capability';
-import { resolveModelArg } from '../agent/models';
+import { modelCatalogHome, resolveModelArg } from '../agent/models';
 import type { AgentAdapter } from '../agent/types';
 import { agentSessionsFile, type AppPaths } from '../config/app-paths';
 import { normalizeProfileConfig, type AgentKind, type ProfileConfig } from '../config/profile-schema';
@@ -121,7 +121,7 @@ export function agentConversationPaths(paths: AppPaths, profile: ProfileConfig):
   };
 }
 
-export async function probeSwitchTarget(agent: AgentAdapter, profile: ProfileConfig): Promise<void> {
+export async function probeSwitchTarget(agent: AgentAdapter, profile: ProfileConfig, profileDir?: string): Promise<void> {
   const availability = await checkRuntimeAgentAvailability(agent);
   if (!availability.ok) throw availability.error;
   const cwd = await mkdtemp(join(tmpdir(), 'lcb-agent-probe-'));
@@ -131,7 +131,7 @@ export async function probeSwitchTarget(agent: AgentAdapter, profile: ProfileCon
       runId: randomUUID(),
       cwd,
       prompt: 'Connectivity check. Reply exactly OK. Do not use tools or inspect files.',
-      model: resolveModelArg(profile.agentKind, profile.preferences.model),
+      model: resolveModelArg(profile.agentKind, profile.preferences.model, modelCatalogHome(profile, profileDir)),
       stopGraceMs: 100,
       // Owner-only ACP rejects sandbox flags and already denies interactive
       // tool permissions. This probe gives it only a temporary empty cwd.

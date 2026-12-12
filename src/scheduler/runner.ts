@@ -4,7 +4,7 @@ import { readBrainVersion } from '../agent/brain-version';
 import type { RequesterRole } from '../agent/types';
 import { agentCapability } from '../agent/capability';
 import { agentDescriptor } from '../agent/registry';
-import { modelLabel, resolveEffortArg } from '../agent/models';
+import { modelCatalogHome, modelLabel, resolveEffortArg } from '../agent/models';
 import { processAgentStream } from '../bot/agent-stream';
 import type { AutoResumer } from '../bot/auto-resume';
 import { INTERRUPT_RESUME_DELAY_MS, isKilledExit } from '../bot/task-ledger';
@@ -31,6 +31,7 @@ import { describeCron } from './cron';
 import { jobTitleMd, type JobRunRecord, type ScheduledJob } from './types';
 
 export interface JobRunnerDeps {
+  profileDir?: string;
   channel: LarkChannel;
   executor: RunExecutor;
   sessions: SessionStore;
@@ -120,6 +121,7 @@ export async function runScheduledJob(
     access,
     capability,
     profileConfig: deps.controls.profileConfig,
+    profileDir: deps.profileDir,
     sessions: deps.sessions,
     ...(deps.sessionCatalog ? { sessionCatalog: deps.sessionCatalog } : {}),
     workspaces: deps.workspaces,
@@ -307,7 +309,11 @@ async function cardOptions(deps: JobRunnerDeps, job: ScheduledJob): Promise<RunC
     meta: {
       title: deps.channel.botIdentity?.name ?? deps.controls.profile,
       agent: profileConfig.agentKind,
-      model: modelLabel(profileConfig.agentKind, profileConfig.preferences.model),
+      model: modelLabel(
+        profileConfig.agentKind,
+        profileConfig.preferences.model,
+        modelCatalogHome(profileConfig, deps.profileDir),
+      ),
       ...(effort ? { effort } : {}),
       ...(effort && picked.source ? { effortSource: picked.source } : {}),
       provider: agentDescriptor(profileConfig.agentKind).provider,

@@ -25,6 +25,7 @@ import type { ChatEvent, MeetingEvent } from './types';
  */
 
 export interface MeetingAgentDeps {
+  profileDir?: string;
   session: MeetingSession;
   channel: LarkChannel;
   controls: Controls;
@@ -310,6 +311,7 @@ async function runMeetingAgent(
     access: { ok: true, reason: 'allowed-chat' },
     capability,
     profileConfig: controls.profileConfig,
+    profileDir: deps.profileDir,
     sessions: deps.sessions,
     ...(deps.sessionCatalog ? { sessionCatalog: deps.sessionCatalog } : {}),
     workspaces: deps.workspaces,

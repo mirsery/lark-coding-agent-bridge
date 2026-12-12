@@ -62,17 +62,18 @@ export function stageSpec(
   prefs: Pick<AppPreferences, 'stages'> | undefined,
   agentKind: AgentKind,
   name: string,
+  modelHome?: string | null,
 ): StageSpec | undefined {
   const raw = prefs?.stages?.[name] as Partial<StageSpec> | undefined;
   if (!raw || typeof raw !== 'object' || typeof raw.model !== 'string') return undefined;
   const model = raw.model.trim();
-  if (!model || normalizeModelSelection(agentKind, model) === DEFAULT_MODEL) return undefined;
+  if (!model || normalizeModelSelection(agentKind, model, modelHome) === DEFAULT_MODEL) return undefined;
   const effort = ALL_EFFORT_LEVELS.includes(raw.effort as EffortLevel) ? raw.effort : undefined;
   const fallbackModels = Array.isArray(raw.fallbackModels)
     ? raw.fallbackModels
         .filter((m): m is string => typeof m === 'string' && m.trim() !== '')
         .map((m) => m.trim())
-        .filter((m) => m !== model && normalizeModelSelection(agentKind, m) !== DEFAULT_MODEL)
+        .filter((m) => m !== model && normalizeModelSelection(agentKind, m, modelHome) !== DEFAULT_MODEL)
     : [];
   return {
     model,
@@ -103,6 +104,7 @@ export function commandStage(
 export function pickTurnStage(input: {
   prefs: Pick<AppPreferences, 'stages' | 'stageCommands'> | undefined;
   agentKind: AgentKind;
+  modelHome?: string | null;
   messages: readonly (StagedMessage & { content?: string })[];
   state: StageState | undefined;
   backgroundWork: boolean;
@@ -111,7 +113,7 @@ export function pickTurnStage(input: {
 }): TurnStage | undefined {
   const resolve = (name: string | undefined, source: StageSource): TurnStage | undefined => {
     if (!name) return undefined;
-    const spec = stageSpec(input.prefs, input.agentKind, name);
+    const spec = stageSpec(input.prefs, input.agentKind, name, input.modelHome);
     return spec ? { name, source, ...spec } : undefined;
   };
   if (input.backgroundWork) return resolve(input.state?.ran, 'background');

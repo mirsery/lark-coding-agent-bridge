@@ -155,7 +155,7 @@ describe('ui server (supervisor-backed)', () => {
   it.each(['claude', 'work', 'codex'])('persists smart-session toggle for online/offline profile %s', async (profile) => {
     if (profile === 'codex') {
       const root = (await loadRootConfig(configPath))!;
-      root.profiles.codex = createDefaultProfileConfig({ agentKind: 'codex', codex: { binaryPath: 'codex' }, accounts: { app } });
+      root.profiles.codex = createDefaultProfileConfig({ agentKind: 'codex', codex: { binaryPath: join(rootDir, 'unavailable-codex'), inheritCodexHome: false }, accounts: { app } });
       await saveRootConfig(root, configPath);
     }
     const url = `/api/config?profile=${profile}`;
@@ -247,6 +247,31 @@ describe('ui server (supervisor-backed)', () => {
     const config = await json(await get('/api/config', handle.token));
     expect(config.mode).toBe('personal');
     expect(config.live).toBe(true);
+  });
+
+  it('CFG-02 uses the selected profile’s Codex catalog and falls back to its local file', async () => {
+    const home = join(rootDir, 'profiles', 'work', 'codex-home');
+    const binaryPath = join(rootDir, 'fake-codex');
+    await mkdir(home);
+    await writeFile(join(home, 'models_cache.json'), '{"models":[{"slug":"gpt-local"}]}');
+    await writeFile(binaryPath, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const root = (await loadRootConfig(configPath))!;
+    root.profiles.work = createDefaultProfileConfig({
+      agentKind: 'codex',
+      codex: { binaryPath, inheritCodexHome: false },
+      accounts: { app },
+    });
+    await saveRootConfig(root, configPath);
+
+    const url = '/api/config?profile=work';
+    const fallback = await json(await get(url, handle.token));
+    expect(fallback.models.map((m: { value: string }) => m.value)).toEqual(['default', 'gpt-local']);
+
+    await writeFile(join(home, 'remote-models.json'), '{"models":[{"slug":"gpt-remote"}]}');
+    await writeFile(binaryPath, '#!/bin/sh\ncat "$CODEX_HOME/remote-models.json"\n');
+    const refreshed = await json(await get(url, handle.token));
+    expect(refreshed.models.map((m: { value: string }) => m.value)).toEqual(['default', 'gpt-remote']);
+    expect((await json(await post(url, handle.token, { model: 'gpt-remote' }))).model).toBe('gpt-remote');
   });
 
   it('applies a config change live to an online profile and persists it', async () => {

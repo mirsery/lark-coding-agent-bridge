@@ -1,5 +1,5 @@
 import type { AgentCapability } from '../agent/capability';
-import { resolveEffortArg, resolveModelArg } from '../agent/models';
+import { modelCatalogHome, resolveEffortArg, resolveModelArg } from '../agent/models';
 import type { AgentEvent, RunRequester } from '../agent/types';
 import type { ProfileConfig } from '../config/profile-schema';
 import type { AccessDecision } from '../policy/access';
@@ -42,6 +42,7 @@ export interface StartRunFlowInput {
   access: AccessDecision;
   capability: AgentCapability;
   profileConfig: ProfileConfig;
+  profileDir?: string;
   sessions: SessionStore;
   sessionCatalog?: SessionCatalog;
   workspaces: WorkspaceStore;
@@ -292,6 +293,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
       model: input.stage?.model ?? resolveModelArg(
         input.profileConfig.agentKind,
         input.profileConfig.preferences.model,
+        modelCatalogHome(input.profileConfig, input.profileDir),
       ),
       ...(input.stage?.fallbackModels?.length ? { fallbackModels: input.stage.fallbackModels } : {}),
       effort,

@@ -1,8 +1,12 @@
-import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { execFile } from 'node:child_process';
+import { readFileSync, statSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { AgentKind } from '../config/profile-schema';
+import { promisify } from 'node:util';
+import type { AgentKind, CodexConfig, ProfileConfig } from '../config/profile-schema';
 import { CODEX_EFFORT_LEVELS, EFFORT_LEVELS, type EffortLevel } from '../config/schema';
+import { mergeProcessEnv } from '../platform/spawn';
+import { effectiveCodexHome } from './codex/account';
 
 /**
  * Sentinel selection meaning "don't pass `--model`; let the agent CLI /
@@ -172,39 +176,92 @@ export function parseCodexModelsCache(raw: string): CodexModelEntry[] {
     }));
 }
 
-let codexCatalogCache: { at: number; entries: CodexModelEntry[] } | undefined;
-const CODEX_CATALOG_TTL_MS = 60_000;
+const codexCatalogCache = new Map<string, { version: string | undefined; entries: CodexModelEntry[] }>();
+const codexCatalogRefreshes = new Map<string, Promise<void>>();
+const execFileAsync = promisify(execFile);
 
-/**
- * The Codex model catalog: the CLI's live cache when readable, else the
- * pinned fallback. Re-read at most once a minute, so a Codex upgrade shows
- * up in `/config` without restarting the bridge.
- */
-export function codexModelCatalog(now: number = Date.now()): CodexModelEntry[] {
-  if (codexCatalogCache && now - codexCatalogCache.at < CODEX_CATALOG_TTL_MS) {
-    return codexCatalogCache.entries;
-  }
-  let entries: CodexModelEntry[] = [];
+function fileVersion(path: string): string | undefined {
   try {
-    entries = parseCodexModelsCache(readFileSync(join(codexHomeDir(), 'models_cache.json'), 'utf8'));
+    const stat = statSync(path, { bigint: true });
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
   } catch {
-    entries = [];
+    return undefined;
   }
-  if (entries.length === 0) entries = CODEX_FALLBACK_CATALOG;
-  codexCatalogCache = { at: now, entries };
+}
+
+/** Reuse parsed entries only while Codex's cache file is unchanged. */
+export function codexModelCatalog(home: string | null = codexHomeDir()): CodexModelEntry[] {
+  if (home === null) return CODEX_FALLBACK_CATALOG;
+  const path = join(home, 'models_cache.json');
+  const version = fileVersion(path);
+  const cached = codexCatalogCache.get(path);
+  if (cached && cached.version === version) return cached.entries;
+  let entries: CodexModelEntry[] = [];
+  if (version !== undefined) {
+    try {
+      entries = parseCodexModelsCache(readFileSync(path, 'utf8'));
+    } catch {
+      // The CLI may replace the cache while we read it.
+    }
+  }
+  // Retry missing and unreadable files on the next lookup.
+  if (entries.length === 0) return CODEX_FALLBACK_CATALOG;
+  codexCatalogCache.set(path, { version, entries });
   return entries;
+}
+
+/** Query the CLI without starting a turn. Codex owns its own cache and refresh policy. */
+async function refreshCodexModelCatalog(codex: CodexConfig | undefined, home: string | null | undefined): Promise<void> {
+  if (!home || !codex?.binaryPath || codex.ignoreUserConfig) return;
+  const path = join(home, 'models_cache.json');
+  const inFlight = codexCatalogRefreshes.get(path);
+  if (inFlight) return inFlight;
+  const refresh = (async () => {
+    const version = fileVersion(path);
+    try {
+      const { stdout } = await execFileAsync(codex.binaryPath, ['debug', 'models'], {
+        cwd: tmpdir(),
+        env: mergeProcessEnv(process.env, { ...codex.env, CODEX_HOME: home }),
+        timeout: 8_000,
+        maxBuffer: 16 * 1024 * 1024,
+        killSignal: 'SIGKILL',
+      });
+      const entries = parseCodexModelsCache(stdout);
+      // A newer on-disk catalog takes precedence over this process's snapshot.
+      if (entries.length > 0 && fileVersion(path) === version) {
+        codexCatalogCache.set(path, { version, entries });
+      }
+    } catch {
+      // Older binaries, offline accounts and timeouts leave disk fallback available.
+    }
+  })().finally(() => codexCatalogRefreshes.delete(path));
+  codexCatalogRefreshes.set(path, refresh);
+  return refresh;
 }
 
 /** Test hook: forget the memoized Codex catalog. */
 export function resetCodexModelCatalogCache(): void {
-  codexCatalogCache = undefined;
+  codexCatalogCache.clear();
+}
+
+/** The Codex home used by this profile's CLI, when applicable. */
+export function modelCatalogHome(
+  profile: Pick<ProfileConfig, 'agentKind' | 'codex'>,
+  profileDir?: string,
+): string | null | undefined {
+  return MODEL_CATALOGS[profile.agentKind].home?.(profile.codex, profileDir);
+}
+
+export async function refreshProfileModelCatalog(profile: ProfileConfig, profileDir: string): Promise<void> {
+  const catalog = MODEL_CATALOGS[profile.agentKind];
+  await catalog.refresh?.(profile.codex, modelCatalogHome(profile, profileDir));
 }
 
 /** Codex CLI models. Forwarded to `codex exec --model`. */
-function codexModels(): ModelOption[] {
+function codexModels(_current?: string, home?: string | null): ModelOption[] {
   return [
     { value: DEFAULT_MODEL, label: '跟随默认（不指定）' },
-    ...codexModelCatalog().map((m) => ({ value: m.slug, label: m.label })),
+    ...codexModelCatalog(home).map((m) => ({ value: m.slug, label: m.label })),
   ];
 }
 
@@ -213,8 +270,8 @@ function codexModels(): ModelOption[] {
  * selection as `current` so a pinned Claude id chosen earlier (e.g.
  * `claude-opus-5-5`) stays selectable instead of silently resetting.
  */
-export function supportedModels(agentKind: AgentKind, current?: string): ModelOption[] {
-  return MODEL_CATALOGS[agentKind].models(current);
+export function supportedModels(agentKind: AgentKind, current?: string, home?: string | null): ModelOption[] {
+  return MODEL_CATALOGS[agentKind].models(current, home);
 }
 
 function claudeModelOptions(current?: string): ModelOption[] {
@@ -250,9 +307,10 @@ export function isDefaultModel(value: string | undefined): boolean {
 export function normalizeModelSelection(
   agentKind: AgentKind,
   value: string | undefined,
+  home?: string | null,
 ): string {
   if (isDefaultModel(value)) return DEFAULT_MODEL;
-  return supportedModels(agentKind, value).some((m) => m.value === value)
+  return supportedModels(agentKind, value, home).some((m) => m.value === value)
     ? (value as string)
     : DEFAULT_MODEL;
 }
@@ -264,8 +322,9 @@ export function normalizeModelSelection(
 export function resolveModelArg(
   agentKind: AgentKind,
   value: string | undefined,
+  home?: string | null,
 ): string | undefined {
-  const normalized = normalizeModelSelection(agentKind, value);
+  const normalized = normalizeModelSelection(agentKind, value, home);
   return normalized === DEFAULT_MODEL ? undefined : normalized;
 }
 
@@ -306,9 +365,9 @@ export function clampCodexEffort(
 }
 
 /** Picker label for a stored value, for display in the saved-config card. */
-export function modelLabel(agentKind: AgentKind, value: string | undefined): string {
-  const normalized = normalizeModelSelection(agentKind, value);
-  return supportedModels(agentKind, normalized).find((m) => m.value === normalized)?.label ?? normalized;
+export function modelLabel(agentKind: AgentKind, value: string | undefined, home?: string | null): string {
+  const normalized = normalizeModelSelection(agentKind, value, home);
+  return supportedModels(agentKind, normalized, home).find((m) => m.value === normalized)?.label ?? normalized;
 }
 
 /**
@@ -321,15 +380,18 @@ export function resolvedModelLabel(
   agentKind: AgentKind,
   configValue: string | undefined,
   actualId: string,
+  home?: string | null,
 ): string {
-  const configured = modelLabel(agentKind, configValue);
+  const configured = modelLabel(agentKind, configValue, home);
   const actual = MODEL_CATALOGS[agentKind].actualModelLabel(actualId);
   return actual === configured ? actual : `${actual} · 配置 ${configured}`;
 }
 
 interface AgentModelCatalog {
   /** `/config` model picker options; `current` keeps a stored pinned id selectable. */
-  models(current?: string): ModelOption[];
+  models(current?: string, home?: string | null): ModelOption[];
+  home?(codex: CodexConfig | undefined, profileDir?: string): string | null;
+  refresh?(codex: CodexConfig | undefined, home: string | null | undefined): Promise<void>;
   /** Effort levels the CLI accepts, in its own order. */
   efforts: readonly EffortLevel[];
   /** Byline label for the concrete model id the CLI reports it loaded. */
@@ -343,5 +405,11 @@ const MODEL_CATALOGS: Record<AgentKind, AgentModelCatalog> = {
     actualModelLabel: (id) => id,
   },
   claude: { models: claudeModelOptions, efforts: EFFORT_LEVELS, actualModelLabel: claudeModelIdLabel },
-  codex: { models: () => codexModels(), efforts: CODEX_EFFORT_LEVELS, actualModelLabel: (id) => id },
+  codex: {
+    models: codexModels,
+    home: (codex, profileDir) => effectiveCodexHome(codex, profileDir) ?? null,
+    refresh: refreshCodexModelCatalog,
+    efforts: CODEX_EFFORT_LEVELS,
+    actualModelLabel: (id) => id,
+  },
 };

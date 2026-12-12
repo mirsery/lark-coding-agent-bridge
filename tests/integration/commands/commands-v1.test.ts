@@ -452,6 +452,46 @@ describe('Bridge command contracts', () => {
     expect((await loadRootConfig(h.controls.configPath))?.profiles.claude?.preferences.cardTheme).toBe('blue');
   });
 
+  it('CFG-02 refreshes the configured Codex catalog when reopening /config', async () => {
+    const h = await createHarness();
+    const home = join(h.tmp.root, 'isolated-codex');
+    const binaryPath = join(h.tmp.root, 'fake-codex');
+    await mkdir(home);
+    await writeFile(join(home, 'models_cache.json'), '{"models":[{"slug":"gpt-old","visibility":"list"}]}');
+    await writeFile(join(home, 'remote-models.json'), '{"models":[{"slug":"gpt-new","display_name":"GPT New","visibility":"list"}]}');
+    await writeFile(binaryPath, [
+      '#!/bin/sh',
+      '[ "$*" = "debug models" ] || exit 1',
+      'cat "$CODEX_HOME/remote-models.json"',
+    ].join('\n'), { mode: 0o755 });
+    h.controls.profileConfig.agentKind = 'codex';
+    h.controls.profileConfig.codex = { binaryPath, codexHome: home };
+    await saveRootConfig(createRootConfig('claude', h.controls.profileConfig), h.controls.configPath);
+
+    await expect(h.run('/config')).resolves.toBe(true);
+    expect(JSON.stringify(lastContent(h.channel).card)).toContain('"value":"gpt-new"');
+    expect(JSON.stringify(lastContent(h.channel).card)).not.toContain('"value":"gpt-old"');
+
+    await expect(runCommandHandler('config', 'submit', {
+      channel: h.channel as unknown as CommandContext['channel'],
+      msg: { ...message('/config', { chatId: 'chat-1', senderId: 'ou-owner' }), messageId: 'om_fake_1' },
+      scope: 'chat-1',
+      chatMode: 'p2p',
+      sessions: h.sessions,
+      workspaces: h.workspaces,
+      agent: h.agent,
+      activeRuns: h.activeRuns,
+      controls: h.controls,
+      formValue: { model: 'gpt-new' },
+      fromCardAction: true,
+    })).resolves.toBe(true);
+    await vi.waitFor(() => {
+      const update = h.channel.rawClient.requests.find(({ method }) => method === 'cardkit.v1.card.update');
+      expect(JSON.stringify(update?.params)).toContain('GPT New');
+    }, { timeout: 3000 });
+    expect((await loadRootConfig(h.controls.configPath))?.profiles.claude?.preferences.model).toBe('gpt-new');
+  });
+
   it('does not expose access allowlists through the Lark /config form', async () => {
     const h = await createHarness();
 

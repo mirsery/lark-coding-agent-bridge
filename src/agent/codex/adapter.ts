@@ -20,7 +20,7 @@ import type {
   AgentRun,
   AgentRunOptions,
 } from '../types';
-import { clampCodexEffort } from '../models';
+import { clampCodexEffort, codexModelCatalog } from '../models';
 import { buildCodexArgs, codexCompactionArgs } from './argv';
 import { codexHookSetup } from './hooks';
 import { CodexJsonlTranslator, type CodexFinishReason } from './jsonl';
@@ -177,7 +177,11 @@ export class CodexAdapter implements AgentAdapter {
 
     // Fit the stored level to the chosen model so an over-high pick steps
     // down instead of Codex rejecting the run.
-    const effort = clampCodexEffort(opts.model, opts.effort as EffortLevel | undefined);
+    const effort = clampCodexEffort(
+      opts.model,
+      opts.effort as EffortLevel | undefined,
+      codexModelCatalog(this.codexHomeDir()),
+    );
     const transport = this.transports.get(opts.runId) ?? 'exec';
     this.transports.delete(opts.runId);
     // A guest run on the app-server logs what its guard refuses, for the card.

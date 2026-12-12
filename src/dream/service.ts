@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdir, readdir, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { agentCapability } from '../agent/capability';
-import { resolveEffortArg, resolveModelArg } from '../agent/models';
+import { modelCatalogHome, resolveEffortArg, resolveModelArg } from '../agent/models';
 import { fullestQuotaWindow, readAgentQuota, type QuotaReading } from '../agent/quota';
 import { agentDescriptor, isAgentKind } from '../agent/registry';
 import { readAgentTranscript, type AgentTranscript } from '../agent/session-transcript';
@@ -882,7 +882,11 @@ export class DreamService {
       execution = await this.deps.executor.submit({
         scopeId,
         policy,
-        model: resolveModelArg(profileConfig.agentKind, profileConfig.preferences.model),
+        model: resolveModelArg(
+          profileConfig.agentKind,
+          profileConfig.preferences.model,
+          modelCatalogHome(profileConfig, this.deps.profileDir),
+        ),
         effort: resolveEffortArg(profileConfig.agentKind, profileConfig.preferences.effort),
         nowait: true,
         actor,
