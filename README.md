@@ -539,6 +539,7 @@ Rules agreed in a chat, verified conclusions and procedures that worked are easy
   "scopes": ["oc_xxx"],
   "refine": false,
   "referenceNotes": ["notes/team/INDEX.md"],
+  "taskList": "notes/dream-list.json",
   "window": "01:00-07:00",
   "timezone": "Asia/Shanghai",
   "minScopes": 5,
@@ -551,7 +552,7 @@ Rules agreed in a chat, verified conclusions and procedures that worked are easy
 }
 ```
 
-With `scopes` set only those scopes are read. `referenceNotes` lists hand-kept note indexes in the knowledge repository (relative `.md` paths, at most 20, read from the local knowledge directory, capped at 12k characters each and 40k in all) that every scope's run reads as reference: it does not propose what they already say, records contradictions in `dream-review` for a human, and never edits those files. `window` may wrap midnight (`22:00-06:00`); `timezone` defaults to the host's; `maxIntervalDays: 0` turns the fallback off. These live in the config file only — `/config` and the Web console have just the switches. Local bookkeeping (cursors, PRs opened — no conversation text) is in the profile's `dream-state.json`; draft checkouts live under `dream/`, only the last few rounds are kept.
+With `scopes` set only those scopes are read. `referenceNotes` lists hand-kept note indexes in the knowledge repository (relative `.md` paths, at most 20, read from the local knowledge directory, capped at 12k characters each and 40k in all) that every scope's run reads as reference: it does not propose what they already say, records contradictions in `dream-review` for a human, and never edits those files. `taskList` is a task list in the knowledge repository (a relative `.json` written from task ledgers, `{"tasks":[{"id","title","scope","status","milestones":{"done","total"},"distill","digest"}]}`): a scope's run also reads the entries whose `scope` is exactly that scope (`chatId` or `chatId:threadId`) and whose `distill` does not start with `已提炼` — at most 5, digest capped at 1,200 characters — as material it may distill, citing the transcript turns about the task. `window` may wrap midnight (`22:00-06:00`); `timezone` defaults to the host's; `maxIntervalDays: 0` turns the fallback off. These live in the config file only — `/config` and the Web console have just the switches. Local bookkeeping (cursors, PRs opened — no conversation text) is in the profile's `dream-state.json`; draft checkouts live under `dream/`, only the last few rounds are kept.
 
 The Web console's Configuration page has a 「梦境整理」 card with the targets, limits, the automatic-round conditions and the last check, recent rounds (automatic ones marked 「自动」) and PR links; for a profile the console hosts it can start, cancel or revert a round, for one run by another process it shows status only — use `/dream run` / `/dream revert` in a Feishu DM.
 

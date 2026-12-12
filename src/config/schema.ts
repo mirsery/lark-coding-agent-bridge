@@ -394,6 +394,12 @@ export interface DreamTuning {
    * already say. Read from the local knowledge directory; at most 20 files.
    */
   referenceNotes?: string[];
+  /**
+   * Knowledge-repo-relative `.json` task list (梦境名单, e.g. `notes/dream-list.json`
+   * written by the brain's `dream-list` script from task ledgers). A scope's run
+   * reads the entries registered for that scope as extra material to distill.
+   */
+  taskList?: string;
   /** 自动整理: hours a run may start in, `HH:MM-HH:MM` (may wrap midnight). Default `01:00-07:00`. */
   window?: string;
   /** IANA time zone of {@link window}. Default: the host's. */
@@ -437,6 +443,7 @@ export interface DreamSettings {
   scopes?: string[];
   refine: boolean;
   referenceNotes: string[];
+  taskList?: string;
   auto: DreamAutoSettings;
 }
 
@@ -767,6 +774,7 @@ export function resolveDreamSettings(tuning: DreamTuning | undefined): DreamSett
         ),
       ].slice(0, 20)
     : [];
+  const taskList = typeof raw.taskList === 'string' ? raw.taskList.trim() : '';
   return {
     maxSessions: pick(raw.maxSessions, 1, 200, DREAM_DEFAULTS.maxSessions),
     maxInputChars: pick(raw.maxInputChars, 10_000, 1_000_000, DREAM_DEFAULTS.maxInputChars),
@@ -776,6 +784,7 @@ export function resolveDreamSettings(tuning: DreamTuning | undefined): DreamSett
     ...(scopes.length > 0 ? { scopes } : {}),
     refine: raw.refine === true,
     referenceNotes,
+    ...(isSafeTaskList(taskList) ? { taskList } : {}),
     auto: {
       window: (typeof raw.window === 'string' ? parseDreamWindow(raw.window) : undefined) ?? DREAM_AUTO_DEFAULTS.window,
       timezone: typeof raw.timezone === 'string' && isTimeZone(raw.timezone.trim()) ? raw.timezone.trim() : DREAM_AUTO_DEFAULTS.timezone,
@@ -792,7 +801,19 @@ export function resolveDreamSettings(tuning: DreamTuning | undefined): DreamSett
 
 /** A relative `.md` path inside the knowledge repository: no `..`, no absolute path, no hidden segment. */
 export function isSafeReferenceNote(path: string): boolean {
-  return /^[\w-][\w.-]*(?:\/[\w-][\w.-]*)*\.md$/.test(path) && !path.split('/').some((part) => part === '..' || part.startsWith('.'));
+  return isSafeKnowledgePath(path, 'md');
+}
+
+/** A relative `.json` path inside the knowledge repository, same rules as {@link isSafeReferenceNote}. */
+export function isSafeTaskList(path: string): boolean {
+  return isSafeKnowledgePath(path, 'json');
+}
+
+function isSafeKnowledgePath(path: string, ext: string): boolean {
+  return (
+    new RegExp(`^[\\w-][\\w.-]*(?:/[\\w-][\\w.-]*)*\\.${ext}$`).test(path) &&
+    !path.split('/').some((part) => part === '..' || part.startsWith('.'))
+  );
 }
 
 /** `HH:MM-HH:MM` → minutes after midnight; a window that ends where it starts is refused. */

@@ -1,6 +1,7 @@
 import { promptSection } from '../agent/prompt';
 import type { MemoryEntry, SkillSummary } from '../knowledge/store';
 import { maskSecrets } from './secrets';
+import type { DreamTask } from './tasks';
 import { ASSISTANT_EXCERPT_CHARS, USER_EXCERPT_CHARS, type DreamScopeInput } from './select';
 
 /** What a source reference (`S1#3`) points at, for validation and the PR. */
@@ -25,7 +26,10 @@ const FLAG_EFFECT = {
 };
 
 const REFERENCE_RULE =
-  '\n9. reference_notes 是知识库里人工维护的笔记索引，只作参照：不能用 id 引用它们，也不会被改。里面已经写明的做法和事实不要再提取；新的说法和它矛盾时不要直接新增，改用 target "note"、note "dream-review"，text 写清与哪个文件的哪条说法矛盾、新的说法是什么。';
+  '\n{{N}}. reference_notes 是知识库里人工维护的笔记索引，只作参照：不能用 id 引用它们，也不会被改。里面已经写明的做法和事实不要再提取；新的说法和它矛盾时不要直接新增，改用 target "note"、note "dream-review"，text 写清与哪个文件的哪条说法矛盾、新的说法是什么。';
+
+const LONG_TASK_RULE =
+  '\n{{N}}. long_tasks 是这个会话范围里登记过的长任务（来自任务台账，digest 是负责人交付时写下的提炼要点），是补充材料，不能用 id 引用：其中已经交付、验证过的结论和做法可以提取，sources 引用 transcript 里与这个任务相关的轮次；status 为「进行中」的任务只提取已经验证的部分，不要提取临时进度；digest 和 transcript 说法不一致时以 transcript 为准。';
 
 /** A hand-kept note the run reads as reference (`dreamTuning.referenceNotes`). */
 export interface ReferenceNote {
@@ -45,7 +49,7 @@ const INSTRUCTIONS = `你在做「梦境整理」：把下面这一个会话范�
 5. 项目事实、排障结论这类知识用 target "note"，并给一个按主题命名的 note（小写字母、数字、连字符）。
 6. 不要推测本会话范围以外的事情；不要复述 existing_memory 里已有的条目。重复的可以用 merge 建议合并，矛盾的用 conflict 标出（text 写新的说法，reason 写清双方依据），疑似过时的用 stale 标出——{{FLAG_EFFECT}}ids 只能用 existing_memory 里的 id。
 7. skill 只在同一种操作已经成功做过、且明显会再用到时才提出；body 是完整的 SKILL.md（以 --- 开头的 frontmatter 含 name 和 description），写清触发条件、输入要求、步骤、成功判定、失败处理、权限边界。已有同名 skill 时用 action "update" 并给出完整的新正文，否则用 "create"，name 不能和 existing_skills 里的名字重复。
-8. 条目 text 写成一句完整、可独立理解的中文；行为约定用肯定句写「在什么场景下做什么」，原因写进 reason（如果对话里提到了方法论原则编号，如 P1–P5，在 reason 开头标明归属）；同一件事已有条目时优先用 merge，而不是再加一条。宁缺毋滥，没有值得整理的内容就输出空数组。{{REFERENCE_RULE}}
+8. 条目 text 写成一句完整、可独立理解的中文；行为约定用肯定句写「在什么场景下做什么」，原因写进 reason（如果对话里提到了方法论原则编号，如 P1–P5，在 reason 开头标明归属）；同一件事已有条目时优先用 merge，而不是再加一条。宁缺毋滥，没有值得整理的内容就输出空数组。{{REFERENCE_RULE}}{{LONG_TASK_RULE}}
 
 输出格式：
 {"memory":[
@@ -72,6 +76,8 @@ export function buildDreamScopePrompt(input: {
   /** 精炼: merge / stale rewrite the entries they name. */
   refine?: boolean;
   referenceNotes?: readonly ReferenceNote[];
+  /** This scope's entries from the 梦境名单, already filtered (`tasksForScope`). */
+  longTasks?: readonly DreamTask[];
 }): DreamScopePrompt {
   const refs = new Map<string, DreamSourceRef>();
   const transcript: unknown[] = [];
@@ -93,10 +99,11 @@ export function buildDreamScopePrompt(input: {
     }
   }
   const references = input.referenceNotes ?? [];
-  const instructions = INSTRUCTIONS.replace('{{FLAG_EFFECT}}', input.refine ? FLAG_EFFECT.refine : FLAG_EFFECT.review).replace(
-    '{{REFERENCE_RULE}}',
-    references.length > 0 ? REFERENCE_RULE : '',
-  );
+  const longTasks = input.longTasks ?? [];
+  let rule = 8;
+  const instructions = INSTRUCTIONS.replace('{{FLAG_EFFECT}}', input.refine ? FLAG_EFFECT.refine : FLAG_EFFECT.review)
+    .replace('{{REFERENCE_RULE}}', references.length > 0 ? REFERENCE_RULE.replace('{{N}}', String(++rule)) : '')
+    .replace('{{LONG_TASK_RULE}}', longTasks.length > 0 ? LONG_TASK_RULE.replace('{{N}}', String(++rule)) : '');
   const prompt = [
     instructions,
     promptSection('dream_scope', { scope: input.scope.scopeId }),
@@ -113,6 +120,21 @@ export function buildDreamScopePrompt(input: {
       })),
     ),
     ...(references.length > 0 ? [promptSection('reference_notes', references.map(({ path, text }) => ({ path, text })))] : []),
+    ...(longTasks.length > 0
+      ? [
+          promptSection(
+            'long_tasks',
+            longTasks.map(({ title, initiator, status, milestones, updated, digest }) => ({
+              title,
+              ...(initiator ? { initiator } : {}),
+              ...(status ? { status } : {}),
+              ...(milestones ? { milestones } : {}),
+              ...(updated ? { updated } : {}),
+              digest: digest || '（台账里还没写提炼要点，按 transcript 整理）',
+            })),
+          ),
+        ]
+      : []),
     promptSection('transcript', transcript),
   ].join('\n\n');
   return { prompt, refs };

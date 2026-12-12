@@ -25,6 +25,7 @@ import type { SessionCatalog, SessionCatalogEntry } from '../session/catalog';
 import { acquireDreamLocks, type HeldDreamLocks } from './lock';
 import { buildDreamScopePrompt, type ReferenceNote } from './prompt';
 import { loadReferenceNotes } from './reference';
+import { loadDreamTasks, tasksForScope, type DreamTask } from './tasks';
 import {
   parseDreamOutput,
   validateDreamProposals,
@@ -676,10 +677,11 @@ export class DreamService {
       return this.finish(run.id, deferred.length > 0 && !resumed ? 'deferred' : 'succeeded', note);
     }
 
-    const [profileMemory, skills, referenceNotes] = await Promise.all([
+    const [profileMemory, skills, referenceNotes, taskList] = await Promise.all([
       this.deps.knowledge.listMemories({ kind: 'profile' }),
       this.deps.knowledge.listSkills(),
       loadReferenceNotes(this.deps.knowledge.dir, settings.referenceNotes),
+      loadDreamTasks(this.deps.knowledge.dir, settings.taskList),
     ]);
     const deadline = this.now() + settings.maxRunMinutes * 60_000;
     const additions: MemoryAddition[] = [];
@@ -707,6 +709,8 @@ export class DreamService {
         skills,
         refine: settings.refine,
         referenceNotes,
+        // matched on the conversation scope the ledger names, before any memory-scope mapping
+        longTasks: tasksForScope(taskList, scope.scopeId),
         remainingMs: remaining,
         signal,
       });
@@ -799,6 +803,7 @@ export class DreamService {
       skills: SkillSummary[];
       refine: boolean;
       referenceNotes: ReferenceNote[];
+      longTasks: DreamTask[];
       remainingMs: number;
       signal: AbortSignal;
     },
@@ -811,6 +816,7 @@ export class DreamService {
       isAdmin: this.deps.isAdmin,
       refine: ctx.refine,
       referenceNotes: ctx.referenceNotes,
+      longTasks: ctx.longTasks,
     });
     const answer = await this.runAgent(`dream:${batch}:${ordinal + 1}`, built.prompt, ctx.actor, ctx.remainingMs, ctx.signal);
     if ('error' in answer) return answer;

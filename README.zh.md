@@ -567,6 +567,7 @@ Claude 和 Codex 读的是同一份 skill 索引，一个文件同时服务两�
   "scopes": ["oc_xxx"],
   "refine": false,
   "referenceNotes": ["notes/team/INDEX.md"],
+  "taskList": "notes/dream-list.json",
   "window": "01:00-07:00",
   "timezone": "Asia/Shanghai",
   "minScopes": 5,
@@ -579,7 +580,7 @@ Claude 和 Codex 读的是同一份 skill 索引，一个文件同时服务两�
 }
 ```
 
-`scopes` 填了就只整理这些会话范围。`referenceNotes` 列知识库里人工维护的笔记索引（相对知识库根目录的 `.md`，最多 20 份，从本地知识目录读，单份 1.2 万字、合计 4 万字封顶），每个范围的整理都拿它当参照：里面已有的不再提，和它矛盾的记进 `dream-review` 交人处理，这些文件本身不会被改。`window` 起止可以跨午夜（如 `22:00-06:00`），`timezone` 默认本机时区；`maxIntervalDays` 设 0 关掉兜底。这些只在配置文件里改，`/config` 和 Web 只有开关。本地记录（读到哪、开了哪些 PR，不含对话内容）在 profile 目录的 `dream-state.json`，草稿的工作副本在 `dream/` 下，只保留最近几轮。
+`scopes` 填了就只整理这些会话范围。`referenceNotes` 列知识库里人工维护的笔记索引（相对知识库根目录的 `.md`，最多 20 份，从本地知识目录读，单份 1.2 万字、合计 4 万字封顶），每个范围的整理都拿它当参照：里面已有的不再提，和它矛盾的记进 `dream-review` 交人处理，这些文件本身不会被改。`taskList` 是知识库里的梦境名单（相对知识库根目录的 `.json`，由任务台账生成，格式 `{"tasks":[{"id","title","scope","status","milestones":{"done","total"},"distill","digest"}]}`）：整理某个范围时，把 `scope` 恰好是这个范围（`chatId` 或 `chatId:threadId`）、`distill` 不以「已提炼」开头的条目一起交给 agent 当补充材料（最多 5 条，每条要点 1200 字封顶），提取时仍引用 transcript 里与该任务相关的轮次。`window` 起止可以跨午夜（如 `22:00-06:00`），`timezone` 默认本机时区；`maxIntervalDays` 设 0 关掉兜底。这些只在配置文件里改，`/config` 和 Web 只有开关。本地记录（读到哪、开了哪些 PR，不含对话内容）在 profile 目录的 `dream-state.json`，草稿的工作副本在 `dream/` 下，只保留最近几轮。
 
 Web 控制台「配置」页有「梦境整理」卡片：显示目标仓库、上限、自动整理的条件和上次检查结果、最近几轮结果（自动跑的带「自动」标记）和 PR 链接；控制台托管的 profile 可以直接「立即整理」/「取消整理」/「撤销」，别的进程托管的只显示状态，请在飞书里私聊发 `/dream run`、`/dream revert`。
 

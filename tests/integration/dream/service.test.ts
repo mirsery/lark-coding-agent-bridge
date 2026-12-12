@@ -324,6 +324,50 @@ describe('DreamService', { timeout: TIMEOUT }, () => {
     expect(await showFile(h.knowledgeRemote, `dream/${run.id}`, 'chats/oc_team.md')).toContain('周会经验一条');
   });
 
+  it('hands each scope its own pending long tasks from the 梦境名单', async () => {
+    const h = await harness({
+      tuning: { taskList: 'notes/dream-list.json' },
+      answer: () => JSON.stringify({ memory: [{ action: 'add', target: 'chat', text: '一条事实', reason: 'r', sources: ['S1#1'] }] }),
+    });
+    const task = (id: string, scope: string, digest: string, distill = '待提炼') => ({
+      id,
+      title: `任务 ${id}`,
+      ledger: `~/.lark-channel/tasks/${id}.md`,
+      scope,
+      milestones: { done: 3, total: 4 },
+      status: '进行中',
+      distill,
+      digest,
+      updated: '2026-12-12',
+    });
+    await mkdir(join(h.store.dir, 'notes'), { recursive: true });
+    await writeFile(
+      join(h.store.dir, 'notes', 'dream-list.json'),
+      JSON.stringify({
+        version: 1,
+        tasks: [
+          task('bridge', 'oc_team:omt_t1', '- 线上没有 Hold'),
+          task('elsewhere', 'oc_other', '- 别的群的结论'),
+          task('finished', 'oc_team:omt_t1', '- 已经整理过的结论', '已提炼 2026-12-11'),
+        ],
+      }),
+    );
+    talk(h, 's-topic', 'oc_team:omt_t1');
+    talk(h, 's-plain', 'oc_plain');
+
+    await h.service.start({ id: 'ou-admin' });
+    await h.service.idle();
+    expect(h.service.runs()[0]!.status).toBe('succeeded');
+    expect(h.prompts).toHaveLength(2);
+    const topic = h.prompts.find((prompt) => prompt.includes('omt_t1'))!;
+    const plain = h.prompts.find((prompt) => prompt.includes('oc_plain'))!;
+    expect(topic).toContain('<long_tasks>');
+    expect(topic).toContain('线上没有 Hold');
+    expect(topic).not.toContain('已经整理过的结论');
+    expect(topic).not.toContain('别的群的结论');
+    expect(plain).not.toContain('long_tasks');
+  });
+
   it('keeps an unopened PR for a retry and opens it on the next run', async () => {
     const h = await harness({ answer: () => JSON.stringify({ memory: [{ action: 'add', target: 'chat', text: '一条事实', reason: 'r', sources: ['S1#1'] }] }) });
     talk(h, 'sess-1');
