@@ -145,6 +145,37 @@ describe('project summary (BOARD-02)', () => {
     expect(await readBoardProjects(join(rootDir, 'missing'), 0)).toEqual([]);
   });
 
+  it('stamps completedAt once every uncut item is done, from the last item change', async () => {
+    const dir = projectsDir(await root());
+    await registerProject(dir, definition(), 1000);
+    await updateProjectItem(dir, 'ems-sim-p1', 'T0.2', { state: 'done' }, 2000);
+    const p = await updateProjectItem(dir, 'ems-sim-p1', 'T1.1', { state: 'done' }, 3000);
+    expect(summarizeProject(p, 0).completedAt).toBe(3000);
+    // A later gear switch bumps the project, not the completion time.
+    expect(summarizeProject(await setProjectMode(dir, 'ems-sim-p1', 'manual', 'cli', 9000), 0).completedAt).toBe(3000);
+    expect(summarizeProject(await updateProjectItem(dir, 'ems-sim-p1', 'T1.1', { state: 'doing' }, 4000), 0).completedAt).toBeUndefined();
+    // Registered already done, no item stamps: falls back to the project time; nothing to do or all cut is not complete.
+    const done = await registerProject(dir, { id: 'pre-done', title: 'x', repo: '/r', milestones: [{ id: 'M0', title: 'm', items: [{ id: 'a', title: 'a', state: 'done' }] }] }, 5000);
+    expect(summarizeProject(done, 0).completedAt).toBe(5000);
+    const cut = await registerProject(dir, { id: 'all-cut', title: 'x', repo: '/r', milestones: [{ id: 'M0', title: 'm', items: [{ id: 'a', title: 'a', state: 'cut' }] }] });
+    expect(summarizeProject(cut, 0).completedAt).toBeUndefined();
+  });
+
+  it('hides a completed project from the board one day after completion', async () => {
+    const rootDir = await root();
+    const dir = projectsDir(rootDir);
+    const day = 24 * 60 * 60 * 1000;
+    await registerProject(dir, definition({ id: 'open' }), 1000);
+    await registerProject(dir, { id: 'finished', title: 'x', repo: '/r', milestones: [{ id: 'M0', title: 'm', items: [{ id: 'a', title: 'a' }, { id: 'b', title: 'b', state: 'cut' }] }] }, 1000);
+    await updateProjectItem(dir, 'finished', 'a', { state: 'done' }, 2000);
+    expect((await readBoardProjects(rootDir, 2000 + day - 1)).map(p => p.id)).toEqual(['finished', 'open']);
+    expect((await readBoardProjects(rootDir, 2000 + day)).map(p => p.id)).toEqual(['open']);
+    // Hidden, not archived: reopening an item brings it back.
+    expect((await readProject(dir, 'finished')).archived).toBe(false);
+    await updateProjectItem(dir, 'finished', 'a', { state: 'doing' }, 2000 + 2 * day);
+    expect((await readBoardProjects(rootDir, 2000 + 3 * day)).map(p => p.id)).toEqual(['finished', 'open']);
+  });
+
   it('adds projects to the board snapshot without touching the task fields', async () => {
     const rootDir = await root();
     await registerProject(projectsDir(rootDir), definition(), 1000);

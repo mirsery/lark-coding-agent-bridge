@@ -187,6 +187,7 @@ export interface CodingProjectMilestone { id: string; title: string; due?: strin
 export interface CodingProject {
   id: string; title: string; mode: ProjectMode; due?: string; plan?: string; ledger?: string; repo: string; updatedAt: number; error?: string;
   totals: CodingProjectCounts; milestones: CodingProjectMilestone[]; current: CodingProjectItem[]; next?: CodingProjectItem; overdue: number;
+  completedAt?: number;
 }
 
 export interface MonitorInfo {

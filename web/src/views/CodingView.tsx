@@ -249,7 +249,9 @@ function ItemRow({ item }: { item: CodingProjectItem }) {
   );
 }
 
-function ProjectCard({ project, mode, busy, error, onMode }: { project: CodingProject; mode: ProjectMode; busy: boolean; error?: string; onMode: (mode: ProjectMode) => void }) {
+function ProjectCard({ project, mode, busy, error, onMode, archiving, onArchive }: {
+  project: CodingProject; mode: ProjectMode; busy: boolean; error?: string; onMode: (mode: ProjectMode) => void; archiving: boolean; onArchive: () => void;
+}) {
   const [open, setOpen] = useState<string | null>(null);
   if (project.error) {
     return <Card><CardContent className="p-4 text-sm"><span className="font-mono">{project.id}</span> <span className="text-destructive">{project.error}</span></CardContent></Card>;
@@ -272,8 +274,17 @@ function ProjectCard({ project, mode, busy, error, onMode }: { project: CodingPr
             </p>
           </div>
           <GearToggle mode={mode} busy={busy} onChange={onMode} />
+          <button
+            type="button"
+            disabled={archiving}
+            onClick={onArchive}
+            title="从看板隐藏这个项目（命令行 coding-board project unarchive 可恢复）"
+            className="rounded-full border border-border px-3 py-1.5 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-60"
+          >
+            {archiving ? "归档中…" : "归档"}
+          </button>
         </div>
-        {error && <p className="text-xs text-destructive">切换挡位失败：{error}</p>}
+        {error && <p className="text-xs text-destructive">{error}</p>}
         <div className="flex items-center gap-3">
           <Bar percent={t.percent} className="h-2.5 flex-1" />
           <span className="shrink-0 text-sm font-medium tabular-nums">{progress(t)}</span>
@@ -283,7 +294,7 @@ function ProjectCard({ project, mode, busy, error, onMode }: { project: CodingPr
           {chip("blocked", project.current.filter((i) => i.state === "blocked"))}
           {chip("doing", project.current.filter((i) => i.state === "doing"))}
           {project.next && <span className="text-xs text-muted-foreground">下一项 · <span className="font-mono">{project.next.id}</span> {project.next.title}</span>}
-          {!project.current.length && !project.next && <span className="text-xs text-muted-foreground">{t.total ? "全部完成" : "还没有切片"}</span>}
+          {!project.current.length && !project.next && <span className="text-xs text-muted-foreground">{t.total ? (project.completedAt ? "全部完成，完成 1 天后自动从看板隐藏" : "全部完成") : "还没有切片"}</span>}
         </div>
         <div className="divide-y divide-border rounded-lg border">
           {project.milestones.map((m) => (
@@ -309,19 +320,31 @@ function ProjectCard({ project, mode, busy, error, onMode }: { project: CodingPr
   );
 }
 
-/** 项目进度: plan projects registered by the dev skill, with the 自动挡 / 手动挡 gear (BOARD-02). */
+/** 项目进度: plan projects registered by the dev skill, with the 自动挡 / 手动挡 gear and 归档 (BOARD-02). */
 function ProjectsSection({ projects, reload }: { projects: CodingProject[]; reload: () => Promise<void> }) {
   const [pending, setPending] = useState<Record<string, ProjectMode>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
+  const [archiving, setArchiving] = useState<Record<string, boolean>>({});
   if (!projects.length) return null;
   const change = async (id: string, mode: ProjectMode) => {
     setPending((p) => ({ ...p, [id]: mode }));
     setErrors(({ [id]: _, ...rest }) => rest);
     try { await apiPost(`/api/coding/projects/${encodeURIComponent(id)}/mode`, { mode }); }
-    catch (e) { setErrors((x) => ({ ...x, [id]: String((e as Error).message ?? e) })); }
+    catch (e) { setErrors((x) => ({ ...x, [id]: `切换挡位失败：${String((e as Error).message ?? e)}` })); }
     finally {
       await reload();
       setPending(({ [id]: _, ...rest }) => rest);
+    }
+  };
+  const archive = async (p: CodingProject) => {
+    if (!p.completedAt && !window.confirm(`「${p.title}」还没全部完成，确定归档并从看板隐藏？`)) return;
+    setArchiving((x) => ({ ...x, [p.id]: true }));
+    setErrors(({ [p.id]: _, ...rest }) => rest);
+    try { await apiPost(`/api/coding/projects/${encodeURIComponent(p.id)}/archive`, { archived: true }); }
+    catch (e) { setErrors((x) => ({ ...x, [p.id]: `归档失败：${String((e as Error).message ?? e)}` })); }
+    finally {
+      await reload();
+      setArchiving(({ [p.id]: _, ...rest }) => rest);
     }
   };
   return (
@@ -329,7 +352,8 @@ function ProjectsSection({ projects, reload }: { projects: CodingProject[]; relo
       <h3 className="text-sm font-semibold text-muted-foreground">项目进度</h3>
       <div className="grid gap-3 xl:grid-cols-2">
         {projects.map((p) => (
-          <ProjectCard key={p.id} project={p} mode={pending[p.id] ?? p.mode} busy={p.id in pending} error={errors[p.id]} onMode={(m) => void change(p.id, m)} />
+          <ProjectCard key={p.id} project={p} mode={pending[p.id] ?? p.mode} busy={p.id in pending} error={errors[p.id]} onMode={(m) => void change(p.id, m)}
+            archiving={Boolean(archiving[p.id])} onArchive={() => void archive(p)} />
         ))}
       </div>
     </section>

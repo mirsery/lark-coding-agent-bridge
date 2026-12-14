@@ -219,6 +219,8 @@ lark-channel-bridge coding-board project archive <id>            # unarchive 恢
 
 看板「项目进度」区显示每个项目的挡位、完成数与百分比、各里程碑进度、等确认 / 阻塞 / 进行中的切片、下一项和逾期数。TUI 中 `m` 切换选中项目的挡位，多个项目时 `p` 换选中的项目；Web 控制台「编码任务」页在项目卡片上用「自动挡 / 手动挡」开关切换，点里程碑展开切片清单。挡位记录是谁改的（`cli` / `web` / `tui`）。
 
+项目全部完成（除砍掉的切片外都已 `done`）后，卡片提示「完成 1 天后自动从看板隐藏」，满 1 天（从最后一个切片改状态算起）就不再显示；这只是隐藏，不改项目文件，重新打开切片或登记新切片会让它回到看板。想提前拿掉，点卡片上的「归档」（未完成的项目会先确认），或用 `project archive`；`project list --all` 能看到已归档的项目，`project unarchive` 恢复。
+
 ### Web 控制台（`--web-ui`）
 
 给 `start` 加上 `--web-ui` 会启动全机唯一的 supervisor，提供本地 Web 控制台来启动、停止和配置 supervisor 托管的 profile。

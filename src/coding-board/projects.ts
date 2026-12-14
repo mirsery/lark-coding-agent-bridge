@@ -223,7 +223,12 @@ export interface BoardProject {
   next?: BoardProjectItem;
   /** Unfinished, uncut items whose due date is before today (local). */
   overdue: number;
+  /** Every uncut item is done: when the last item changed (the project time if no item carries one). */
+  completedAt?: number;
 }
+
+/** A completed project leaves the board this long after completion; it is hidden, not archived. */
+export const COMPLETED_HIDE_AFTER_MS = 24 * 60 * 60 * 1000;
 
 const percent = (done: number, total: number, cut: number) => total - cut > 0 ? Math.round(done / (total - cut) * 100) : 0;
 function localDate(now: number): string {
@@ -244,12 +249,16 @@ export function summarizeProject(p: Project, now = Date.now()): BoardProject {
   const totals: ProjectCounts = { total: all.length, done: count('done'), cut: count('cut'), doing: count('doing'), waiting: count('waiting'), blocked: count('blocked'), todo: count('todo'), percent: 0 };
   totals.percent = percent(totals.done, totals.total, totals.cut);
   const next = all.find(i => i.state === 'todo');
+  const complete = totals.total - totals.cut > 0 && totals.done === totals.total - totals.cut;
+  const stamps = all.flatMap(i => i.updatedAt !== undefined ? [i.updatedAt] : []);
+  const completedAt = complete ? (stamps.length ? Math.max(...stamps) : p.updatedAt) : undefined;
   return {
     id: p.id, title: p.title, mode: p.mode, ...(p.due ? { due: p.due } : {}), ...(p.plan ? { plan: p.plan } : {}), ...(p.ledger ? { ledger: p.ledger } : {}),
     repo: p.repo, updatedAt: p.updatedAt, totals, milestones,
     current: CURRENT_ORDER.flatMap(s => all.filter(i => i.state === s)),
     ...(next ? { next } : {}),
     overdue: all.filter(i => i.state !== 'done' && i.state !== 'cut' && i.due && i.due < today).length,
+    ...(completedAt !== undefined ? { completedAt } : {}),
   };
 }
 
@@ -258,11 +267,16 @@ function brokenProject(id: string): BoardProject {
     totals: { total: 0, done: 0, cut: 0, doing: 0, waiting: 0, blocked: 0, todo: 0, percent: 0 }, milestones: [], current: [], overdue: 0 };
 }
 
-/** Non-archived projects for the board, newest first; broken files last with an error. Never throws. */
+/**
+ * Non-archived projects for the board, newest first; broken files last with an error. A project
+ * completed at least `COMPLETED_HIDE_AFTER_MS` ago is left out. Never throws.
+ */
 export async function readBoardProjects(rootDir: string, now = Date.now()): Promise<BoardProject[]> {
   try {
     const entries = await listProjects(projectsDir(rootDir));
-    const ok = entries.flatMap(e => e.project && !e.project.archived ? [summarizeProject(e.project, now)] : []).sort((a, b) => b.updatedAt - a.updatedAt);
+    const ok = entries.flatMap(e => e.project && !e.project.archived ? [summarizeProject(e.project, now)] : [])
+      .filter(p => p.completedAt === undefined || now - p.completedAt < COMPLETED_HIDE_AFTER_MS)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
     return [...ok, ...entries.filter(e => e.error).map(e => brokenProject(e.id))];
   } catch { return []; }
 }

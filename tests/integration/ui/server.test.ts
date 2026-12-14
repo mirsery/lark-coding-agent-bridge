@@ -519,6 +519,23 @@ describe('ui server (supervisor-backed)', () => {
     expect(await readProject(dir, 'ems-sim-p1')).toMatchObject({ mode: 'manual', modeChangedBy: 'web' });
   });
 
+  it('archives and restores a plan project from the console', async () => {
+    const { projectsDir, readProject, registerProject } = await import('../../../src/coding-board/projects');
+    const dir = projectsDir(resolveAppPaths({ rootDir }).rootDir);
+    await registerProject(dir, { id: 'to-archive', title: 'x', repo: '/w/x', milestones: [{ id: 'M0', title: 'm', items: [{ id: 'a', title: 'a', state: 'done' }] }] });
+    const unauth = await fetch(`${base}/api/coding/projects/to-archive/archive`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ archived: true }) });
+    expect(unauth.status).toBe(401);
+    expect((await post('/api/coding/projects/to-archive/archive', handle.token, { archived: 'yes' })).status).toBe(400);
+    expect((await post('/api/coding/projects/missing/archive', handle.token, { archived: true })).status).toBe(404);
+    expect((await post('/api/coding/projects/..%2Fetc/archive', handle.token, { archived: true })).status).toBe(404);
+    const res = await post('/api/coding/projects/to-archive/archive', handle.token, { archived: true });
+    expect(res.status).toBe(200);
+    expect(await json(res)).toEqual({ id: 'to-archive', archived: true });
+    expect((await readProject(dir, 'to-archive')).archived).toBe(true);
+    expect(await json(await post('/api/coding/projects/to-archive/archive', handle.token, { archived: false }))).toEqual({ id: 'to-archive', archived: false });
+    expect((await readProject(dir, 'to-archive')).archived).toBe(false);
+  });
+
   it('stops a hosted run and rejects stop for a non-hosted profile', async () => {
     const interrupted: string[] = [];
     online.get('claude').runsMonitor = {
