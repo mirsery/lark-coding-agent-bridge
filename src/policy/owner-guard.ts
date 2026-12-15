@@ -7,6 +7,9 @@ import type { RestrictedChat } from '../config/profile-schema';
 import type { BrokerCaller } from '../runtime/tool-broker';
 import { isCreator, type RuntimeControls } from './access';
 
+/** The directory of a skill library that only the owner's runs may read. */
+export const PRIVATE_SKILLS = 'private-skills';
+
 /** What a restricted chat answers when a step is refused (`access.restrictedChats`). */
 export const DEFAULT_RESTRICTED_REFUSAL = '这是一个危险操作，暂时不支持';
 
@@ -169,7 +172,9 @@ export function ownerOnlyGuard(opts: {
   const expand = (p: string): string => (p === '~' ? home : p.startsWith('~/') ? join(home, p.slice(2)) : p);
   const readOnlyRoots = (opts.guestReadOnlyRoots ?? []).map(expand);
   const media = `${escapeRe(lc)}/profiles/[^/]+/media/`;
-  const libraries = `${escapeRe(lc)}/profiles/[^/]+/skill-libraries/`;
+  // A library's `private-skills/` holds the owner's private skills: other runs
+  // may neither list nor read them (any spelling that names the directory).
+  const libraries = `${escapeRe(lc)}/profiles/[^/]+/skill-libraries/(?![^\\s'"]*${PRIVATE_SKILLS})`;
   // Knowledge library mirrors are read like skill libraries. The writable
   // clones next to them (`<name>.work/`) and the window files are not.
   const knowledgeLibraries = `${escapeRe(lc)}/profiles/[^/]+/knowledge-libraries/(?![^/\\s'"]*\\.(?:work|window\\.json)(?:[/\\s'"]|$))[^/\\s'"]+(?:/|(?=[\\s'"])|$)`;
@@ -264,6 +269,7 @@ export function ownerOnlyGuard(opts: {
       join(lc, 'profiles', '*', 'secrets.enc'),
       join(lc, 'profiles', '*', 'lark-cli', '**'),
       join(lc, 'profiles', '*', 'logs', '**'),
+      join(lc, 'profiles', '*', 'skill-libraries', '*', PRIVATE_SKILLS, '**'),
     ],
     readOnlyArtifacts: true,
     deniedTools: (opts.deniedTools ?? []).filter((t) => !(opts.grantedTools ?? []).includes(t)),
@@ -326,6 +332,12 @@ function guestSandbox(o: {
   ];
   const denyRead = [
     o.root,
+    // The owner's private skills inside each skill library mirror.
+    ...profileDirs.flatMap((p) =>
+      listDirs(join(p, 'skill-libraries'))
+        .map((name) => join(p, 'skill-libraries', name, PRIVATE_SKILLS))
+        .filter((dir) => existsSync(dir)),
+    ),
     // Writable clones and window files next to the knowledge mirrors.
     ...knowledgeLibs.flatMap((dir) =>
       listDirs(dir, true)
