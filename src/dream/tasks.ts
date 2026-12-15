@@ -20,6 +20,8 @@ export interface DreamTask {
   /** `done/total` milestones, when the ledger lists any. */
   milestones?: string;
   updated?: string;
+  /** The ledger file (`~/…` or absolute), when the list names it. */
+  ledger?: string;
   distilled: boolean;
   digest: string;
 }
@@ -54,6 +56,17 @@ export function tasksForScope(tasks: readonly DreamTask[], scopeId: string): Dre
   return tasks.filter((task) => task.scope === scopeId && !task.distilled).slice(0, TASKS_PER_SCOPE);
 }
 
+/**
+ * Ledgers of this scope's tasks not marked done, most recently updated first —
+ * where a run that never announced its ledger can still find it (scope-ledgers.ts).
+ */
+export function openLedgersForScope(tasks: readonly DreamTask[], scopeId: string): string[] {
+  return tasks
+    .filter((task) => task.scope === scopeId && task.ledger && task.status !== '已完成')
+    .sort((a, b) => (b.updated ?? '').localeCompare(a.updated ?? ''))
+    .map((task) => task.ledger!);
+}
+
 function toTask(item: unknown): DreamTask | undefined {
   if (!item || typeof item !== 'object') return undefined;
   const o = item as Record<string, unknown>;
@@ -68,6 +81,7 @@ function toTask(item: unknown): DreamTask | undefined {
   const initiator = text(o.initiator, 60);
   const status = text(o.status, 20);
   const updated = text(o.updated, 20);
+  const ledger = typeof o.ledger === 'string' && /^(?:~\/|\/)[^\s]+$/.test(o.ledger.trim()) ? o.ledger.trim() : undefined;
   return {
     id,
     title,
@@ -76,6 +90,7 @@ function toTask(item: unknown): DreamTask | undefined {
     ...(status ? { status } : {}),
     ...(milestones ? { milestones } : {}),
     ...(updated ? { updated } : {}),
+    ...(ledger ? { ledger } : {}),
     distilled: distill.startsWith('已提炼'),
     digest: text(o.digest, TASK_DIGEST_CHARS) ?? '',
   };

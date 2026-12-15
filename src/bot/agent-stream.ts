@@ -118,11 +118,12 @@ export async function processAgentStream(
       const prevFooter = state.footer;
       state = reduce(state, evt);
       handle.toolLabel = runningToolLabel(state);
-      if (evt.type === 'text' && !handle.ledger) {
+      if (evt.type === 'text' && (!handle.ledger || handle.ledgerInherited)) {
         const last = state.blocks[state.blocks.length - 1];
         const ledger = last?.kind === 'text' ? findLedger(last.content) : undefined;
         if (ledger) {
           handle.ledger = ledger;
+          handle.ledgerInherited = false;
           log.info('agent', 'task-ledger', { ledger });
           handle.onLedger?.(ledger);
         }

@@ -33,9 +33,14 @@ export interface RunHandle {
   lastActivityAt: number;
   /** What the in-flight tool is doing, while one is running. */
   toolLabel?: string;
-  /** The task ledger the agent announced in this run (see task-ledger.ts). */
+  /**
+   * The task ledger the agent announced in this run (see task-ledger.ts), or
+   * the one it inherited from its scope (scope-ledgers.ts).
+   */
   ledger?: string;
-  /** Called once, when the agent first announces its ledger. */
+  /** `ledger` was inherited, not announced: an announcement still replaces it. */
+  ledgerInherited?: boolean;
+  /** Called when the run's ledger becomes known (announced or inherited). */
   onLedger?: (path: string) => void;
 }
 

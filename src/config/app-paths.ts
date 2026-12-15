@@ -39,6 +39,8 @@ export interface AppPaths {
   jobsFile: string;
   /** Tasks waiting to be resumed (quota reset, task-ledger interruptions). */
   autoResumeFile: string;
+  /** The task ledger each scope last announced (scope-ledgers.ts). */
+  scopeLedgersFile: string;
   /** Tasks to start without a message, one JSON file each (see KickoffInbox). */
   kickoffDir: string;
   secretsFile: string;
@@ -96,6 +98,7 @@ export function resolveAppPaths(opts: ResolveAppPathsOptions = {}): AppPaths {
     knowledgeLibrariesDir: join(profileDir, 'knowledge-libraries'),
     jobsFile: join(profileDir, 'jobs.json'),
     autoResumeFile: join(profileDir, 'auto-resume.json'),
+    scopeLedgersFile: join(profileDir, 'scope-ledgers.json'),
     kickoffDir: join(profileDir, 'kickoffs'),
     secretsFile: join(profileDir, 'secrets.enc'),
     keystoreSaltFile: join(profileDir, '.keystore.salt'),

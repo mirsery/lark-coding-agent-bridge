@@ -1,5 +1,6 @@
 import { LarkChannelError, type NormalizedMessage } from '@larksuite/channel';
-import { mkdir, readdir, realpath, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentEvent } from '../../../src/agent/types.js';
@@ -1102,6 +1103,101 @@ describe('markdown stream startup failures', () => {
     expect(h.agent.runs[1]?.opts.prompt).toContain('进程被终止');
   });
 
+  // scope-ledgers.ts: a later run of the same task does not repeat the ledger line.
+  it('resumes from the ledger an earlier run of the scope announced', async () => {
+    const ledger = join(await mkdtemp(join(tmpdir(), 'ledger-')), 'big-task.md');
+    await writeFile(ledger, '# 任务台账\n- [x] M1\n- [ ] M2\n');
+    const h = await createHarness({
+      agentKind: 'claude',
+      messageReply: 'card',
+      events: [
+        [{ type: 'text', delta: `开工。\n📒 任务台账：${ledger}` }, { type: 'done', terminationReason: 'normal' }],
+        [
+          { type: 'text', delta: '接着改控制台' },
+          { type: 'error', message: 'claude exited with code 143', terminationReason: 'failed' },
+        ],
+      ],
+      stream: sdkLikeCardStream(async () => {}),
+    });
+    Object.assign(h.controls, { botOwnerId: 'ou_user', ownerRefreshState: 'ok' });
+    await startTestBridge(h, testAppPaths(h.tmp));
+
+    await h.channel.handlers.message?.(message('om_turn_1', '开始这个大任务'));
+    await waitFor(() => h.agent.runs.length === 1 && reactionTypesAdded(h.channel).includes('DONE'));
+    await h.channel.handlers.message?.(message('om_turn_2', '确认，继续'));
+    await waitFor(() => h.controls.autoResumer?.get('oc_dm') !== undefined);
+
+    expect(h.controls.autoResumer!.get('oc_dm')).toMatchObject({
+      kind: 'interrupted',
+      ledger,
+      reason: 'killed',
+      originMessageId: 'om_turn_2',
+    });
+    const saved = JSON.parse(await readFile(join(h.tmp.profile, 'scope-ledgers.json'), 'utf8'));
+    expect(saved.ledgers.oc_dm.ledger).toBe(ledger);
+  });
+
+  it('does not inherit a ledger whose task is finished', async () => {
+    const ledger = join(await mkdtemp(join(tmpdir(), 'ledger-')), 'done-task.md');
+    await writeFile(ledger, '# 任务台账\n- [x] M1\n- [x] M2\n\n## 提炼要点\n- 已交付\n');
+    const h = await createHarness({
+      agentKind: 'claude',
+      messageReply: 'card',
+      events: [
+        [{ type: 'text', delta: `📒 任务台账：${ledger}` }, { type: 'done', terminationReason: 'normal' }],
+        [
+          { type: 'text', delta: '顺手问个小问题' },
+          { type: 'error', message: 'claude exited with code 143', terminationReason: 'failed' },
+        ],
+      ],
+      stream: sdkLikeCardStream(async () => {}),
+    });
+    Object.assign(h.controls, { botOwnerId: 'ou_user', ownerRefreshState: 'ok' });
+    await startTestBridge(h, testAppPaths(h.tmp));
+
+    await h.channel.handlers.message?.(message('om_turn_1', '任务'));
+    await waitFor(() => h.agent.runs.length === 1 && reactionTypesAdded(h.channel).includes('DONE'));
+    await h.channel.handlers.message?.(message('om_turn_2', '小问题'));
+    await waitFor(() => h.agent.runs.length === 2);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(h.controls.autoResumer?.get('oc_dm')).toBeUndefined();
+  });
+
+  it('finds the ledger in the 梦境名单 when the scope never announced one', async () => {
+    const h = await createHarness({
+      agentKind: 'claude',
+      messageReply: 'card',
+      events: [
+        [
+          { type: 'text', delta: '在跑整套门禁' },
+          { type: 'error', message: 'claude exited with code 143', terminationReason: 'failed' },
+        ],
+      ],
+      stream: sdkLikeCardStream(async () => {}),
+    });
+    const ledger = join(h.tmp.profile, 'listed-task.md');
+    await writeFile(ledger, '# 任务台账\n- [ ] M1\n');
+    const appPaths = testAppPaths(h.tmp);
+    await mkdir(join(appPaths.knowledgeDir, 'notes'), { recursive: true });
+    await writeFile(
+      join(appPaths.knowledgeDir, 'notes', 'dream-list.json'),
+      JSON.stringify({
+        version: 1,
+        tasks: [
+          { id: 'other', title: '别的话题', scope: 'oc_other', ledger: '/tmp/other.md', status: '进行中', updated: '2026-12-15' },
+          { id: 'listed', title: '长任务', scope: 'oc_dm', ledger, status: '进行中', updated: '2026-12-15' },
+        ],
+      }),
+    );
+    h.controls.cfg.preferences = { ...h.controls.cfg.preferences, dreamTuning: { taskList: 'notes/dream-list.json' } };
+    Object.assign(h.controls, { botOwnerId: 'ou_user', ownerRefreshState: 'ok' });
+    await startTestBridge(h, appPaths);
+
+    await h.channel.handlers.message?.(message('om_listed', '继续'));
+    await waitFor(() => h.controls.autoResumer?.get('oc_dm') !== undefined);
+    expect(h.controls.autoResumer!.get('oc_dm')).toMatchObject({ kind: 'interrupted', ledger });
+  });
+
   it('resumes a cron task without an origin message using a new anchor', async () => {
     const streams: Array<{ cards: unknown[] }> = [];
     const h = await createHarness({
@@ -1722,6 +1818,7 @@ function testAppPaths(tmp: TmpProfile) {
     mediaDir: join(tmp.profile, 'media'),
     runsFile: join(tmp.profile, 'runs.json'),
     knowledgeDir: join(tmp.profile, 'knowledge'),
+    scopeLedgersFile: join(tmp.profile, 'scope-ledgers.json'),
     jobsFile: join(tmp.profile, 'jobs.json'),
     pendingFile: join(tmp.profile, 'pending.json'),
     usageFile: join(tmp.profile, 'usage.json'),

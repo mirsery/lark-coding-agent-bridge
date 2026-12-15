@@ -76,6 +76,7 @@ import {
   getTopicSessionRetentionMonths,
   getWorktreeCleanupIdleDays,
   resolveBotOverload,
+  resolveDreamSettings,
 } from '../config/schema';
 import { resolveAppSecret } from '../config/secret-resolver';
 import { overloadCard } from '../card/templates';
@@ -135,6 +136,8 @@ import {
 } from './auto-resume';
 import { KickoffInbox, kickoffScope, type Kickoff } from './kickoff-inbox';
 import { findLedger, INTERRUPT_RESUME_DELAY_MS, MAX_INTERRUPT_RESUMES, isKilledExit } from './task-ledger';
+import { inheritLedger, ScopeLedgers } from './scope-ledgers';
+import { loadDreamTasks, openLedgersForScope } from '../dream/tasks';
 import {
   grantedToolsFor,
   isOwnerBatch,
@@ -357,6 +360,7 @@ export interface StartChannelDeps {
         | 'knowledgeLibrariesDir'
         | 'userLockDir'
         | 'autoResumeFile'
+        | 'scopeLedgersFile'
         | 'kickoffDir'
         | 'rootDir'
         | 'profile'
@@ -454,6 +458,15 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     fire: (resume) => fireAutoResume(resume),
   });
   await autoResumer.load();
+  // The ledger each conversation last announced, for runs that don't repeat it.
+  const scopeLedgers = new ScopeLedgers(deps.appPaths?.scopeLedgersFile);
+  await scopeLedgers.load();
+  const knowledgeDir = deps.appPaths?.knowledgeDir;
+  const taskListLedgers = async (scopeId: string): Promise<string[]> => {
+    const path = resolveDreamSettings(controls.cfg.preferences?.dreamTuning).taskList;
+    if (!knowledgeDir || !path) return [];
+    return openLedgersForScope(await loadDreamTasks(knowledgeDir, path), scopeId);
+  };
   // ChatModeCache stays per-bridge-instance — invalidated on restart along
   // with everything else. Topic-mode chats only need one chat.get() call ever.
   const chatModeCache = new ChatModeCache();
@@ -744,6 +757,8 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           mode,
           runs,
           autoResumer,
+          scopeLedgers,
+          taskListLedgers,
           activeRuns,
           recalled,
           botOverload,
@@ -1802,6 +1817,9 @@ interface RunBatchDeps {
   /** Where each knowledge block version is kept for the stub to point at. */
   knowledgeSnapshotDir?: string;
   autoResumer?: AutoResumer;
+  /** Ledgers runs inherit when they don't announce one (scope-ledgers.ts). */
+  scopeLedgers?: ScopeLedgers;
+  taskListLedgers?: (scope: string) => Promise<string[]>;
   activeRuns?: ActiveRuns;
   recalled?: RecalledMessages;
   botOverload?: BotOverloadGuard;
@@ -2407,7 +2425,29 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   handle.onLedger = (ledger) => {
     runs?.annotate(execution.runId, { ledger });
     if (mode === 'p2p') handoff?.update(scope, execution.runId, { status: 'running', ledger });
+    void deps.scopeLedgers?.remember(scope, ledger);
   };
+  // Most turns of a long task don't repeat the ledger line; without one, a
+  // shutdown halfway could not resume the task. Inherit the scope's ledger
+  // until (unless) this run announces its own.
+  let ledgerInheritance: Promise<void> | undefined;
+  if (deps.scopeLedgers) {
+    const scopeLedgers = deps.scopeLedgers;
+    const taskListLedgers = deps.taskListLedgers;
+    ledgerInheritance = inheritLedger({
+      rotated: flow.rotated?.ledger,
+      remembered: scopeLedgers.get(scope),
+      ...(taskListLedgers ? { taskList: () => taskListLedgers(scope) } : {}),
+    })
+      .then((found) => {
+        if (!found || handle.ledger) return;
+        handle.ledger = found.ledger;
+        handle.ledgerInherited = true;
+        log.info('agent', 'task-ledger-inherited', { scope, ledger: found.ledger, source: found.source });
+        handle.onLedger?.(found.ledger);
+      })
+      .catch((err) => log.warn('agent', 'task-ledger-inherit-failed', { scope, err: String(err) }));
+  }
   for (const id of supplementTarget.initiators) handle.initiators?.add(id);
   const eventStream = execution.subscribe();
   if (flow.resumeFrom) {
@@ -3016,6 +3056,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     if (longRunNotice) void sendLongRunNotice(channel, chatId, longRunNotice, sendOpts, scope);
     // A background turn may already have been stopped by the quota and
     // scheduled its resume; this run's own `done` must not cancel that.
+    // A run cut right after it started may not have looked up its ledger yet.
+    await ledgerInheritance;
     if (autoResumer && !backgroundPaused) {
       scheduleAutoResume({
         autoResumer,

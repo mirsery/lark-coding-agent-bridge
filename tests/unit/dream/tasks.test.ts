@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { isSafeTaskList, resolveDreamSettings } from '../../../src/config/schema.js';
 import { buildDreamScopePrompt } from '../../../src/dream/prompt.js';
 import type { DreamScopeInput } from '../../../src/dream/select.js';
-import { TASK_DIGEST_CHARS, TASKS_PER_SCOPE, loadDreamTasks, tasksForScope } from '../../../src/dream/tasks.js';
+import { TASK_DIGEST_CHARS, TASKS_PER_SCOPE, loadDreamTasks, openLedgersForScope, tasksForScope } from '../../../src/dream/tasks.js';
 
 let dir: string;
 beforeEach(async () => {
@@ -119,5 +119,33 @@ describe('long_tasks prompt section', () => {
     expect(both).toMatch(/\n9\. reference_notes/);
     expect(both).toMatch(/\n10\. long_tasks/);
     expect(prompt).not.toContain('~/.lark-channel/tasks');
+  });
+});
+
+describe('openLedgersForScope', () => {
+  it("lists this scope's unfinished ledgers, newest first", () => {
+    const base = { title: 't', distilled: false, digest: '' };
+    const tasks = [
+      { ...base, id: 'a', scope: 'oc_x:omt_1', ledger: '~/t/a.md', status: '进行中', updated: '2026-12-10' },
+      { ...base, id: 'b', scope: 'oc_x:omt_1', ledger: '~/t/b.md', status: '进行中', updated: '2026-12-15' },
+      { ...base, id: 'c', scope: 'oc_x:omt_1', ledger: '~/t/c.md', status: '已完成', updated: '2026-12-15' },
+      { ...base, id: 'd', scope: 'oc_x:omt_2', ledger: '~/t/d.md', status: '进行中', updated: '2026-12-15' },
+      { ...base, id: 'e', scope: 'oc_x:omt_1', status: '进行中', updated: '2026-12-15' },
+    ];
+    expect(openLedgersForScope(tasks, 'oc_x:omt_1')).toEqual(['~/t/b.md', '~/t/a.md']);
+  });
+
+  it('keeps only a ~/ or absolute ledger path from the list', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dream-ledger-'));
+    try {
+      await writeFile(join(dir, 'list.json'), JSON.stringify({ tasks: [
+        { id: 'a', title: 'A', scope: 'oc_x', ledger: '~/.lark-channel/tasks/a.md' },
+        { id: 'b', title: 'B', scope: 'oc_x', ledger: 'tasks/b.md' },
+      ] }));
+      const tasks = await loadDreamTasks(dir, 'list.json');
+      expect(tasks.map((t) => t.ledger)).toEqual(['~/.lark-channel/tasks/a.md', undefined]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
