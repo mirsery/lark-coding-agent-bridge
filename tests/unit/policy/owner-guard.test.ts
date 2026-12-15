@@ -1,4 +1,6 @@
 import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { NormalizedMessage } from '@larksuite/channel';
 import { describe, expect, it } from 'vitest';
@@ -112,6 +114,23 @@ describe('guest runs: owner-only areas', () => {
     expect(hook('Edit', { file_path: `${HOME}/.claude/skills/x/SKILL.md` }).code).toBe(2);
     expect(hook('Write', { file_path: `${LC}/profiles/claude/skill-libraries/lib/skills/x/SKILL.md` }).code).toBe(2);
     expect(hook('Read', { file_path: `${LC}/profiles/claude/skill-libraries/lib/skills/x/SKILL.md` }).code).toBe(0);
+  });
+
+  it("keeps a library's private skills from runs the owner didn't start", () => {
+    const priv = `${LC}/profiles/claude/skill-libraries/lib-private/private-skills/x/SKILL.md`;
+    expect(hook('Read', { file_path: priv }).code).toBe(2);
+    expect(hook('Read', { file_path: `${LC}/profiles/claude/skill-libraries/lib/private-skills/x/SKILL.md` }).code).toBe(2);
+    expect(hook('Grep', { pattern: 'x', path: `${LC}/profiles/claude/skill-libraries/lib/private-skills` }).code).toBe(2);
+    for (const command of [
+      'cat ~/.lark-channel/profiles/claude/skill-libraries/lib/private-skills/x/SKILL.md',
+      'ls ~/.lark-channel/profiles/claude/skill-libraries/lib/private-skills/',
+      'cat ~/.lark-channel/profiles/claude/skill-libraries/lib/skills/../private-skills/x/SKILL.md',
+      'python3 ~/.lark-channel/profiles/claude/skill-libraries/lib/private-skills/x/scripts/run.py',
+    ]) {
+      expect(bash(command).code).toBe(2);
+    }
+    // The rest of the library stays readable.
+    expect(bash('cat ~/.lark-channel/profiles/claude/skill-libraries/lib/ops-skills/x/SKILL.md').code).toBe(0);
   });
 
   it("lets a claude.ai artifact be read, never published or managed as the owner's account", () => {
@@ -693,6 +712,29 @@ describe('admin runs: the installed brain\'s memory', () => {
     expect(fsOf(false).allowRead).toEqual(expect.arrayContaining(brainMemory));
     expect(fsOf(false).allowWrite).not.toContain(REAL);
     expect(fsOf(true).allowWrite).toEqual(expect.arrayContaining(brainMemory));
+  });
+});
+
+describe('sandboxed guest runs: private skills', () => {
+  it("closes each library's private-skills/ in the OS sandbox", () => {
+    const lc = mkdtempSync(join(tmpdir(), 'lc-'));
+    try {
+      const libs = join(lc, 'profiles', 'claude', 'skill-libraries');
+      mkdirSync(join(libs, 'lib', 'private-skills', 'x'), { recursive: true });
+      mkdirSync(join(libs, 'other', 'skills'), { recursive: true });
+      const sb = ownerOnlyGuard({
+        larkChannelHome: lc,
+        workspace: WORKSPACE,
+        home: HOME,
+        root: ROOT,
+        sandbox: { nodeBinary: `${HOME}/.nvm/versions/node/v24.0.0/bin/node` },
+      }).sandbox!;
+      expect(sb.allowRead).toContain(libs);
+      expect(sb.denyRead).toContain(join(libs, 'lib', 'private-skills'));
+      expect(sb.denyRead).not.toContain(join(libs, 'other', 'private-skills'));
+    } finally {
+      rmSync(lc, { recursive: true, force: true });
+    }
   });
 });
 
