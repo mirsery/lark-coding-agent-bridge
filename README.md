@@ -22,7 +22,8 @@ For a product walkthrough, see the [Feishu document](https://larkcommunity.feish
 
 ## Prerequisites
 
-- Node.js **>= 20.12.0**
+- Node.js **22.12 or later**, or Node.js 20.19 or later in the 20.x series
+- Git and pnpm
 - At least one local agent installed and logged in:
   - Claude Code: `claude`, see https://docs.anthropic.com/en/docs/claude-code/quickstart
   - Codex CLI: `codex`, see https://developers.openai.com/codex/cli
@@ -33,7 +34,7 @@ For a product walkthrough, see the [Feishu document](https://larkcommunity.feish
 This repo is a customized fork, [`mirsery/lark-coding-agent-bridge`](https://github.com/mirsery/lark-coding-agent-bridge), with changes that are not in the npm package: a Sponsor line on reply cards, a task panel, a joint-debug help group, and more. **Do not install with `npm i -g lark-channel-bridge`**: that runs the upstream release and none of this fork's changes take effect.
 
 ```bash
-git clone git@github.com:mirsery/lark-coding-agent-bridge.git ~/workspace/lark-coding-agent-bridge
+git clone https://github.com/mirsery/lark-coding-agent-bridge.git ~/workspace/lark-coding-agent-bridge
 cd ~/workspace/lark-coding-agent-bridge
 pnpm install        # the prepare script also runs a build
 pnpm build          # builds the web console and dist/
@@ -66,7 +67,47 @@ The first run opens a QR-code wizard:
 
 If you already have a PersonalAgent app, add `--app-id cli_xxx` to skip app creation; the command prompts for the App Secret. For Lark global apps, add `--tenant lark`.
 
-Once the bot can send and receive messages, stop the foreground process with `Ctrl-C` and switch to the background services below.
+In Feishu or Lark, send the bot a DM asking it to reply “Connected”. Once it replies, you can start using it. To keep the bot running in the background, press `Ctrl-C` and follow the service setup below.
+
+### Optional: Back up memory and share skills
+
+**Local storage is the default. You can skip both repositories.** You can start chatting, save your own skills locally, and remember preferences with `/memory add`. Come back here whenever you want backups, a new machine, or sharing between bots. You can connect a private repository on your team's existing Git host.
+
+Once you have the repository's SSH URL, run `git ls-remote <SSH URL>` on the machine running the bridge to check read access. An empty repository can return successfully with no output. For GitHub SSH setup, see [GitHub's SSH connection guide](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/testing-your-ssh-connection).
+
+**Back up this bot's memory and its own skills.** [Create an empty private memory repository](https://github.com/new?name=bot-knowledge&visibility=private) on GitHub and leave README, `.gitignore`, and license unchecked. Check the owner and visibility. The bridge syncs the entire knowledge directory, including chat memory and the bot's own skills. Review the directory contents and repository access before connecting it. The account running the bridge needs read and push access to this repository.
+
+From the bot owner's DM, run these commands with `YOUR-ACCOUNT` replaced by the repository owner.
+
+```text
+/knowledge bind git@github.com:YOUR-ACCOUNT/bot-knowledge.git
+/knowledge sync
+/knowledge
+```
+
+Check the remote in `/knowledge`, then open the repository to verify the pushed files. [Sync details](#where-it-lives-and-syncing-it)
+
+**Share skills with several bots.** [Create a private skill repository](https://github.com/new?name=bot-skills&visibility=private) on GitHub and commit the following as `skills/hello/SKILL.md`.
+
+```markdown
+---
+name: hello
+description: Use when the user says "test the shared skill".
+---
+
+Reply with "Shared skill loaded".
+```
+
+Run these commands from the owner's DM with each bot that should use the skill.
+
+```text
+/skills lib add git@github.com:YOUR-ACCOUNT/bot-skills.git bot-skills
+/skills show hello
+```
+
+Check that the skill is listed, then send “test the shared skill”. The bridge only needs read access to load a skill library. [Skill library details](#shared-skill-libraries)
+
+If your team already keeps docs in a Git repository, you can [subscribe to its knowledge library](#subscribed-knowledge-libraries-a-departments-shared-repository) with read-only access by default.
 
 ## How this machine runs it
 

@@ -22,7 +22,8 @@
 
 ## 前置条件
 
-- Node.js **>= 20.12.0**
+- Node.js **22.12 或更新版本**，也支持 Node.js 20.19 及以上的 20.x 版本
+- Git 和 pnpm
 - 本机至少安装并登录一个 agent：
   - Claude Code：`claude`，安装说明：https://docs.anthropic.com/en/docs/claude-code/quickstart
   - Codex CLI：`codex`，安装说明：https://developers.openai.com/codex/cli
@@ -33,7 +34,7 @@
 本仓库是 [`mirsery/lark-coding-agent-bridge`](https://github.com/mirsery/lark-coding-agent-bridge) 的定制 fork，包含卡片 Sponsor 署名、任务面板、联调帮助分组等 npm 包里没有的改动。**不要用 `npm i -g lark-channel-bridge` 安装**，否则跑的是上游发布版，本 fork 的改动全部不生效。
 
 ```bash
-git clone git@github.com:mirsery/lark-coding-agent-bridge.git ~/workspace/lark-coding-agent-bridge
+git clone https://github.com/mirsery/lark-coding-agent-bridge.git ~/workspace/lark-coding-agent-bridge
 cd ~/workspace/lark-coding-agent-bridge
 pnpm install        # prepare 脚本会顺带执行一次 build
 pnpm build          # 构建 web 控制台 + dist/
@@ -66,7 +67,47 @@ lark-channel-bridge run --profile claude --agent claude
 
 如果已经有 PersonalAgent app，可以加 `--app-id cli_xxx` 跳过创建应用流程，命令会提示输入 App Secret。Lark 国际版应用加 `--tenant lark`。
 
-确认能在飞书里正常收发消息后，`Ctrl-C` 停掉前台进程，改用下面的后台服务。
+在飞书私聊 bot，发「请回复『连接成功』」。收到回复后，就可以开始用。要让 bot 常驻，按 `Ctrl-C` 停掉前台进程，再按下文启动后台服务。
+
+### 可选：备份记忆、共享技能
+
+**默认在本机保存，两个库都可以跳过。** 私聊已经能用，可以直接开始聊天、用 `/memory add` 记住约定，或保存本机技能。需要备份、换电脑或让多个 bot 共用内容时，随时回到这里连接你控制的私有 Git 仓库。已有团队 Git 服务时，可以直接用它的仓库。
+
+拿到仓库的 SSH 地址后，先在运行 bridge 的机器上用 `git ls-remote <SSH 地址>` 检查读取权限。空仓库可以成功返回且没有输出。需要配置 GitHub SSH 时，参见 [GitHub 的 SSH 连接说明](https://docs.github.com/zh/authentication/connecting-to-github-with-ssh/testing-your-ssh-connection)。
+
+**备份当前 bot 的记忆和自有技能。** 在 GitHub [新建空的私有记忆库](https://github.com/new?name=bot-knowledge&visibility=private)，保持 README、`.gitignore` 和许可证选项未选中。确认仓库所有者和私有可见性。bridge 会同步整个知识目录，包括各会话的记忆和自有技能。先检查目录内容和仓库成员。记忆库需要让运行 bridge 的账号能读取和推送。
+
+在 bot 主人的飞书私聊里执行下面的命令，把 `YOUR-ACCOUNT` 换成仓库所有者。
+
+```text
+/knowledge bind git@github.com:YOUR-ACCOUNT/bot-knowledge.git
+/knowledge sync
+/knowledge
+```
+
+确认 `/knowledge` 显示正确的远端，再到仓库页面检查已推送的文件。[同步细节](#存在哪里怎么同步)
+
+**让多个 bot 共用一套技能。** 在 GitHub [新建私有技能库](https://github.com/new?name=bot-skills&visibility=private)，并提交下面的 `skills/hello/SKILL.md`。
+
+```markdown
+---
+name: hello
+description: 用户说「测试共享技能」时使用。
+---
+
+回复「共享技能已加载」。
+```
+
+用主人账号分别私聊需要使用该技能的 bot，执行下面的命令。
+
+```text
+/skills lib add git@github.com:YOUR-ACCOUNT/bot-skills.git bot-skills
+/skills show hello
+```
+
+先确认能看到技能，再发「测试共享技能」。bridge 加载技能库只需要读取权限。[技能库详情](#共享-skill-库)
+
+已有团队文档仓库时，可以[订阅团队知识库](#订阅其他知识库部门共享库等)，让 bot 默认只读。
 
 ## 本机启动方式
 
