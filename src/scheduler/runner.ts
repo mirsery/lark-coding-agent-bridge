@@ -12,9 +12,10 @@ import { recordRunSessionEvent, startRunFlow } from '../bot/run-flow';
 import { renderCard, type RunCardRenderOptions } from '../card/run-renderer';
 import type { RunState } from '../card/run-state';
 import { renderText } from '../card/text-renderer';
-import { promptSection } from '../agent/prompt';
+import { promptSection, worklistSection } from '../agent/prompt';
 import { agentSessionGone } from '../agent/session-probe';
 import { buildKnowledgeContext, withoutSkillWrite } from '../knowledge/inject';
+import { worklistForPrompt } from '../knowledge/worklist';
 import { armSkillReadHook } from '../knowledge/knowledge-libraries';
 import type { Controls } from '../commands';
 import { getMessageReplyMode, getRunIdleTimeoutMs, getShowToolCalls, pickTurnEffort } from '../config/schema';
@@ -377,8 +378,15 @@ async function buildJobPrompt(
       }).catch(() => undefined)
     : undefined;
   const knowledge = skillHook ? built : withoutSkillWrite(built);
+  // The 在办清单 of the chat the job belongs to (IM-05).
+  const worklist = worklistSection(
+    await worklistForPrompt(deps.profileDir, job.chatId, (err) =>
+      log.warn('worklist', 'read-failed', { jobId: job.id, err: String(err) }),
+    ),
+  );
   return [
     ...(knowledge ? [promptSection('bridge_knowledge', knowledge), ''] : []),
+    ...(worklist ? [worklist, ''] : []),
     `[定时任务 ${job.id}]`,
     `本次运行由 bridge 调度器在 ${formatTime(firedAt)} 触发（${scheduleLabel(job)}），没有人在旁边等着回答追问。`,
     '请直接完成任务并给出可以直接发到群里的结论；需要澄清的地方按最合理的假设推进，并在结论里说明假设。',

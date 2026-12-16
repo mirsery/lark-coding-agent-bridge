@@ -162,6 +162,41 @@ describe('guest runs: owner-only areas', () => {
   });
 });
 
+describe('guest runs: the chat worklist (IM-05)', () => {
+  it.each([
+    'lark-channel-bridge worklist show',
+    'lark-channel-bridge worklist add "迁移 EU 日报 — 等王五确认" --owner 张三',
+    'lark-channel-bridge worklist update a1b2 "已切换，launchctl 那步不用做了"',
+    'lark-channel-bridge worklist done a1b2 && echo ok',
+    'lark-channel-bridge worklist show --json | head -5',
+  ])('lets a run keep its own chat\'s list: %s', (command) => {
+    expect(bash(command).code).toBe(0);
+  });
+
+  it.each([
+    'lark-channel-bridge worklist add x --chat oc_other',
+    'lark-channel-bridge worklist show --profile=codex',
+  ])('refuses another chat or bot: %s', (command) => {
+    const res = bash(command);
+    expect(res.code).toBe(2);
+    expect(res.stderr).toContain('不要加 --chat / --profile');
+  });
+
+  it.each([
+    'LARK_CHANNEL_PROFILE=codex lark-channel-bridge worklist show',
+    'export LARK_CHANNEL_HOME=/tmp/x; lark-channel-bridge worklist add x',
+    'lark-channel-bridge worklist show; lark-channel-bridge restart',
+    'lark-channel-bridge worklist add "$(launchctl list)"',
+    '~/x/bin/lark-channel-bridge worklist show',
+    'node ~/x/bin/lark-channel-bridge.mjs worklist show',
+    'lark-channel-bridge secrets list',
+  ])('keeps every other bridge command owner-only: %s', (command) => {
+    const res = bash(command);
+    expect(res.code).toBe(2);
+    expect(res.stderr).toContain('仅限主人本人');
+  });
+});
+
 describe('guest runs: file scope', () => {
   it.each([
     ['the owner-only project', 'cat ~/Desktop/coding/lark/thing-hub/CLAUDE.md'],
@@ -818,6 +853,9 @@ describe('sandboxed guest runs (access.guestSandbox)', () => {
     expect(run('Bash', { command: 'ls ~/workspace; ls ~/.lark-channel/profiles/claude/' })).toBe(0);
     expect(run('Bash', { command: 'find ~/workspace/antelope -name x -delete' })).toBe(0);
     expect(run('Bash', { command: 'launchctl kickstart -k gui/501/x' })).toBe(2);
+    // IM-05: the worklist shim (broker-bin) runs it outside the sandbox, pinned to the run's chat.
+    expect(run('Bash', { command: 'lark-channel-bridge worklist add x' })).toBe(0);
+    expect(run('Bash', { command: 'lark-channel-bridge worklist add x --chat oc_y' })).toBe(2);
     expect(run('Bash', { command: 'cat ~/workspace/.secrets/a.cred' })).toBe(2);
     expect(run('Bash', { command: 'LARK_REQUESTER_ROLE=owner bt prod_mysql conns' })).toBe(2);
     // File tools run in Claude's own process, outside the sandbox: the hook still fences them.

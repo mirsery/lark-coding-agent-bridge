@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import type { BrokerTool } from '../../../src/config/profile-schema';
 import { normalizeGuestSandbox } from '../../../src/config/profile-schema';
+import { WorklistStore } from '../../../src/knowledge/worklist';
 import {
   ToolBroker,
   ToolBrokerServer,
@@ -150,6 +151,87 @@ describe('ToolBroker', () => {
     const res = await call(guest, ['cat'], { stdin: Buffer.from('hello').toString('base64') });
     expect(text(res.stdout)).toBe('hello');
     tools.pop();
+  });
+});
+
+describe('ToolBroker: the chat worklist (IM-05)', () => {
+  const worklists = new WorklistStore(join(dir, 'worklists'));
+  const wl = new ToolBroker({
+    tools: () => tools,
+    audit: { append: (e: Record<string, unknown>) => audit.push(e) } as never,
+    home: dir,
+    worklists,
+  });
+  const wlCall = (caller: BrokerCaller, argv: string[], extra: Partial<{ list: boolean }> = {}) =>
+    wl.handle({ token: wl.tokenFor(caller), caller, argv, cwd: dir, ...extra });
+
+  it("runs lark-channel-bridge worklist on the signed caller's own chat", async () => {
+    const added = await wlCall(guest, ['lark-channel-bridge', 'worklist', 'add', '迁移 EU 日报 — 等确认', '--owner', '张三']);
+    expect(added.exitCode).toBe(0);
+    expect(text(added.stdout)).toMatch(/^已添加 \[[0-9a-f]{4}\] 迁移 EU 日报 — 等确认（张三/);
+    expect((await worklists.list('oc_a')).map((i) => i.text)).toEqual(['迁移 EU 日报 — 等确认']);
+    expect(audit.at(-1)).toMatchObject({ event: 'broker', scopeId: 'oc_a', exitCode: 0, brokerTool: 'worklist' });
+
+    const other: BrokerCaller = { role: 'guest', scopeId: 'oc_b', chatId: 'oc_b', agent: 'claude' };
+    expect(text((await wlCall(other, ['worklist', 'show'])).stdout)).toBe('在办清单是空的（oc_b）\n');
+    expect(text((await wlCall(guest, ['lark-channel-bridge', 'worklist', 'show', '--chat', 'oc_a'])).stdout)).toContain('迁移 EU 日报');
+    expect((await wlCall(guest, [], { list: true })).tools).toEqual(['q', 'p', 'who', 'lark-channel-bridge worklist']);
+  });
+
+  it('refuses another chat, another profile and every other bridge command', async () => {
+    for (const argv of [
+      ['lark-channel-bridge', 'worklist', 'add', 'x', '--chat', 'oc_b'],
+      ['lark-channel-bridge', 'worklist', 'show', '--profile=codex'],
+    ]) {
+      const res = await wlCall(guest, argv);
+      expect(res.exitCode).toBe(126);
+      expect(res.error).toContain('不要加 --chat / --profile');
+    }
+    const restart = await wlCall(admin, ['lark-channel-bridge', 'restart']);
+    expect(restart.exitCode).toBe(126);
+    expect(restart.error).toContain('其他 bridge 命令仅限主人');
+    expect(audit.at(-1)).toHaveProperty('blocked');
+    const noChat = await wlCall({ role: 'guest', scopeId: 'cron:x', agent: 'claude' }, ['worklist', 'show']);
+    expect(noChat.error).toContain('没有所属会话');
+    expect(await worklists.list('oc_b')).toEqual([]);
+  });
+
+  it('reports a refused change on stderr with exit 1', async () => {
+    const res = await wlCall(guest, ['lark-channel-bridge', 'worklist', 'done', 'beef']);
+    expect(res.exitCode).toBe(1);
+    expect(text(res.stderr)).toContain('没有 beef');
+    expect((await wlCall(guest, ['worklist', 'rm', 'x'])).exitCode).toBe(1);
+  });
+
+  it('leaves the bridge CLI unregistered without a worklist store', async () => {
+    expect((await call(guest, ['lark-channel-bridge', 'worklist', 'show'])).exitCode).toBe(127);
+    expect((await call(guest, [], { list: true })).tools).not.toContain('lark-channel-bridge worklist');
+  });
+
+  it('serves it through a lark-channel-bridge shim on the sandbox PATH', async () => {
+    const profileDir = mkdtempSync(join('/tmp', 'lcb-wl-'));
+    const server = await ToolBrokerServer.listen(wl, profileDir, 'test');
+    try {
+      expect(readFileSync(join(server.binDir, 'lark-channel-bridge'), 'utf8')).toContain('bt.mjs');
+      const env = {
+        ...process.env,
+        LARK_BROKER_SOCK: server.path,
+        LARK_BROKER_TOKEN: wl.tokenFor(guest),
+        LARK_BROKER_CALLER: JSON.stringify(guest),
+        PATH: `${server.binDir}:${process.env.PATH}`,
+      };
+      const res = await new Promise<{ status: number; stdout: string }>((done) => {
+        execFile('/bin/sh', ['-c', 'lark-channel-bridge worklist add "经 shim 加的"'], { env, cwd: dir }, (err, stdout) =>
+          done({ status: err ? Number((err as { code?: number }).code ?? 1) : 0, stdout }),
+        );
+      });
+      expect(res.status).toBe(0);
+      expect(res.stdout).toContain('已添加');
+      expect((await worklists.list('oc_a')).map((i) => i.text)).toContain('经 shim 加的');
+    } finally {
+      await server.close();
+      rmSync(profileDir, { recursive: true, force: true });
+    }
   });
 });
 

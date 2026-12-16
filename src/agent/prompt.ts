@@ -116,11 +116,22 @@ export interface BridgePromptKnowledge {
   truncated?: string[];
 }
 
+/**
+ * The chat's 在办清单 (IM-05): what is in progress there. Small and changing
+ * often, so it is sent in full every turn — never folded into the versioned
+ * `bridge_knowledge` stub.
+ */
+export interface BridgePromptWorklist {
+  chatId: string;
+  items: Array<{ id: string; text: string; owner?: string; updatedAt: string }>;
+}
+
 export interface BuildAgentPromptInput {
   context: BridgePromptContext;
   instructions?: string[];
   userInput: string;
   knowledge?: BridgePromptKnowledge;
+  worklist?: BridgePromptWorklist;
   chatContext?: BridgePromptChatContext;
   quotedMessages?: BridgePromptQuotedMessage[];
   interactiveCards?: BridgePromptInteractiveCard[];
@@ -135,6 +146,7 @@ export function buildAgentPrompt(input: BuildAgentPromptInput): string {
       ? promptSection('bridge_instructions', input.instructions)
       : undefined,
     input.knowledge ? promptSection('bridge_knowledge', input.knowledge) : undefined,
+    worklistSection(input.worklist),
     input.chatContext && (input.chatContext.messages.length > 0 || (input.chatContext.leadIn?.length ?? 0) > 0)
       ? promptSection('chat_context', input.chatContext)
       : undefined,
@@ -154,6 +166,11 @@ export function buildAgentPrompt(input: BuildAgentPromptInput): string {
   ];
 
   return sections.filter(Boolean).join('\n\n');
+}
+
+/** The `<chat_worklist>` block, or nothing for an empty list. */
+export function worklistSection(worklist: BridgePromptWorklist | undefined): string | undefined {
+  return worklist && worklist.items.length > 0 ? promptSection('chat_worklist', worklist) : undefined;
 }
 
 export function promptSection(tag: string, value: unknown): string {

@@ -372,6 +372,7 @@ lark-channel-bridge run [--profile <name>] [--agent claude|codex|agy] [--workspa
 lark-channel-bridge migrate [--profile <name>] [--agent claude|codex|agy]
 lark-channel-bridge ps
 lark-channel-bridge kill <id|#>
+lark-channel-bridge worklist show|add|update|done|clear   # 会话在办清单，见「在办清单」
 lark-channel-bridge --help
 ```
 
@@ -416,6 +417,7 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 | `/timeout [N\|off\|default]` | 设置或清除当前会话的 idle watchdog |
 | `/effort [档位\|default]` | 当前会话改用另一档推理强度（仅管理员）；`/new` 或会话智能压缩开新会话时自动清除。`/show-status`、`/show-tasks`、`/show-cron` 这类只发一张面板卡的消息固定用 `low`（`preferences.lightEffortCommands` 可改，`[]` 关闭；有后台任务在跑时不降档）。**自动切档**：agent 判断下一条消息需要别的档位时，在回复末尾写一行 `[[EFFORT: xhigh]]`（对用户隐藏），同一会话的下一轮就用这一档，只管一轮，不写就回到默认；`/effort` 定了档的会话不自动切，`preferences.autoEffort: false` 关闭。**按阶段切模型**：`preferences.stages` 定义阶段（如 `{"plan": {"model": "fable[1m]", "effort": "high", "fallbackModels": ["opus[1m]"]}}`），某一轮由卡片按钮值里的 `bridge_stage`、kickoff 文件的 `stage`、`preferences.stageCommands` 里的命令（如 `{"/jira-dev": "plan"}`）或回复末尾的 `[[STAGE: 名字]]` 指定阶段，就用该阶段的模型和档位跑这一轮，只管一轮；`/effort` 仍优先于阶段档位，有后台任务时沿用上一轮的阶段，agent 跑不了的模型（如 Codex profile 上的 Claude 别名）忽略 |
 | `/memory [add\|forget\|clear]` | 跨会话记忆，`--global` 写到全局 |
+| `/worklist [done <id>\|clear]` | 看本会话的在办清单（agent 自己维护）；移除和清空仅管理员 |
 | `/skills [show <名字>]` | agent 按需读取的 skill 索引 |
 | `/knowledge [bind\|sync\|unbind]` | 记忆与 skill 的 git 同步 |
 | `/knowledge lib [add\|sync\|write\|rm]` | 订阅其他知识库（部门共享库等），周会时可写（仅 bot 主人） |
@@ -466,6 +468,27 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 ```
 
 能在某个会话里用 bot 的人都能写这个会话的记忆；全局记忆和知识仓库是管理员权限，普通成员也无法靠猜 id 删掉一条全局记忆。
+
+### 在办清单
+
+每个会话（私聊或群，按 chatId；话题群里所有话题共用一份）有一份 3–8 行的在办清单：这个会话里还在进行的事、谁发起的、做到哪、下一步。清单不空时，bot 每次在这个会话里被唤起（包括建在这个会话里的定时任务）都会在提示里带一个 `<chat_worklist>` 块，所以开了新会话也知道这里在办什么。清单每轮完整发送，不走 `<bridge_knowledge>` 的版本存根。
+
+清单由 agent 自己维护（系统提示词里有约定：开始要跟进的事就加一行，状态变了就更新，交付了就移除）：
+
+```bash
+lark-channel-bridge worklist show [--json]
+lark-channel-bridge worklist add "<事项 — 状态/下一步>" [--owner <发起人>]
+lark-channel-bridge worklist update <id> ["<新内容>"] [--owner <发起人>]
+lark-channel-bridge worklist done <id>
+lark-channel-bridge worklist clear
+```
+
+- 最多 8 条，每条一行、不超过 100 字；已满时再加会被拒，提示先完成或移除一条。
+- 在 bridge 的任务里，会话和 profile 默认取本轮的（`LARK_REQUESTER_CHAT`、`LARK_CHANNEL_PROFILE`）；在本机终端里用要加 `--chat <chatId>`（`--profile` 不写时用当前激活的 profile）。
+- 非主人发起的任务只能读写本会话的清单：访客 guard 只放行不带 `--chat` / `--profile`、不改 `LARK_CHANNEL*` 环境变量的 `lark-channel-bridge worklist`，CLI 也拒绝指向别的会话的参数；跑在 OS 沙箱里的访客任务由工具代理在沙箱外代跑，会话按签名身份固定为本会话。
+- 存在 `~/.lark-channel/profiles/<profile>/worklists/<chatId>.json`，写入加文件锁并原子替换。
+- 飞书里 `/worklist` 所有人可看本会话的清单；`/worklist done <id>`、`/worklist clear` 仅管理员。
+- 会话里的每个人都看得到这份清单，不要写密钥、账号或个人隐私。
 
 ### 存在哪里，怎么同步
 
@@ -837,6 +860,7 @@ bridge 会检查所选目录存在、是目录，并且不是 `/`、Home 根、�
 | `~/.lark-channel/profiles/<profile>/sessions.json` | 会话状态 |
 | `~/.lark-channel/profiles/<profile>/sessions.json.catalog.json` | agent-aware 会话索引 |
 | `~/.lark-channel/profiles/<profile>/knowledge/` | 记忆与 skills（可作为 git 仓库同步） |
+| `~/.lark-channel/profiles/<profile>/worklists/` | 每个会话的在办清单（`<chatId>.json`） |
 | `~/.lark-channel/profiles/<profile>/skill-libraries/` | 共享 skill 库的只读镜像（`/skills lib`） |
 | `~/.lark-channel/profiles/<profile>/knowledge-libraries/` | 订阅的知识库的只读镜像，以及写入窗口期间的工作副本（`/knowledge lib`） |
 | `~/.lark-channel/profiles/<profile>/jobs.json` | 定时任务（`/cron`） |

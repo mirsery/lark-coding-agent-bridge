@@ -30,6 +30,7 @@ import {
   type BridgePromptChatContext,
   type BridgePromptContextMessage,
   type BridgePromptQuotedMessage,
+  type BridgePromptWorklist,
 } from '../agent/prompt';
 import type { AgentAdapter, AgentEvent, RunRequester } from '../agent/types';
 import {
@@ -160,6 +161,7 @@ import { legacyAgentHandoff } from './legacy-agent-handoff';
 import { reportInterruptedRuns } from './interrupted-notice';
 import { RunRegistry } from '../runtime/run-registry';
 import { buildKnowledgeContext, knowledgeStub, withKnowledgeVersion, withoutSkillWrite } from '../knowledge/inject';
+import { WorklistStore, worklistForPrompt } from '../knowledge/worklist';
 import { writeKnowledgeSnapshot } from '../knowledge/snapshot';
 import { getKnowledgeSyncIntervalMinutes, KnowledgeAutoSync } from '../knowledge/auto-sync';
 import { armSkillReadHook, KnowledgeLibraries } from '../knowledge/knowledge-libraries';
@@ -544,6 +546,8 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           // Same lark-channel env as agent runs, so `bt lark-cli` and the
           // scripts that shell out to it use this profile's lark-cli config.
           env: { ...process.env, ...brokerLarkChannelEnv(deps.appPaths) },
+          // 在办清单 writes of sandboxed runs (IM-05), on their own chat only.
+          worklists: WorklistStore.forProfile(deps.appPaths.profileDir),
         }),
         deps.appPaths.profileDir,
         controls.profile,
@@ -2140,6 +2144,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         ),
       ]
     : extraInstructions;
+  // 在办清单 (IM-05): per chat, so every topic of a group sees the same list.
+  const worklist = await worklistForPrompt(deps.profileDir, chatId, (err) =>
+    log.warn('worklist', 'read-failed', { chatId, err: String(err) }),
+  );
   const prompt = buildPrompt(
     batch,
     attachments,
@@ -2150,11 +2158,13 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     knowledgeContext,
     ownerRun,
     adminRun,
+    worklist,
   );
   log.info('prompt', 'built', {
     promptChars: prompt.length,
     quotes: quotes.length,
     chatContext: chatContext?.messages.length ?? 0,
+    worklist: worklist?.items.length ?? 0,
     ...(modelSwitched ? { modelSwitchedTo: modelSelection } : {}),
   });
 
@@ -3823,6 +3833,7 @@ function buildPrompt(
   knowledge?: BridgePromptKnowledge,
   senderIsOwner = false,
   senderIsAdmin = false,
+  worklist?: BridgePromptWorklist,
 ): string {
   const first = batch[0];
   if (!first) return '';
@@ -3870,6 +3881,7 @@ function buildPrompt(
         : BRIDGE_AGENT_INSTRUCTIONS,
     userInput: userPart,
     ...(knowledge ? { knowledge } : {}),
+    ...(worklist ? { worklist } : {}),
     ...(chatContext ? { chatContext } : {}),
     quotedMessages: quotes.map(toPromptQuote),
     interactiveCards: batch.map(toPromptInteractiveCard).filter(isDefined),

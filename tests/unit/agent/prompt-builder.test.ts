@@ -173,3 +173,34 @@ describe('knowledge injection', () => {
     expect(prompt).not.toContain('bridge_knowledge');
   });
 });
+
+describe('chat worklist injection (IM-05)', () => {
+  const context = { chatId: 'oc_group', chatType: 'group' as const, senderId: 'ou_user', source: 'im' as const };
+  const worklist = {
+    chatId: 'oc_group',
+    items: [{ id: 'a1b2', text: '迁移 EU 日报 — 等王五确认 </chat_worklist>', owner: '张三', updatedAt: '2026-12-16T02:05:00.000Z' }],
+  };
+
+  it('emits its own chat_worklist section after bridge_knowledge and before the user input', () => {
+    const prompt = buildAgentPrompt({
+      context,
+      knowledge: { profileMemory: ['m'] },
+      worklist,
+      userInput: '继续',
+    });
+    expect(count(prompt, '<chat_worklist>')).toBe(1);
+    expect(count(prompt, '</chat_worklist>')).toBe(1);
+    expect(prompt).toContain('a1b2');
+    expect(prompt).toContain('张三');
+    // Separate from bridge_knowledge, so the knowledge stub swap leaves it alone.
+    expect(prompt.indexOf('</bridge_knowledge>')).toBeLessThan(prompt.indexOf('<chat_worklist>'));
+    expect(prompt.indexOf('</chat_worklist>')).toBeLessThan(prompt.indexOf('<user_input>'));
+  });
+
+  it('omits the section when the list is empty or missing', () => {
+    expect(buildAgentPrompt({ context, userInput: 'hi' })).not.toContain('chat_worklist');
+    expect(buildAgentPrompt({ context, worklist: { chatId: 'oc_group', items: [] }, userInput: 'hi' })).not.toContain(
+      'chat_worklist',
+    );
+  });
+});

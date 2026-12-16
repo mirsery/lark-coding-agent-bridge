@@ -321,6 +321,7 @@ export function helpCard(agentName = 'Agent'): object {
         ]),
         helpSection('violet-50', '🧠 记忆与 skills', [
           '`/memory [add|forget|clear]` — 跨会话记忆，`--global` 写到全局',
+          '`/worklist` — 本会话的在办清单（agent 自己维护、每轮都读）；`done <id>` / `clear` 仅管理员',
           '`/skills [show <名字>]` — skill 索引，agent 按需读取正文',
           '`/skills lib [add|sync|update|rm]` — 共享 skill 库（git 仓库，管理员；`--external` 加第三方库）',
           '`/knowledge [bind|sync]` — 记忆与 skill 的 git 同步，绑定后定时自动同步',

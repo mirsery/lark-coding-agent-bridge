@@ -71,3 +71,12 @@ describe('prefixBridgeSystemPrompt', () => {
     expect(prompt.endsWith('hello world')).toBe(true);
   });
 });
+
+describe('bridge system prompt: chat worklist (IM-05)', () => {
+  it('tells the agent to read and keep the chat worklist', () => {
+    expect(BRIDGE_SYSTEM_PROMPT).toContain('## chat_worklist（在办清单）');
+    expect(BRIDGE_SYSTEM_PROMPT).toContain('lark-channel-bridge worklist add');
+    expect(BRIDGE_SYSTEM_PROMPT).toContain('lark-channel-bridge worklist done');
+    expect(BRIDGE_SYSTEM_PROMPT).toContain('/worklist');
+  });
+});

@@ -523,9 +523,39 @@ function parseShell(cmd) {
   return out;
 }
 
+// The one bridge command a guest run may use: `lark-channel-bridge worklist …`
+// keeps the 在办清单 of the chat the run serves (IM-05). The CLI takes that
+// chat from LARK_REQUESTER_CHAT (which IDENTITY_TAMPER protects) and refuses
+// another one for a non-owner run; here `--chat` / `--profile` and any
+// LARK_CHANNEL* assignment are refused outright.
+const WORKLIST_TARGET = /^--(?:chat|profile)(?:=|$)/;
+
+/**
+ * Is every bridge-control part of the command a plain `lark-channel-bridge
+ * worklist …`? `ok` when so, `target` when one names another chat or profile.
+ */
+function worklistOnly(full) {
+  if (/\bLARK_CHANNEL\w*\s*\+?=/.test(full)) return 'no';
+  const segments = parseShell(full);
+  if (!segments) return 'no';
+  const control = segments.filter((seg) => CONTROL.test(seg.text));
+  if (control.length === 0) return 'no';
+  let verdict = 'ok';
+  for (const seg of control) {
+    const args = seg.args ?? [];
+    if (args[0] !== 'lark-channel-bridge' || args[1] !== 'worklist') return 'no';
+    if (args.some((a) => WORKLIST_TARGET.test(a))) verdict = 'target';
+  }
+  return verdict;
+}
+
 function decideBash(command, cfg, cwd) {
   const full = normalize(String(command ?? ''), cfg.home);
-  if (CONTROL.test(full)) return '这条命令会控制 bridge 进程（启停、重启或 launchd）';
+  if (CONTROL.test(full)) {
+    const worklist = worklistOnly(full);
+    if (worklist === 'target') return '在办清单只能改本会话的：lark-channel-bridge worklist 不要加 --chat / --profile';
+    if (worklist !== 'ok') return '这条命令会控制 bridge 进程（启停、重启或 launchd）';
+  }
   for (const re of cfg.deniedCommands ?? []) {
     if (new RegExp(re).test(full)) return '这条命令属于仅限主人的操作';
   }

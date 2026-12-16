@@ -9,6 +9,7 @@ import type { FakeAgentEvents, FakeBackgroundTurn, FakePause } from '../../helpe
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema.js';
 import { createRootConfig, saveRootConfig } from '../../../src/config/profile-store.js';
 import { log } from '../../../src/core/logger.js';
+import { WorklistStore } from '../../../src/knowledge/worklist.js';
 import { SessionStore } from '../../../src/session/store.js';
 import { WorkspaceStore } from '../../../src/workspace/store.js';
 import { FakeAgentAdapter } from '../../helpers/fake-agent.js';
@@ -366,6 +367,25 @@ describe('markdown stream startup failures', () => {
     await h.channel.handlers.message?.(message('om_user', 'please deploy'));
     await waitFor(() => h.agent.runOptions.length === 1);
     expect(h.agent.runOptions[0]?.approvals).toBeUndefined();
+  });
+
+  it("puts the chat's 在办清单 in the prompt, and nothing when it is empty (IM-05)", async () => {
+    const h = await createHarness({
+      events: [[{ type: 'done', terminationReason: 'normal' }], [{ type: 'done', terminationReason: 'normal' }]],
+    });
+    await startTestBridge(h, testAppPaths(h.tmp));
+    await h.channel.handlers.message?.(message('om_wl_empty', '在吗'));
+    await waitFor(() => h.agent.runOptions.length === 1);
+    expect(h.agent.runOptions[0]!.prompt).not.toContain('<chat_worklist>');
+
+    await WorklistStore.forProfile(h.tmp.profile).add('oc_dm', { text: '迁移 EU 日报 — 等王五确认', owner: '张三' });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await h.channel.handlers.message?.(message('om_wl_item', '进展如何'));
+    await waitFor(() => h.agent.runOptions.length === 2);
+    const prompt = h.agent.runOptions[1]!.prompt;
+    expect(prompt).toContain('<chat_worklist>');
+    expect(prompt).toContain('迁移 EU 日报 — 等王五确认');
+    expect(prompt.indexOf('</chat_worklist>')).toBeLessThan(prompt.indexOf('<user_input>'));
   });
 
   it('marks an administrator without removing the owner guard', async () => {

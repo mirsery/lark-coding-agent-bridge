@@ -7,6 +7,8 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { BrokerTool } from '../config/profile-schema';
 import { log } from '../core/logger';
+import { WorklistError, type WorklistStore } from '../knowledge/worklist';
+import { parseWorklistArgs, runWorklistArgs } from '../knowledge/worklist-command';
 import type { AuditLog } from './audit-log';
 
 /**
@@ -53,6 +55,8 @@ export interface BrokerResponse {
   tools?: string[];
 }
 
+/** The bridge's own CLI; a sandboxed run reaches only its `worklist` through the broker. */
+const BRIDGE_CLI = 'lark-channel-bridge';
 const INTERPRETERS = new Set(['python3', 'python', 'bash', 'sh', 'zsh', 'node']);
 const OUTPUT_CAP = 32 * 1024 * 1024;
 const MASK = '******';
@@ -71,6 +75,12 @@ export class ToolBroker {
   private readonly audit: AuditLog | undefined;
   private readonly home: string;
   private readonly env: NodeJS.ProcessEnv;
+  /**
+   * The profile's 在办清单 (IM-05). A sandboxed run cannot write the profile
+   * directory, so `lark-channel-bridge worklist …` comes here and is run in
+   * process, always on the caller's own chat.
+   */
+  readonly worklists: WorklistStore | undefined;
 
   constructor(opts: {
     tools: () => readonly BrokerTool[];
@@ -78,12 +88,14 @@ export class ToolBroker {
     home?: string;
     env?: NodeJS.ProcessEnv;
     key?: Buffer;
+    worklists?: WorklistStore;
   }) {
     this.key = opts.key ?? randomBytes(32);
     this.tools = opts.tools;
     this.audit = opts.audit;
     this.home = opts.home ?? homedir();
     this.env = opts.env ?? process.env;
+    this.worklists = opts.worklists;
   }
 
   private readonly fences = new Map<string, PathFence>();
@@ -140,8 +152,14 @@ export class ToolBroker {
     if (!isCaller(caller) || typeof req.token !== 'string' || !this.verify(req.token, caller)) {
       return { exitCode: 126, error: '工具代理拒绝：调用凭证无效' };
     }
-    if (req.list) return { exitCode: 0, tools: this.available(caller).map((t) => t.name) };
+    if (req.list) {
+      const tools = this.available(caller).map((t) => t.name);
+      return { exitCode: 0, tools: this.worklists ? [...tools, `${BRIDGE_CLI} worklist`] : tools };
+    }
     const argv = Array.isArray(req.argv) ? req.argv.map(String) : [];
+    if (this.worklists && (argv[0] === BRIDGE_CLI || argv[0] === 'worklist')) {
+      return this.worklist(caller, argv, this.worklists);
+    }
     const cwd = typeof req.cwd === 'string' && isAbsolute(req.cwd) && existsSync(req.cwd) ? req.cwd : this.home;
     const resolved = this.resolve(argv, cwd);
     if ('error' in resolved) {
@@ -180,6 +198,36 @@ export class ToolBroker {
     const stderr = mask(result.stderr, secrets);
     this.record(caller, argv, { exitCode: result.exitCode, ms: Date.now() - started, brokerTool: tool.name });
     return { exitCode: result.exitCode, stdout: stdout.toString('base64'), stderr: stderr.toString('base64') };
+  }
+
+  /**
+   * `lark-channel-bridge worklist …` for a sandboxed run: only on the chat
+   * the signed caller belongs to, whatever the arguments say.
+   */
+  private async worklist(caller: BrokerCaller, argv: string[], store: WorklistStore): Promise<BrokerResponse> {
+    const refuse = (error: string): BrokerResponse => {
+      this.record(caller, argv, { blocked: error });
+      return { exitCode: 126, error };
+    };
+    const rest = argv[0] === 'worklist' ? argv.slice(1) : argv.slice(2);
+    if (argv[0] === BRIDGE_CLI && argv[1] !== 'worklist') {
+      return refuse(`工具代理只代跑 ${BRIDGE_CLI} worklist，其他 bridge 命令仅限主人`);
+    }
+    if (!caller.chatId) return refuse('这一轮没有所属会话，不能读写在办清单');
+    const started = Date.now();
+    try {
+      const args = parseWorklistArgs(rest);
+      if ((args.chat !== undefined && args.chat !== caller.chatId) || args.profile !== undefined) {
+        return refuse('沙箱任务只能读写本会话的在办清单，不要加 --chat / --profile');
+      }
+      const out = await runWorklistArgs(store, caller.chatId, args);
+      this.record(caller, argv, { exitCode: 0, ms: Date.now() - started, brokerTool: 'worklist' });
+      return { exitCode: 0, stdout: Buffer.from(`${out}\n`).toString('base64') };
+    } catch (err) {
+      if (!(err instanceof WorklistError)) throw err;
+      this.record(caller, argv, { exitCode: 1, ms: Date.now() - started, brokerTool: 'worklist' });
+      return { exitCode: 1, stderr: Buffer.from(`${err.message}\n`).toString('base64') };
+    }
   }
 
   private run(
@@ -452,6 +500,11 @@ export class ToolBrokerServer {
     writeFileSync(join(this.binDir, 'bt'), sh(''), { mode: 0o755 });
     for (const tool of this.broker.available({ role: 'admin', scopeId: '' })) {
       writeFileSync(join(this.binDir, tool.name), sh(`${shellQuote(tool.name)} `), { mode: 0o755 });
+    }
+    // `lark-channel-bridge worklist …` reads the same in a sandboxed run: the
+    // shim on the sandbox PATH hands it to the broker.
+    if (this.broker.worklists) {
+      writeFileSync(join(this.binDir, BRIDGE_CLI), sh(`${BRIDGE_CLI} `), { mode: 0o755 });
     }
   }
 

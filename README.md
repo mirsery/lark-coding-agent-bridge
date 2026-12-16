@@ -347,6 +347,7 @@ lark-channel-bridge run [--profile <name>] [--agent claude|codex|agy] [--workspa
 lark-channel-bridge migrate [--profile <name>] [--agent claude|codex|agy]
 lark-channel-bridge ps
 lark-channel-bridge kill <id|#>
+lark-channel-bridge worklist show|add|update|done|clear   # per-chat in-progress list, see below
 lark-channel-bridge --help
 ```
 
@@ -391,6 +392,7 @@ If a profile was created with the wrong agent kind, stop or unregister any match
 | `/timeout [N\|off\|default]` | Set or clear the current session idle watchdog |
 | `/effort [level\|default]` | Run the current conversation at another reasoning effort (admins); cleared when `/new` or smart sessions start a fresh one. **Auto effort**: the agent may end an answer with a hidden `[[EFFORT: xhigh]]` line to run the conversation's next turn at that level (one turn only; no marker means back to the default). Not applied while `/effort` pins the conversation; `preferences.autoEffort: false` turns it off. **Stage models**: `preferences.stages` names stages (e.g. `{"plan": {"model": "fable[1m]", "effort": "high", "fallbackModels": ["opus[1m]"]}}`); a turn named into one by a button's `bridge_stage`, a kickoff's `stage`, a `preferences.stageCommands` command (e.g. `{"/jira-dev": "plan"}`) or a hidden `[[STAGE: name]]` line runs on that stage's model and effort, one turn only. `/effort` still wins over the stage effort; while background work runs the previous stage is kept; models the agent cannot run are ignored |
 | `/memory [add\|forget\|clear]` | Cross-session memory; `--global` writes profile-wide |
+| `/worklist [done <id>\|clear]` | Show this chat's in-progress list (kept by the agent); removing and clearing are admin-only |
 | `/skills [show <name>]` | The skill index the agent reads on demand |
 | `/knowledge [bind\|sync\|unbind]` | Git sync for memory and skills |
 | `/knowledge lib [add\|sync\|write\|rm]` | Subscribe to other knowledge repositories; writable only in a write window (owner only) |
@@ -441,6 +443,27 @@ Every run injects a `<bridge_knowledge>` block containing:
 ```
 
 Anyone allowed to use the bot in a chat can write that chat's notes; profile-wide memory and the knowledge repository are admin-only, and a member cannot delete a global note by guessing its id.
+
+### In-progress list (在办清单)
+
+Each chat (a DM or a group, keyed by chatId; every topic of a topic group shares one) has a short in-progress list of 3–8 lines: what is under way there, who asked, where it stands, what comes next. When the list is not empty, every run in that chat (including scheduled jobs created there) gets a `<chat_worklist>` block, so even a fresh session knows what is going on. The block is sent in full every turn and never folded into the versioned `<bridge_knowledge>` stub.
+
+The agent keeps the list itself (the system prompt says when: add a line when a follow-up task starts, update it when the status changes, remove it once delivered):
+
+```bash
+lark-channel-bridge worklist show [--json]
+lark-channel-bridge worklist add "<task — status / next step>" [--owner <who asked>]
+lark-channel-bridge worklist update <id> ["<new text>"] [--owner <who asked>]
+lark-channel-bridge worklist done <id>
+lark-channel-bridge worklist clear
+```
+
+- At most 8 lines of up to 100 characters; adding a ninth is refused with a hint to finish or remove one first.
+- Inside a bridge run the chat and profile default to the run's (`LARK_REQUESTER_CHAT`, `LARK_CHANNEL_PROFILE`); from a terminal pass `--chat <chatId>` (`--profile` defaults to the active profile).
+- A run the owner didn't start may only read and write its own chat's list: the guest guard lets through `lark-channel-bridge worklist` only without `--chat` / `--profile` and without assigning `LARK_CHANNEL*` variables, and the CLI refuses another chat too; a guest run in the OS sandbox has the tool broker run it outside the sandbox, pinned to the chat of its signed caller.
+- Stored in `~/.lark-channel/profiles/<profile>/worklists/<chatId>.json`, written under a file lock with an atomic rename.
+- In Feishu, `/worklist` shows the chat's list to anyone; `/worklist done <id>` and `/worklist clear` are admin-only.
+- Everyone in the chat can read the list, so keep secrets, accounts and personal data out of it.
 
 ### Where it lives, and syncing it
 
@@ -781,6 +804,7 @@ The legacy `sandbox` field is still readable for old configs. After the bridge s
 | `~/.lark-channel/profiles/<profile>/sessions.json` | Session state |
 | `~/.lark-channel/profiles/<profile>/sessions.json.catalog.json` | Agent-aware session catalog |
 | `~/.lark-channel/profiles/<profile>/knowledge/` | Memory and skills (optionally a git repo) |
+| `~/.lark-channel/profiles/<profile>/worklists/` | Each chat's in-progress list (`<chatId>.json`) |
 | `~/.lark-channel/profiles/<profile>/skill-libraries/` | Read-only mirrors of shared skill libraries (`/skills lib`) |
 | `~/.lark-channel/profiles/<profile>/knowledge-libraries/` | Read-only mirrors of subscribed knowledge libraries, and work clones while a write window is open (`/knowledge lib`) |
 | `~/.lark-channel/profiles/<profile>/jobs.json` | Scheduled jobs (`/cron`) |

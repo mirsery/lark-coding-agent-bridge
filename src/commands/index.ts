@@ -52,6 +52,7 @@ import {
 } from '../knowledge/libraries';
 import { topicGroupScope } from '../knowledge/inject';
 import type { KnowledgeStore, MemoryScope } from '../knowledge/store';
+import { WorklistError, WorklistStore, formatWorklistLine, WORKLIST_MAX_ITEMS } from '../knowledge/worklist';
 import {
   DEFAULT_WINDOW_MINUTES,
   MAX_WINDOW_MINUTES,
@@ -358,6 +359,8 @@ const handlers: Record<string, Handler> = {
   '/worktree': handleWorktree,
   '/pr': handlePr,
   '/memory': handleMemory,
+  // Anyone in the chat may look at its 在办清单; changing it is checked inside.
+  '/worklist': handleWorklist,
   '/skills': handleSkills,
   '/knowledge': handleKnowledge,
   '/cron': handleCron,
@@ -2404,6 +2407,77 @@ async function handleMemory(args: string, ctx: CommandContext): Promise<void> {
           '`/memory clear [--group|--global]` — 清空一个范围',
         ].join('\n'),
       );
+  }
+}
+
+/**
+ * `/worklist` (IM-05): the chat's 在办清单, which the agent keeps. Everyone in
+ * the chat can see it — it is injected into every run there — while removing
+ * lines is for administrators; the agent maintains it through its CLI.
+ */
+async function handleWorklist(args: string, ctx: CommandContext): Promise<void> {
+  const store = WorklistStore.forProfile(commandProfilePaths(ctx).profileDir);
+  const chatId = ctx.msg.chatId;
+  const [sub = '', id = ''] = args.trim().split(/\s+/);
+  const isAdmin = () => canRunAdminCommand(ctx.controls.profileConfig, ctx.controls, ctx.msg.senderId).ok;
+  try {
+    switch (sub) {
+      case '':
+      case 'list':
+      case 'show': {
+        const items = await store.list(chatId);
+        await reply(
+          ctx,
+          items.length === 0
+            ? '📋 本会话的在办清单是空的。agent 开始需要跟进的事时会自己记上。'
+            : [
+                `📋 **本会话在办**（${items.length}/${WORKLIST_MAX_ITEMS}）`,
+                '',
+                ...items.map((item) => `- ${formatWorklistLine(item)}`),
+              ].join('\n'),
+        );
+        return;
+      }
+      case 'done':
+      case 'rm': {
+        if (!isAdmin()) {
+          await reply(ctx, '❌ 移除在办事项仅管理员可用；可以直接告诉 agent 这件事已经完成。');
+          return;
+        }
+        if (!id) {
+          await reply(ctx, '用法：`/worklist done <id>`（id 在 `/worklist` 列表里）');
+          return;
+        }
+        const item = await store.done(chatId, id);
+        log.info('worklist', 'removed', { chatId, id: item.id, by: ctx.msg.senderId.slice(-6) });
+        await reply(ctx, `🗑 已移除：${item.text}`);
+        return;
+      }
+      case 'clear': {
+        if (!isAdmin()) {
+          await reply(ctx, '❌ 清空在办清单仅管理员可用。');
+          return;
+        }
+        const n = await store.clear(chatId);
+        log.info('worklist', 'cleared', { chatId, count: n, by: ctx.msg.senderId.slice(-6) });
+        await reply(ctx, n > 0 ? `🗑 已清空本会话的在办清单（${n} 条）。` : '本会话的在办清单本来就是空的。');
+        return;
+      }
+      default:
+        await reply(
+          ctx,
+          [
+            '**在办清单**',
+            '',
+            '`/worklist` — 看本会话正在进行的事（agent 自己维护，每轮都会读）',
+            '`/worklist done <id>` — 移除一条（管理员）',
+            '`/worklist clear` — 清空（管理员）',
+          ].join('\n'),
+        );
+    }
+  } catch (err) {
+    if (!(err instanceof WorklistError)) throw err;
+    await reply(ctx, `❌ ${err.message}`);
   }
 }
 

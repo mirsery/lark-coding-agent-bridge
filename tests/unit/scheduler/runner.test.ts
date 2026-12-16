@@ -340,5 +340,27 @@ describe('scheduled runs and knowledge', () => {
     await runScheduledJob(makeDeps(), job());
     const prompt = mocks.startRunFlow.mock.calls[0]?.[0]?.prompt as string;
     expect(prompt).not.toContain('bridge_knowledge');
+    expect(prompt).not.toContain('chat_worklist');
+  });
+
+  it("carries the job chat's 在办清单 (IM-05)", async () => {
+    mocks.startRunFlow.mockResolvedValue(flowEmitting(answer));
+    const { mkdtemp } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { WorklistStore } = await import('../../../src/knowledge/worklist');
+
+    const profileDir = await mkdtemp(join(tmpdir(), 'lcb-cron-worklist-'));
+    await WorklistStore.forProfile(profileDir).add('oc_chat', { text: '日报迁移 — 等确认窗口' });
+    await WorklistStore.forProfile(profileDir).add('oc_other', { text: '别的群的事' });
+    const deps = makeDeps();
+    (deps as { profileDir?: string }).profileDir = profileDir;
+
+    await runScheduledJob(deps, job());
+    const prompt = mocks.startRunFlow.mock.calls[0]?.[0]?.prompt as string;
+    expect(prompt).toContain('<chat_worklist>');
+    expect(prompt).toContain('日报迁移 — 等确认窗口');
+    expect(prompt).not.toContain('别的群的事');
+    expect(prompt.indexOf('</chat_worklist>')).toBeLessThan(prompt.indexOf('看一下昨天的日志'));
   });
 });
