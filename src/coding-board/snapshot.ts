@@ -35,7 +35,7 @@ export interface BoardSession {
 }
 export interface BoardWorktree {
   path: string; name: string; repo: string; branch?: string;
-  dirty?: number; lastCommitAt?: number; phase: Phase;
+  dirty?: number; dirtyAt?: number; lastCommitAt?: number; phase: Phase;
   jobs: BoardJob[]; pr?: RepoPr; sessions: BoardSession[]; activityAt?: number;
 }
 export interface CodingBoardTask {
@@ -67,14 +67,22 @@ export function jobState(job: BuildJob, queue: { running?: string; waiting: Map<
   return queue.running === job.cwd ? 'running' : 'waiting';
 }
 
-/** One worktree's phase from observed facts only; a merged PR is not "done" while a build still runs. */
-export function worktreePhase(w: Pick<BoardWorktree, 'jobs' | 'pr' | 'sessions' | 'dirty'>): Phase {
+/**
+ * One worktree's phase from observed facts only; a merged PR is not "done" while a build still runs.
+ * After a merge or close, uncommitted files count as follow-up work only when touched after it:
+ * older ones are leftovers (often the same edit pushed from another checkout).
+ */
+export function worktreePhase(w: Pick<BoardWorktree, 'jobs' | 'pr' | 'sessions' | 'dirty' | 'dirtyAt'>): Phase {
   const latest = w.jobs.at(-1);
   if (w.jobs.some(j => j.state === 'running')) return '构建中';
   if (w.jobs.some(j => j.state === 'waiting')) return '构建排队';
-  const busy = w.sessions.some(s => s.running) || (w.dirty ?? 0) > 0;
-  if (w.pr?.state === 'merged') return busy ? '编码中' : '已合并';
-  if (w.pr?.state === 'closed') return busy ? '编码中' : '已关闭';
+  const running = w.sessions.some(s => s.running);
+  const busy = running || (w.dirty ?? 0) > 0;
+  if (w.pr?.state === 'merged' || w.pr?.state === 'closed') {
+    const leftover = w.dirtyAt !== undefined && w.pr.closedAt !== undefined && w.dirtyAt <= w.pr.closedAt;
+    if (running || (busy && !leftover)) return '编码中';
+    return w.pr.state === 'merged' ? '已合并' : '已关闭';
+  }
   if (latest && (latest.state === 'failed' || latest.state === 'interrupted') && (!w.pr || latest.startedAt >= (w.pr.updatedAt ?? 0))) return '门禁失败';
   if (w.pr?.state === 'open') {
     if ((w.pr.checks?.failed ?? 0) > 0) return 'CI 失败';
@@ -170,7 +178,7 @@ export function createCodingBoardReader(opts: CodingBoardReaderOptions = {}) {
         for (const j of own) { const s = j.session ? scopes.get(j.session) : undefined; if (s) sessionKeys.set(s.scope, session(s.profile, s.scope)); }
         const worktree: BoardWorktree = {
           path: wt.path, name: basename(wt.path), repo: repoName, ...(branch ? { branch } : {}),
-          ...(state ? { dirty: state.dirty } : {}), ...(state?.lastCommitAt ? { lastCommitAt: state.lastCommitAt } : {}),
+          ...(state ? { dirty: state.dirty } : {}), ...(state?.dirtyAt !== undefined ? { dirtyAt: state.dirtyAt } : {}), ...(state?.lastCommitAt ? { lastCommitAt: state.lastCommitAt } : {}),
           jobs: boardJobs, ...(pr ? { pr } : {}), sessions: [...sessionKeys.values()], phase: '闲置',
         };
         const forcedTask = forced.get(wt.path);

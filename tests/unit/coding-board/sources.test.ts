@@ -85,4 +85,21 @@ describe('readWorktreeState stale index', () => {
     writeFileSync(join(dir, 'a.txt'), '3'); g('add', '.');
     expect((await readWorktreeState(dir))?.dirty).toBe(1);
   });
+
+  it('reports when the newest uncommitted change was last touched', async () => {
+    const { mkdtempSync, writeFileSync, utimesSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { execFileSync } = await import('node:child_process');
+    const { join } = await import('node:path');
+    const { readWorktreeState } = await import('../../../src/coding-board/sources');
+    const dir = mkdtempSync(join(tmpdir(), 'cb-dirty-at-'));
+    const g = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: dir });
+    g('init', '-q', '-b', 'main');
+    writeFileSync(join(dir, 'a.txt'), '1'); writeFileSync(join(dir, 'b c.txt'), '1'); g('add', '.'); g('commit', '-qm', 'one');
+    expect((await readWorktreeState(dir))?.dirtyAt).toBeUndefined();
+    writeFileSync(join(dir, 'a.txt'), '2'); utimesSync(join(dir, 'a.txt'), 1_000, 1_000);
+    writeFileSync(join(dir, 'b c.txt'), '2'); utimesSync(join(dir, 'b c.txt'), 2_000, 2_000);
+    writeFileSync(join(dir, 'new.txt'), 'x'); utimesSync(join(dir, 'new.txt'), 1_500, 1_500);
+    expect(await readWorktreeState(dir)).toMatchObject({ dirty: 3, dirtyAt: 2_000_000 });
+  });
 });

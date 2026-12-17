@@ -80,9 +80,20 @@ export async function readRepo(path: string): Promise<RepoInfo> {
   };
 }
 
-export interface WorktreeState { dirty: number; head?: string; branch?: string; lastCommitAt?: number }
+/** `dirtyAt`: newest modification time among the uncommitted files that still exist (ms). */
+export interface WorktreeState { dirty: number; head?: string; branch?: string; lastCommitAt?: number; dirtyAt?: number }
 
-/** Two cheap git calls: porcelain status and the HEAD commit time. */
+/** Newest mtime of the paths `git status` lists as changed; deleted paths have none. */
+async function newestChange(path: string): Promise<number | undefined> {
+  const res = await git(path, ['status', '--porcelain=v1', '-z', '--untracked-files=normal', '--no-renames']);
+  if (!res.ok) return undefined;
+  const files = res.stdout.split('\0').filter(e => e.length > 3).map(e => e.slice(3));
+  const times = await Promise.all(files.map(f => stat(join(path, f)).then(s => s.mtimeMs, () => undefined)));
+  const known = times.filter((t): t is number => typeof t === 'number');
+  return known.length ? Math.max(...known) : undefined;
+}
+
+/** Two cheap git calls: porcelain status and the HEAD commit time; dirty worktrees also stat their changed files. */
 export async function readWorktreeState(path: string): Promise<WorktreeState | undefined> {
   const [status, log] = await Promise.all([
     git(path, ['status', '--porcelain=v2', '--branch', '--untracked-files=normal', '--no-renames']),
@@ -93,8 +104,10 @@ export async function readWorktreeState(path: string): Promise<WorktreeState | u
   const ts = Number(log.ok ? log.stdout.trim() : NaN);
   const { staged, unstaged, untracked, conflicted } = parsed.dirty;
   const stale = staged > 0 && unstaged + untracked + conflicted === 0 && await indexAlreadyCommitted(path);
+  const dirty = stale ? 0 : staged + unstaged + untracked + conflicted;
+  const dirtyAt = dirty > 0 ? await newestChange(path) : undefined;
   return {
-    dirty: stale ? 0 : staged + unstaged + untracked + conflicted,
+    dirty, ...(dirtyAt !== undefined ? { dirtyAt } : {}),
     ...(parsed.head ? { head: parsed.head } : {}),
     ...(parsed.branch ? { branch: parsed.branch } : {}),
     ...(Number.isFinite(ts) && ts > 0 ? { lastCommitAt: ts * 1000 } : {}),
@@ -124,6 +137,8 @@ export interface RepoPr {
   url?: string;
   review?: string;
   updatedAt?: number;
+  /** When the PR was merged or closed (ms). */
+  closedAt?: number;
   checks?: { passed: number; failed: number; pending: number; skipped: number };
 }
 
@@ -131,18 +146,20 @@ export interface RepoPr {
 export async function listRepoPrs(slug: string): Promise<RepoPr[]> {
   if (!/^[\w.-]+\/[\w.-]+$/.test(slug)) return [];
   const result = await runCapture('gh', homedir(), ['pr', 'list', '--repo', slug, '--author', '@me', '--state', 'all', '--limit', '60',
-    '--json', 'number,title,headRefName,state,url,reviewDecision,updatedAt,statusCheckRollup'], { timeoutMs: 15_000, maxBytes: 4 * 1024 * 1024 });
+    '--json', 'number,title,headRefName,state,url,reviewDecision,updatedAt,closedAt,statusCheckRollup'], { timeoutMs: 15_000, maxBytes: 4 * 1024 * 1024 });
   if (!result.ok || result.truncated) throw new Error('gh pr list failed');
-  const rows = JSON.parse(result.stdout) as Array<{ number: number; title?: string; headRefName?: string; state?: string; url?: string; reviewDecision?: string; updatedAt?: string; statusCheckRollup?: Array<{ status?: string; conclusion?: string; state?: string }> }>;
+  const rows = JSON.parse(result.stdout) as Array<{ number: number; title?: string; headRefName?: string; state?: string; url?: string; reviewDecision?: string; updatedAt?: string; closedAt?: string | null; statusCheckRollup?: Array<{ status?: string; conclusion?: string; state?: string }> }>;
   return rows.flatMap(r => {
     const state = (r.state ?? '').toLowerCase();
     if (!Number.isSafeInteger(r.number) || !r.headRefName || !['open', 'closed', 'merged'].includes(state)) return [];
     const updated = r.updatedAt ? Date.parse(r.updatedAt) : NaN;
+    const closed = r.closedAt ? Date.parse(r.closedAt) : NaN;
     return [{
       number: r.number, title: r.title ?? '', branch: r.headRefName, state: state as RepoPr['state'],
       ...(r.url?.startsWith('https://github.com/') ? { url: r.url } : {}),
       ...(r.reviewDecision ? { review: r.reviewDecision } : {}),
       ...(Number.isFinite(updated) ? { updatedAt: updated } : {}),
+      ...(Number.isFinite(closed) && state !== 'open' ? { closedAt: closed } : {}),
       ...(r.statusCheckRollup?.length ? { checks: countChecks(r.statusCheckRollup) } : {}),
     }];
   });

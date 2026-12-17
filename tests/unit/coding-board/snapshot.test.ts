@@ -17,6 +17,12 @@ it('derives each phase from observed facts, builds first', () => {
   expect(worktreePhase({ jobs: [job('waiting')], pr: pr({ state: 'merged' }), sessions: [] })).toBe('构建排队');
   expect(worktreePhase({ jobs: [job('passed')], pr: pr({ state: 'merged' }), sessions: [] })).toBe('已合并');
   expect(worktreePhase({ jobs: [], pr: pr({ state: 'merged' }), sessions: [], dirty: 3 })).toBe('编码中');
+  // Leftovers older than the merge are not follow-up work; edits after it are.
+  expect(worktreePhase({ jobs: [], pr: pr({ state: 'merged', closedAt: 50 }), sessions: [], dirty: 1, dirtyAt: 40 })).toBe('已合并');
+  expect(worktreePhase({ jobs: [], pr: pr({ state: 'closed', closedAt: 50 }), sessions: [], dirty: 1, dirtyAt: 40 })).toBe('已关闭');
+  expect(worktreePhase({ jobs: [], pr: pr({ state: 'merged', closedAt: 50 }), sessions: [], dirty: 1, dirtyAt: 60 })).toBe('编码中');
+  expect(worktreePhase({ jobs: [], pr: pr({ state: 'merged', closedAt: 50 }), sessions: [], dirty: 1 })).toBe('编码中');
+  expect(worktreePhase({ jobs: [], pr: pr({ state: 'merged', closedAt: 50 }), sessions: [{ profile: 'p', scope: 's', chatId: 's', running: true }], dirty: 1, dirtyAt: 40 })).toBe('编码中');
   expect(worktreePhase({ jobs: [job('failed', 10)], pr: pr({ updatedAt: 5 }), sessions: [] })).toBe('门禁失败');
   expect(worktreePhase({ jobs: [job('failed', 1)], pr: pr({ updatedAt: 5, checks: { passed: 1, failed: 1, pending: 0, skipped: 0 } }), sessions: [] })).toBe('CI 失败');
   expect(worktreePhase({ jobs: [], pr: pr({ checks: { passed: 1, failed: 0, pending: 2, skipped: 0 } }), sessions: [] })).toBe('CI 中');
