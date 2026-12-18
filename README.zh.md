@@ -1049,6 +1049,25 @@ skill 在注入的列表里给谁看，由 `SKILL.md` frontmatter 的 `access: o
 
 列表过滤只是不提示，真正的拦截在脚本（看 `LARK_REQUESTER_ROLE`）和工具代理（`adminOnly`）里。
 
+#### 按群开放 skill（`access.chatGrants`）
+
+某个 skill 只想在一个群里对所有人开放（比如管理员 skill 交给某个协作群直接用），按 chat_id 配：
+
+```json
+"access": {
+  "chatGrants": {
+    "oc_xxxxxxxx": {
+      "skills": ["ems-firmware-kb"],
+      "readOnlyRoots": ["~/.brain/firmware", "~/.local/share/firmware-kb"]
+    }
+  }
+}
+```
+
+- `skills`：在这个群里，这些 skill 不论 `access:` 是哪一级都出现在所有人的 skill 列表里；本轮的 `LARK_REQUESTER_SKILLS` 带上它们（逗号分隔，经工具代理运行时同样带上并签名）。脚本据此放行：角色是 `guest` 但自己的名字在 `LARK_REQUESTER_SKILLS` 里，就按开放处理。别的群不受影响。
+- `readOnlyRoots`：这个群的访客任务另外能读的目录（同 `guestReadOnlyRoots`，只读不写），给 skill 需要查看的缓存、知识库用。
+- 这个变量和其他 `LARK_REQUESTER_*` 一样，访客命令改写会被拦下。
+
 ### 受限群（`access.restrictedChats`）
 
 按 chat_id 指定的群里，**每一次运行（包括主人自己）**都再加一层守卫：只做数据和文档处理，不碰集群、云、各环境的配置和数据，也不扫描、介绍项目代码。

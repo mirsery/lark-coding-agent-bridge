@@ -25,7 +25,7 @@ const script = join(dir, 'q.sh');
 writeFileSync(script, `#!/bin/sh\necho "args:$*"\ngrep password ${cred}\ncat >/dev/null\n`);
 chmodSync(script, 0o755);
 const who = join(dir, 'who.sh');
-writeFileSync(who, '#!/bin/sh\necho "$LARK_REQUESTER_ROLE|$LARK_REQUESTER_ID|$LARK_REQUESTER_CHAT"\n');
+writeFileSync(who, '#!/bin/sh\necho "$LARK_REQUESTER_ROLE|$LARK_REQUESTER_ID|$LARK_REQUESTER_CHAT${LARK_REQUESTER_SKILLS:+|$LARK_REQUESTER_SKILLS}"\n');
 chmodSync(who, 0o755);
 const py = join(dir, 'p.py');
 writeFileSync(py, 'import sys\nprint("py:" + " ".join(sys.argv[1:]))\n');
@@ -89,6 +89,18 @@ describe('ToolBroker', () => {
     const forged = await broker.handle({
       token: broker.tokenFor(asker),
       caller: { ...asker, requesterIds: ['ou_owner'] },
+      argv: ['who'],
+      cwd: dir,
+    });
+    expect(forged.error).toContain('调用凭证无效');
+  });
+
+  it("hands tools the chat's skill grants, signed like the senders (AUTH-03)", async () => {
+    const asker: BrokerCaller = { ...guest, requesterIds: ['ou_guest'], skillGrants: ['ems-firmware-kb'] };
+    expect(text((await call(asker, ['who'])).stdout)).toBe('guest|ou_guest|oc_a|ems-firmware-kb\n');
+    const forged = await broker.handle({
+      token: broker.tokenFor({ ...guest, requesterIds: ['ou_guest'] }),
+      caller: asker,
       argv: ['who'],
       cwd: dir,
     });

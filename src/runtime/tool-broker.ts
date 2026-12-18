@@ -25,6 +25,8 @@ export interface BrokerCaller {
    * `LARK_REQUESTER_ROLE`), and a `--requester` naming anyone else is refused.
    */
   requesterIds?: string[];
+  /** Skills the chat opens to everyone in it (`access.chatGrants`): tools get `LARK_REQUESTER_SKILLS`. */
+  skillGrants?: string[];
 }
 
 /** The paths a sandboxed run may reach: tool arguments are held to the same. */
@@ -250,6 +252,7 @@ export class ToolBroker {
         LARK_REQUESTER_ROLE: caller.role,
         LARK_REQUESTER_ID: (caller.requesterIds ?? []).join(','),
         LARK_REQUESTER_CHAT: caller.chatId ?? '',
+        LARK_REQUESTER_SKILLS: (caller.skillGrants ?? []).join(','),
       };
       const child = spawn(bin, argv, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
       const timer = setTimeout(() => child.kill('SIGKILL'), (tool.timeoutSec ?? 600) * 1000);
@@ -367,7 +370,14 @@ function commandsOf(tool: BrokerTool): string[] {
 }
 
 function callerKey(c: BrokerCaller): string {
-  return JSON.stringify([c.role, c.scopeId, c.chatId ?? null, c.agent ?? null, c.requesterIds ?? null]);
+  return JSON.stringify([
+    c.role,
+    c.scopeId,
+    c.chatId ?? null,
+    c.agent ?? null,
+    c.requesterIds ?? null,
+    c.skillGrants ?? null,
+  ]);
 }
 
 /**
@@ -394,7 +404,8 @@ function isCaller(c: unknown): c is BrokerCaller {
   return (
     (v.role === 'guest' || v.role === 'admin') &&
     typeof v.scopeId === 'string' &&
-    (v.requesterIds === undefined || (Array.isArray(v.requesterIds) && v.requesterIds.every((id) => typeof id === 'string')))
+    (v.requesterIds === undefined || (Array.isArray(v.requesterIds) && v.requesterIds.every((id) => typeof id === 'string'))) &&
+    (v.skillGrants === undefined || (Array.isArray(v.skillGrants) && v.skillGrants.every((s) => typeof s === 'string')))
   );
 }
 

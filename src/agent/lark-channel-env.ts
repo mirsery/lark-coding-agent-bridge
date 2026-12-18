@@ -4,8 +4,9 @@ import type { RunRequester } from './types';
 /**
  * The run's real senders for skill scripts: `LARK_REQUESTER_ROLE`
  * (owner | admin | guest), `LARK_REQUESTER_ID` (comma-separated open_ids),
- * `LARK_REQUESTER_CHAT`. Scripts trust these over `--requester` / `--owner`
- * flags, which the agent fills in itself.
+ * `LARK_REQUESTER_CHAT`, and `LARK_REQUESTER_SKILLS` (comma-separated) when
+ * the chat opens skills to everyone in it. Scripts trust these over
+ * `--requester` / `--owner` flags, which the agent fills in itself.
  */
 export function requesterEnv(requester: RunRequester | undefined): Record<string, string> {
   if (!requester) return {};
@@ -13,6 +14,7 @@ export function requesterEnv(requester: RunRequester | undefined): Record<string
     LARK_REQUESTER_ROLE: requester.role,
     LARK_REQUESTER_ID: requester.ids.join(','),
     LARK_REQUESTER_CHAT: requester.chatId ?? '',
+    ...(requester.skillGrants?.length ? { LARK_REQUESTER_SKILLS: requester.skillGrants.join(',') } : {}),
   };
 }
 

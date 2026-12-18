@@ -1,5 +1,5 @@
 import { agentDescriptor } from '../agent/registry';
-import type { ProfileConfig } from '../config/profile-schema';
+import type { ProfileAccess, ProfileConfig, SkillAccessLevel } from '../config/profile-schema';
 import { getRequireMentionInGroup, type AppConfig } from '../config/schema';
 export { accessPolicyDigest } from './fingerprint';
 
@@ -124,4 +124,29 @@ function allow(reason: AccessDecision['reason']): AccessDecision {
 
 function deny(reason: AccessDecision['reason']): AccessDecision {
   return { ok: false, reason };
+}
+
+type GrantAccess = Pick<ProfileAccess, 'skillAccess' | 'chatGrants'>;
+
+/** The skills `access.chatGrants` opens to everyone in this chat (AUTH-03). */
+export function chatGrantedSkills(access: GrantAccess, chatId: string | undefined): string[] {
+  return chatId ? [...(access.chatGrants?.[chatId]?.skills ?? [])] : [];
+}
+
+/** More read-only roots this chat's guest runs get (`access.chatGrants`). */
+export function chatGrantedReadOnlyRoots(access: GrantAccess, chatId: string | undefined): string[] {
+  return chatId ? [...(access.chatGrants?.[chatId]?.readOnlyRoots ?? [])] : [];
+}
+
+/**
+ * The skill level overrides of a run in this chat: `access.skillAccess`, with
+ * the chat's granted skills lowered to `guest`. Undefined when there are none.
+ */
+export function chatSkillAccess(
+  access: GrantAccess,
+  chatId: string | undefined,
+): Record<string, SkillAccessLevel> | undefined {
+  const granted = chatGrantedSkills(access, chatId);
+  if (granted.length === 0) return access.skillAccess;
+  return { ...access.skillAccess, ...Object.fromEntries(granted.map((name) => [name, 'guest' as const])) };
 }

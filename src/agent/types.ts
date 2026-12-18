@@ -12,6 +12,8 @@ export interface RunRequester {
   /** The senders' open_ids, deduplicated, in message order. */
   ids: readonly string[];
   chatId?: string;
+  /** Skills `access.chatGrants` opens in this chat; scripts read them as `LARK_REQUESTER_SKILLS`. */
+  skillGrants?: readonly string[];
 }
 
 export type AgentEvent =

@@ -93,6 +93,19 @@ export interface ProfileAccess {
    * is at least its level. Omitted when empty.
    */
   skillAccess?: Record<string, SkillAccessLevel>;
+  /**
+   * What one chat opens to everyone in it, keyed by chat_id (AUTH-03):
+   * `skills` show in that chat's skill index whatever their level and reach
+   * skill scripts as `LARK_REQUESTER_SKILLS`; `readOnlyRoots` are read like
+   * `guestReadOnlyRoots` there. Omitted when empty.
+   */
+  chatGrants?: Record<string, ChatGrant>;
+}
+
+/** One chat's entry in `access.chatGrants`. */
+export interface ChatGrant {
+  skills?: string[];
+  readOnlyRoots?: string[];
 }
 
 /** Who a skill is for: the bot owner, admins (the owner included), or anyone. */
@@ -700,6 +713,7 @@ function normalizeAccess(
   const restrictedChats = normalizeRestrictedChats(access?.restrictedChats);
   const guestSandbox = normalizeGuestSandbox(access?.guestSandbox);
   const skillAccess = normalizeSkillAccess(access?.skillAccess);
+  const chatGrants = normalizeChatGrants(access?.chatGrants);
   return {
     allowedUsers: stringArray(access?.allowedUsers),
     allowedChats: stringArray(access?.allowedChats),
@@ -717,7 +731,26 @@ function normalizeAccess(
     ...(Object.keys(restrictedChats).length > 0 ? { restrictedChats } : {}),
     ...(guestSandbox ? { guestSandbox } : {}),
     ...(Object.keys(skillAccess).length > 0 ? { skillAccess } : {}),
+    ...(Object.keys(chatGrants).length > 0 ? { chatGrants } : {}),
   };
+}
+
+function normalizeChatGrants(input: unknown): Record<string, ChatGrant> {
+  const out: Record<string, ChatGrant> = {};
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return out;
+  for (const [rawChat, rawGrant] of Object.entries(input as Record<string, unknown>)) {
+    const chatId = rawChat.trim();
+    if (!chatId || !rawGrant || typeof rawGrant !== 'object' || Array.isArray(rawGrant)) continue;
+    const g = rawGrant as Record<string, unknown>;
+    const skills = stringArray(g.skills).map((s) => s.trim()).filter(Boolean);
+    const readOnlyRoots = stringArray(g.readOnlyRoots).map((s) => s.trim()).filter(Boolean);
+    if (skills.length === 0 && readOnlyRoots.length === 0) continue;
+    out[chatId] = {
+      ...(skills.length > 0 ? { skills } : {}),
+      ...(readOnlyRoots.length > 0 ? { readOnlyRoots } : {}),
+    };
+  }
+  return out;
 }
 
 function normalizeSkillAccess(input: unknown): Record<string, SkillAccessLevel> {

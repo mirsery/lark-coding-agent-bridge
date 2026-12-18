@@ -92,6 +92,9 @@ import {
   canRunAdminCommand,
   canUseDm,
   canUseGroup,
+  chatGrantedReadOnlyRoots,
+  chatGrantedSkills,
+  chatSkillAccess,
   isCreator,
   requireMentionForChat,
   runNeedsApproval,
@@ -2091,7 +2094,15 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     batch.length > 0 &&
     batch.every((m) => senderTypeOf(m) !== 'bot' && canRunAdminCommand(controls.profileConfig, controls, m.senderId).ok);
   // The real senders, for skill scripts (`LARK_REQUESTER_*`) and the tool broker.
-  const runSenders = runRequester(batch, ownerRun, adminRun, chatId);
+  const runSenders = runRequester(
+    batch,
+    ownerRun,
+    adminRun,
+    chatId,
+    chatGrantedSkills(controls.profileConfig.access, chatId),
+  );
+  // The chat's granted skills show in its index to everyone (AUTH-03).
+  const runSkillAccess = chatSkillAccess(controls.profileConfig.access, chatId);
   // Memory and the skill index are read fresh on every run: `/memory add` in
   // the middle of a conversation has to take effect on the next message, not
   // the next restart.
@@ -2100,7 +2111,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         store: knowledge,
         scopeId: scope,
         role: runSenders.role,
-        ...(controls.profileConfig.access.skillAccess ? { skillAccess: controls.profileConfig.access.skillAccess } : {}),
+        ...(runSkillAccess ? { skillAccess: runSkillAccess } : {}),
       }).catch((err: unknown) => {
         log.warn('knowledge', 'build-failed', { scope, err: String(err) });
         return undefined;
@@ -2251,7 +2262,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     : ownerOnlyGuard({
         larkChannelHome: paths.appDir,
         guestRoots: access.guestRoots ?? [],
-        guestReadOnlyRoots: access.guestReadOnlyRoots ?? [],
+        guestReadOnlyRoots: [...(access.guestReadOnlyRoots ?? []), ...chatGrantedReadOnlyRoots(access, chatId)],
         deniedTools: access.guestDeniedTools ?? [],
         grantedTools: grantedToolsFor(access.guestToolGrants, batch, (m) => senderTypeOf(m) === 'bot'),
         deniedCommands: access.guestDeniedCommands ?? [],
@@ -4106,9 +4117,15 @@ export function runRequester(
   ownerRun: boolean,
   adminRun: boolean,
   chatId: string,
+  skillGrants: readonly string[] = [],
 ): RunRequester {
   const ids = [...new Set(batch.map((m) => m.senderId).filter((id): id is string => Boolean(id)))];
-  return { role: ownerRun ? 'owner' : adminRun ? 'admin' : 'guest', ids, chatId };
+  return {
+    role: ownerRun ? 'owner' : adminRun ? 'admin' : 'guest',
+    ids,
+    chatId,
+    ...(skillGrants.length > 0 ? { skillGrants: [...skillGrants] } : {}),
+  };
 }
 
 /** The OS sandbox and tool broker of a sandboxed guest run. */
@@ -4131,6 +4148,7 @@ function guestRunSandbox(
     ...(requester.chatId ? { chatId: requester.chatId } : {}),
     agent,
     requesterIds: [...requester.ids],
+    ...(requester.skillGrants?.length ? { skillGrants: [...requester.skillGrants] } : {}),
   };
   return {
     allowRead: access.guestSandbox?.allowRead ?? [],
