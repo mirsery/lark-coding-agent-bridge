@@ -34,6 +34,11 @@ export interface DreamSelection {
   scopes: DreamScopeInput[];
   /** Conversations with nothing new: their cursor only gets a fresh timestamp. */
   idle: DreamSessionRecord[];
+  /**
+   * Conversations with too few new turns and no correction / convention in
+   * them (`skipBelowTurns`): marked read up to here without being sent.
+   */
+  skipped: Array<{ record: DreamSessionRecord; nextConsumed: number; nextHash: string }>;
   deferred: Array<{ key: string; reason: string }>;
 }
 
@@ -60,6 +65,21 @@ export function exchangeHash(exchange: TranscriptExchange): string {
     .slice(0, 16);
 }
 
+/**
+ * Words with which someone corrects the agent or sets a convention — the turns
+ * a dream exists for. Matched on what the person wrote, not the reply.
+ */
+const SIGNAL_RE = /以后|记住|别再|不要|下次|不对|错了|搞错|说过|应该是|纠正|为什么没|从今天起|今后|always|never|remember|don't|stop doing/i;
+
+export function hasSignal(exchanges: readonly TranscriptExchange[]): boolean {
+  return exchanges.some((exchange) => SIGNAL_RE.test(exchange.user));
+}
+
+/** Too little new in it to be worth a dream's attention (see `skipBelowTurns`). */
+export function isTrivial(fresh: readonly TranscriptExchange[], settings: DreamSettings): boolean {
+  return fresh.length < settings.skipBelowTurns && !hasSignal(fresh);
+}
+
 export function exchangeCost(exchange: TranscriptExchange): number {
   return Math.min(exchange.user.length, USER_EXCERPT_CHARS) + Math.min(exchange.assistant.length, ASSISTANT_EXCERPT_CHARS);
 }
@@ -82,7 +102,7 @@ export async function measureNewInput(opts: {
     const transcript = await opts.read(record);
     if (!transcript) continue;
     const fresh = transcript.exchanges.slice(resumePoint(record, transcript).start);
-    if (fresh.length === 0) continue;
+    if (fresh.length === 0 || isTrivial(fresh, opts.settings)) continue;
     sessions++;
     scopes.add(record.scopeId);
     for (const exchange of fresh) chars += exchangeCost(exchange);
@@ -121,23 +141,27 @@ export async function selectDreamInputs(opts: {
   /** A run is in flight for the scope right now. */
   isBusy: (scopeId: string) => boolean;
   read: (record: DreamSessionRecord) => Promise<AgentTranscript | undefined>;
+  /** Scopes with an open 梦境名单 task: read before other conversations of equal signal. */
+  priorityScopes?: ReadonlySet<string>;
 }): Promise<DreamSelection> {
   const { settings, now } = opts;
   const candidates = candidateRecords(opts.records, settings);
 
-  const byScope = new Map<string, DreamSessionInput[]>();
   const idle: DreamSessionRecord[] = [];
+  const skipped: DreamSelection['skipped'] = [];
   const deferred: Array<{ key: string; reason: string }> = [];
-  let budget = settings.maxInputChars;
-  let taken = 0;
-  let refCounter = 0;
   const minIdleMs = settings.minIdleMinutes * 60_000;
 
+  // Pass 1: open every candidate and sort out what has nothing (worth) reading.
+  const ready: Array<{
+    record: DreamSessionRecord;
+    fresh: TranscriptExchange[];
+    restarted: boolean;
+    signal: boolean;
+    priority: boolean;
+    lastActivity: number;
+  }> = [];
   for (const record of candidates) {
-    if (taken >= settings.maxSessions) {
-      deferred.push({ key: record.key, reason: '超出本轮会话数上限' });
-      continue;
-    }
     if (opts.isBusy(record.scopeId)) {
       deferred.push({ key: record.key, reason: '会话正在运行' });
       continue;
@@ -160,6 +184,38 @@ export async function selectDreamInputs(opts: {
       deferred.push({ key: record.key, reason: `仍在进行（空闲不足 ${settings.minIdleMinutes} 分钟）` });
       continue;
     }
+    if (isTrivial(fresh, settings)) {
+      const last = fresh.at(-1)!;
+      skipped.push({ record, nextConsumed: last.index, nextHash: exchangeHash(last) });
+      continue;
+    }
+    ready.push({
+      record,
+      fresh,
+      restarted,
+      signal: hasSignal(fresh),
+      priority: opts.priorityScopes?.has(record.scopeId) ?? false,
+      lastActivity,
+    });
+  }
+
+  // Pass 2: corrections / conventions first, then 梦境名单 tasks, then longer, then newer.
+  ready.sort(
+    (a, b) =>
+      Number(b.signal) - Number(a.signal) ||
+      Number(b.priority) - Number(a.priority) ||
+      b.fresh.length - a.fresh.length ||
+      b.lastActivity - a.lastActivity,
+  );
+
+  const byScope = new Map<string, DreamSessionInput[]>();
+  let budget = settings.maxInputChars;
+  let taken = 0;
+  for (const { record, fresh, restarted } of ready) {
+    if (taken >= settings.maxSessions) {
+      deferred.push({ key: record.key, reason: '超出本轮会话数上限' });
+      continue;
+    }
     const included: TranscriptExchange[] = [];
     for (const exchange of fresh) {
       const cost = exchangeCost(exchange);
@@ -172,11 +228,10 @@ export async function selectDreamInputs(opts: {
       continue;
     }
     taken++;
-    refCounter++;
     const last = included.at(-1)!;
     const input: DreamSessionInput = {
       record,
-      ref: `S${refCounter}`,
+      ref: `S${taken}`,
       exchanges: included,
       nextConsumed: last.index,
       nextHash: exchangeHash(last),
@@ -190,6 +245,7 @@ export async function selectDreamInputs(opts: {
   return {
     scopes: [...byScope.entries()].map(([scopeId, sessions]) => ({ scopeId, sessions })),
     idle,
+    skipped,
     deferred,
   };
 }

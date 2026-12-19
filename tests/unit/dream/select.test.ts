@@ -46,12 +46,71 @@ describe('selectDreamInputs', () => {
     const a = record('a', { consumed: 1, consumedHash: exchangeHash(exchange(1)), consumedAt: NOW - 5 * HOUR });
     const b = record('b', { lastSeenAt: NOW - 3 * HOUR });
     const sel = await selectDreamInputs({ records: [b, a], settings, now: NOW, isBusy: () => false, read: reader({ a: t, b: t }) });
-    expect(sel.scopes.map((s) => s.scopeId)).toEqual(['oc_a', 'oc_b']);
-    const sa = sel.scopes[0]!.sessions[0]!;
-    expect(sa).toMatchObject({ ref: 'S1', nextConsumed: 3, restarted: false });
+    // b has three new turns, a two: the longer one is read first.
+    expect(sel.scopes.map((s) => s.scopeId)).toEqual(['oc_b', 'oc_a']);
+    const sa = sel.scopes[1]!.sessions[0]!;
+    expect(sa).toMatchObject({ ref: 'S2', nextConsumed: 3, restarted: false });
     expect(sa.exchanges.map((e) => e.index)).toEqual([2, 3]);
     expect(sa.nextHash).toBe(exchangeHash(exchange(3)));
-    expect(sel.scopes[1]!.sessions[0]!.ref).toBe('S2');
+    expect(sel.scopes[0]!.sessions[0]!.ref).toBe('S1');
+  });
+
+  it('ranks corrections first, then 梦境名单 scopes, then longer, then newer', async () => {
+    const done = (count: number, user?: string) => ({
+      exchanges: Array.from({ length: count }, (_, i) => exchange(i + 1, i === count - 1 && user ? user : undefined)),
+      lastActivityAt: NOW - 2 * HOUR,
+    });
+    const sel = await selectDreamInputs({
+      records: [record('long'), record('newer'), record('older', { lastSeenAt: NOW - 9 * HOUR }), record('task'), record('fix')],
+      settings: { ...settings, maxSessions: 4 },
+      now: NOW,
+      isBusy: () => false,
+      read: reader({
+        long: done(6),
+        newer: { ...done(2), lastActivityAt: NOW - HOUR },
+        older: done(2),
+        task: done(2),
+        fix: done(1, '不对，以后先查日志再下结论'),
+      }),
+      priorityScopes: new Set(['oc_task']),
+    });
+    expect(sel.scopes.map((s) => s.scopeId)).toEqual(['oc_fix', 'oc_task', 'oc_long', 'oc_newer']);
+    expect(sel.deferred).toEqual([{ key: 'claude:older', reason: '超出本轮会话数上限' }]);
+  });
+
+  it('marks short conversations without corrections read (skipBelowTurns)', async () => {
+    const one = { exchanges: [exchange(1)], lastActivityAt: NOW - 2 * HOUR };
+    const sel = await selectDreamInputs({
+      records: [record('qa'), record('rule'), record('deep')],
+      settings: { ...settings, skipBelowTurns: 2 },
+      now: NOW,
+      isBusy: () => false,
+      read: reader({
+        qa: one,
+        rule: { exchanges: [exchange(1, '记住：周报只发群里')], lastActivityAt: NOW - 2 * HOUR },
+        deep: { exchanges: [exchange(1), exchange(2)], lastActivityAt: NOW - 2 * HOUR },
+      }),
+    });
+    expect(sel.skipped).toEqual([{ record: expect.objectContaining({ key: 'claude:qa' }), nextConsumed: 1, nextHash: exchangeHash(exchange(1)) }]);
+    expect(sel.scopes.map((s) => s.scopeId).sort()).toEqual(['oc_deep', 'oc_rule']);
+    const measured = await measureNewInput({
+      records: [record('qa'), record('deep')],
+      settings: { ...settings, skipBelowTurns: 2 },
+      read: reader({ qa: one, deep: { exchanges: [exchange(1), exchange(2)] } }),
+    });
+    expect(measured.sessions).toBe(1);
+  });
+
+  it('leaves everything in by default (skipBelowTurns 0)', async () => {
+    const sel = await selectDreamInputs({
+      records: [record('qa')],
+      settings,
+      now: NOW,
+      isBusy: () => false,
+      read: reader({ qa: { exchanges: [exchange(1)], lastActivityAt: NOW - 2 * HOUR } }),
+    });
+    expect(sel.skipped).toEqual([]);
+    expect(sel.scopes).toHaveLength(1);
   });
 
   it('skips non-chat scopes and sessions with no new run since they were read', async () => {

@@ -368,8 +368,18 @@ function ids(raw: unknown, shape: RegExp): string[] {
 }
 
 export interface DreamTuning {
-  /** Conversations read per run, newest first. Default 20. */
+  /**
+   * Conversations read per run. Default 20. Ranked: owner corrections /
+   * conventions first, then 梦境名单 tasks, then longer, then newer.
+   */
   maxSessions?: number;
+  /**
+   * A conversation with fewer new turns than this, and no correction or
+   * convention words in them (以后 / 记住 / 不要 / 别再 …), is marked read
+   * without being sent to the agent. `0` (default): off. `2` skips one-turn
+   * Q&A; a higher value works through a backlog (补课) faster.
+   */
+  skipBelowTurns?: number;
   /** Transcript characters handed to the agent per run, all scopes together. Default 120000. */
   maxInputChars?: number;
   /** Wall-clock limit for one run's agent turns, in minutes. Default 20. */
@@ -446,6 +456,7 @@ export interface DreamAutoSettings {
 
 export interface DreamSettings {
   maxSessions: number;
+  skipBelowTurns: number;
   maxInputChars: number;
   maxRunMinutes: number;
   minIdleMinutes: number;
@@ -472,6 +483,7 @@ export const DREAM_AUTO_DEFAULTS: DreamAutoSettings = {
 
 export const DREAM_DEFAULTS: DreamSettings = {
   maxSessions: 20,
+  skipBelowTurns: 0,
   maxInputChars: 120_000,
   maxRunMinutes: 20,
   minIdleMinutes: 30,
@@ -789,6 +801,7 @@ export function resolveDreamSettings(tuning: DreamTuning | undefined): DreamSett
   const taskList = typeof raw.taskList === 'string' ? raw.taskList.trim() : '';
   return {
     maxSessions: pick(raw.maxSessions, 1, 200, DREAM_DEFAULTS.maxSessions),
+    skipBelowTurns: pick(raw.skipBelowTurns, 0, 20, DREAM_DEFAULTS.skipBelowTurns),
     maxInputChars: pick(raw.maxInputChars, 10_000, 1_000_000, DREAM_DEFAULTS.maxInputChars),
     maxRunMinutes: pick(raw.maxRunMinutes, 2, 120, DREAM_DEFAULTS.maxRunMinutes),
     minIdleMinutes: pick(raw.minIdleMinutes, 0, 7 * 24 * 60, DREAM_DEFAULTS.minIdleMinutes),
