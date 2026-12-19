@@ -652,14 +652,20 @@ export class DreamService {
     if (signal.aborted) return stopped('游标未移动');
 
     this.noteCatalog();
+    const taskList = await loadDreamTasks(this.deps.knowledge.dir, settings.taskList);
     const selection = await selectDreamInputs({
       records: this.state.sessions(),
       settings,
       now: this.now(),
       isBusy: this.deps.isScopeBusy,
       read: this.reader(),
+      priorityScopes: new Set(taskList.filter((task) => !task.distilled).map((task) => task.scope)),
     });
     for (const record of selection.idle) this.state.advance(record.key, record.consumed, record.consumedHash, this.now());
+    for (const { record, nextConsumed, nextHash } of selection.skipped) {
+      this.state.advance(record.key, nextConsumed, nextHash, this.now());
+    }
+    const skippedNote = selection.skipped.length > 0 ? `${selection.skipped.length} 个会话内容太少，标记为已读` : undefined;
     const deferred = [...selection.deferred];
     const sessionsTotal = selection.scopes.reduce((sum, scope) => sum + scope.sessions.length, 0);
     this.state.updateRun(run.id, {
@@ -672,17 +678,16 @@ export class DreamService {
       deferred,
     });
     if (selection.scopes.length === 0) {
-      const note = [resumed, deferred.length > 0 ? `${deferred.length} 个会话延后` : '没有新的已结束会话可整理']
+      const note = [resumed, skippedNote, deferred.length > 0 ? `${deferred.length} 个会话延后` : '没有新的已结束会话可整理']
         .filter(Boolean)
         .join('；');
       return this.finish(run.id, deferred.length > 0 && !resumed ? 'deferred' : 'succeeded', note);
     }
 
-    const [profileMemory, skills, referenceNotes, taskList] = await Promise.all([
+    const [profileMemory, skills, referenceNotes] = await Promise.all([
       this.deps.knowledge.listMemories({ kind: 'profile' }),
       this.deps.knowledge.listSkills(),
       loadReferenceNotes(this.deps.knowledge.dir, settings.referenceNotes),
-      loadDreamTasks(this.deps.knowledge.dir, settings.taskList),
     ]);
     const brain =
       settings.layout === 'brain'
@@ -790,6 +795,7 @@ export class DreamService {
       `${done.length} 个范围、${legend.length} 个会话`,
       `记忆 / 笔记 ${additions.length + flags.length} 条，skill ${skillProposals.length} 个，未采纳 ${rejected.length} 条`,
       targets.length === 0 ? '没有值得提交的内容' : undefined,
+      skippedNote,
       deferred.length > 0 ? `${deferred.length} 个会话延后` : undefined,
       problems.length > 0 ? problems.map((target) => `${target.label}：${target.error}`).join('；') : undefined,
     ]
