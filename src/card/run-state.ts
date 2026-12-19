@@ -1,3 +1,4 @@
+import { isQuotaRefusalMessage } from '../agent/quota-refusal';
 import type { AgentEvent } from '../agent/types';
 import { stripEffortMarker } from '../session/effort-marker';
 import { stripNewSessionMarker } from '../session/smart-session';
@@ -186,16 +187,33 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
     }
 
     case 'error': {
+      // An agent that reports a spent quota only in words (Antigravity, or a
+      // refusal that came back as a plain error) pauses like one that sent
+      // a `rate_limit` event, instead of showing the raw error.
+      const wordedLimit: RunLimit | undefined =
+        !state.limit &&
+        evt.terminationReason !== 'interrupted' &&
+        evt.terminationReason !== 'timeout' &&
+        isQuotaRefusalMessage(evt.message)
+          ? {
+              ...(state.quota?.limitType ? { limitType: state.quota.limitType } : {}),
+              ...(state.quota?.resetsAt ? { resetsAt: state.quota.resetsAt } : {}),
+              message: evt.message,
+              at: Date.now(),
+            }
+          : undefined;
+      const limit = state.limit ?? wordedLimit;
       const terminal =
         evt.terminationReason === 'interrupted'
           ? 'interrupted'
           : evt.terminationReason === 'timeout'
             ? 'idle_timeout'
-            : state.limit
+            : limit
               ? 'paused'
               : 'error';
       return {
         ...state,
+        ...(limit ? { limit } : {}),
         terminal,
         errorMsg: terminal === 'error' ? evt.message : state.errorMsg,
         footer: null,

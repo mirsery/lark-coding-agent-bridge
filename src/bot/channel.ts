@@ -83,6 +83,7 @@ import {
 import { resolveAppSecret } from '../config/secret-resolver';
 import { overloadCard } from '../card/templates';
 import { botOwnersOf, BotOverloadGuard, isBotOnlyBatch, isOverloadExempt } from './bot-overload';
+import { holdReleaseAt, QuotaHold, quotaHoldNotice } from './quota-hold';
 import { log, reportMetric, withTrace } from '../core/logger';
 import { MediaCache, type LocalAttachment } from '../media/cache';
 import {
@@ -465,6 +466,13 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     fire: (resume) => fireAutoResume(resume),
   });
   await autoResumer.load();
+  // Quota spent with a known reset: new messages wait for it (quota-hold.ts).
+  const quotaHold = new QuotaHold();
+  const quotaHoldTimers = new Set<NodeJS.Timeout>();
+  const clearQuotaHoldTimers = (): void => {
+    for (const timer of quotaHoldTimers) clearTimeout(timer);
+    quotaHoldTimers.clear();
+  };
   // The ledger each conversation last announced, for runs that don't repeat it.
   const scopeLedgers = new ScopeLedgers(deps.appPaths?.scopeLedgersFile);
   await scopeLedgers.load();
@@ -721,6 +729,8 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     if (!firstMsg) return;
     pending.block(scope);
     const flush = withTrace({ chatId: firstMsg.chatId }, async () => {
+      // Set when the batch went back to the queue to wait for the quota.
+      let heldUntil: number | undefined;
       log.info('flush', 'start', {
         scope,
         batchSize: batch.length,
@@ -742,6 +752,29 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
             resolvedMode,
             threadId: firstMsg.threadId,
           });
+        }
+        // The quota is spent: the agent would only refuse this batch, so it
+        // waits in the queue (the scope stays blocked) until the reset. An
+        // auto-resume fires only once its reset is due, so it goes through.
+        const hold = batch.some((m) => m.rawContentType === AUTO_RESUME_CONTENT_TYPE) ? undefined : quotaHold.active();
+        if (hold) {
+          heldUntil = holdReleaseAt(hold);
+          for (const msg of batch) pending.push(scope, msg);
+          log.info('quota-hold', 'held', {
+            scope,
+            batchSize: batch.length,
+            limitType: hold.limitType,
+            releaseAt: new Date(heldUntil).toISOString(),
+          });
+          const lastMsg = batch[batch.length - 1]!;
+          const inThread = controls.profileConfig.preferences.forceReplyInThread || (mode === 'topic' && lastMsg.threadId);
+          await channel
+            .send(lastMsg.chatId, { markdown: quotaHoldNotice(hold) }, {
+              replyTo: replyTargetOf(lastMsg),
+              ...(inThread ? { replyInThread: true } : {}),
+            })
+            .catch((err: unknown) => log.fail('quota-hold', err, { step: 'notice' }));
+          return;
         }
         await runAgentBatch({
           channel,
@@ -771,6 +804,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           activeRuns,
           recalled,
           botOverload,
+          quotaHold,
           requeueAfterPause: () => {
             if (!switchingAgent) return false;
             for (const msg of batch) pending.push(scope, msg);
@@ -784,7 +818,16 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       } catch (err) {
         log.fail('flush', err);
       } finally {
-        pending.unblock(scope);
+        if (heldUntil === undefined) {
+          pending.unblock(scope);
+        } else {
+          const timer = setTimeout(() => {
+            quotaHoldTimers.delete(timer);
+            pending.unblock(scope);
+          }, Math.max(0, heldUntil - Date.now()));
+          timer.unref?.();
+          quotaHoldTimers.add(timer);
+        }
         log.info('flush', 'end');
       }
     });
@@ -1065,6 +1108,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     await channel.connect();
   } catch (err) {
     ownerRefresh.stop();
+    clearQuotaHoldTimers();
     pending.stop();
     stopHostMemoryMonitor();
     abandonUnconnectedSocket(channel);
@@ -1309,6 +1353,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       await toolBroker?.close().catch(() => undefined);
       // Keep the durable copy: the next process (or the rebuilt channel after
       // /reconnect) picks the queued messages up again.
+      clearQuotaHoldTimers();
       if (!options?.agentSwitch) pending.stop();
       // Nothing still waiting for a decision may slip through after this.
       approvalBroker.cancelAll('bridge 正在重启或断开');
@@ -1832,6 +1877,8 @@ interface RunBatchDeps {
   activeRuns?: ActiveRuns;
   recalled?: RecalledMessages;
   botOverload?: BotOverloadGuard;
+  /** Told how each run ended, so a spent quota holds the next messages. */
+  quotaHold?: QuotaHold;
   requeueAfterPause?: () => boolean;
 }
 
@@ -2652,6 +2699,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     // keeps this run's own `done` (in `finally` below) from cancelling it.
     const ended = turn.kind === 'turn' ? turn.events.reduce(reduce, initialState) : undefined;
     if (ended?.terminal === 'paused') backgroundPaused = true;
+    deps.quotaHold?.observe(ended?.terminal, ended?.limit);
     const state = backgroundTurnState(turn, filterForPrefs);
     let sent: { messageId: string; card: object } | undefined;
     try {
@@ -3107,6 +3155,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     // scheduled its resume; this run's own `done` must not cancel that.
     // A run cut right after it started may not have looked up its ledger yet.
     await ledgerInheritance;
+    deps.quotaHold?.observe(runTerminal, lastRawState?.limit);
     if (autoResumer && !backgroundPaused) {
       scheduleAutoResume({
         autoResumer,
