@@ -1538,6 +1538,54 @@ describe('markdown stream startup failures', () => {
   });
 });
 
+describe('quota hold', () => {
+  it.each(['claude', 'codex'] as const)(
+    '%s: after the quota refuses a run, the next message waits for the reset with a plain notice',
+    async (agentKind) => {
+      const resetsAt = Date.now() + 3_600_000;
+      const h = await createHarness({
+        agentKind,
+        events: [
+          [
+            {
+              type: 'rate_limit',
+              blocked: true,
+              limitType: 'five_hour',
+              resetsAt,
+              message: "You've hit your usage limit",
+              at: Date.now(),
+            },
+            { type: 'done', terminationReason: 'normal' },
+          ],
+          [{ type: 'done', terminationReason: 'normal' }],
+        ],
+        messageReply: 'card',
+        stream: async (chatId, input) => {
+          await sdkLikeCardStream(async () => {}, 'om_card')(chatId, input);
+        },
+      });
+      await startTestBridge(h);
+      await h.channel.handlers.message?.(message('om_first', '查一下日志'));
+      await waitFor(() => h.agent.runs.length === 1);
+      // The refused run has ended and is set to resume after the reset.
+      await waitFor(() => h.controls.autoResumer?.get('oc_dm') !== undefined);
+
+      await h.channel.handlers.message?.(message('om_second', '还在吗'));
+      const notice = (): string | undefined =>
+        h.channel.sent
+          .map((s) => (s.content as { markdown?: string }).markdown)
+          .find((text) => text?.includes('不用重发'));
+      await waitFor(() => notice() !== undefined);
+      expect(notice()).toContain('5 小时额度已用完');
+      expect(h.channel.sent.find((s) => (s.content as { markdown?: string }).markdown === notice())?.options)
+        .toMatchObject({ replyTo: 'om_second' });
+      // The agent is not started for it: it would only be refused again.
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      expect(h.agent.runs).toHaveLength(1);
+    },
+  );
+});
+
 async function createHarness(options: {
   reactionCreate?: () => Promise<{ data: { reaction_id: string } }>;
   stream?: StreamFn;
