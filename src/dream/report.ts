@@ -64,14 +64,17 @@ export function knowledgePrBody(input: {
   rejected: readonly DreamRejection[];
   legend: readonly SessionLegend[];
   related?: string;
+  /** Brain layout: review marks go to one file, and new items name their kind. */
+  brain?: boolean;
 }): string {
   const promoted = input.written.filter((item) => item.target === 'profile');
   const local = input.written.filter((item) => item.target !== 'profile');
+  const reviewAt = input.brain ? '`notes/dream-review.md`' : '对应范围的 `notes/<scope>/dream-review.md`';
   const lines: string[] = [INTRO(input.batchId, input.profile), ''];
   if (local.length > 0) {
     lines.push(`## 新增（${local.length}）`, '');
     for (const item of local) {
-      lines.push(`- \`${knowledgePath(item)}\`：${item.text}${item.downgraded ? '（原提议提升为全局，依据不是管理员的直接指令，已改为只写入原会话）' : ''}`);
+      lines.push(`- ${KIND_LABEL[item.target]}\`${knowledgePath(item)}\`：${item.lesson ? `${item.lesson.kind}「${item.lesson.title}」，` : ''}${item.text}${item.downgraded ? '（原提议提升为全局，依据不是管理员的直接指令，已改为只写入原会话）' : ''}`);
       lines.push(`  - 理由：${item.reason}`, `  - 来源：${sources(item.sources)}`);
     }
     lines.push('');
@@ -100,8 +103,8 @@ export function knowledgePrBody(input: {
     lines.push(`## 待人工确认（${input.flags.length}）`, '');
     lines.push(
       refining
-        ? '下面这些没有自动改（原因写在每条下面），只记在对应范围的 `notes/<scope>/dream-review.md` 里，原条目不动。'
-        : '合并 / 冲突 / 疑似过时只做标记，写在对应范围的 `notes/<scope>/dream-review.md` 里，不改原条目。',
+        ? `下面这些没有自动改（原因写在每条下面），只记在${reviewAt}里，原条目不动。`
+        : `合并 / 冲突 / 疑似过时只做标记，写在${reviewAt}里，不改原条目。`,
       '',
     );
     for (const flag of input.flags) {
@@ -147,8 +150,20 @@ export function appliedLine(flag: MemoryFlag): string {
     : `删除过时条目（${where}）${ids}`;
 }
 
+const KIND_LABEL: Record<MemoryAddition['target'], string> = {
+  chat: '',
+  profile: '',
+  note: '',
+  memory: '场景做法 ',
+  fact: '事实 ',
+  lesson: '案例 ',
+};
+
 export function flagLine(flag: MemoryFlag): string {
-  const ids = flag.ids.map((entry) => `\`${entry.id}\`（${entry.where === 'profile' ? '全局' : '本会话'}）「${entry.text}」`).join('、');
+  const ids = [
+    ...flag.ids.map((entry) => `\`${entry.id}\`（${entry.where === 'profile' ? '全局' : '本会话'}）「${entry.text}」`),
+    ...(flag.files ?? []).map((file) => `\`${file}\``),
+  ].join('、');
   switch (flag.kind) {
     case 'merge':
       return `建议合并 ${ids} → 「${flag.text ?? ''}」`;

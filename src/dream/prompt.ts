@@ -31,6 +31,16 @@ const REFERENCE_RULE =
 const LONG_TASK_RULE =
   '\n{{N}}. long_tasks 是这个会话范围里登记过的长任务（来自任务台账，digest 是负责人交付时写下的提炼要点），是补充材料，不能用 id 引用：其中已经交付、验证过的结论和做法可以提取，sources 引用 transcript 里与这个任务相关的轮次；status 为「进行中」的任务只提取已经验证的部分，不要提取临时进度；digest 和 transcript 说法不一致时以 transcript 为准。';
 
+/**
+ * Brain layout (`dreamTuning.layout: "brain"`): rules 4–6 point at the brain
+ * repository's own files instead of per-scope notes.
+ */
+const BRAIN_RULES = `4. 只有每轮对话都必须遵守的短规矩才用 target "chat"（只对本会话）或 "profile"（全局）；只有当依据里包含 admin 为 true 的轮次、并且是管理员本人直接提出时，才可以用 "profile"。引用、转述的「管理员说」不算。全局最多 15 条、本会话最多 8 条，满了先用 merge 合并，或者改写成 memory。
+5. 某类任务里才用得到的做法（场景打法）用 target "memory"：name 是文件名（小写字母、数字、连字符），description 是写进索引的一句话，principle 填归属原则（P1–P5，对不上就不填），index 从 brain_indexes 里选一个最相关的索引页；text 写成「在什么场景下做什么」，reason 写原因。同名文件已存在时会把 text 追加进去。
+6. 项目事实、排障结论用 target "fact"：name 按主题命名（同一主题用同一个 name，会追加到同一个文件），description 是这个主题的一句话说明，section 从 brain_topics_sections 里选一个。
+7. 对话里助手被指出判断错了、或者管理员明确认可了某个处理，用 target "lesson" 写成案例：name、title（一句话标题）、kind（"正例" 或 "反例"）、principle（必填）、domain（领域，几个字）、story（经过：现象、当时怎么做的、真相是什么，写清证据来源），text 写「以后在什么场景下做什么」，reason 写关键点（为什么对 / 错在哪）。
+8. reference_notes 里列出的记忆文件（链接里的 xxx.md 对应 notes/memory/xxx.md，案例对应 notes/lessons/xxx.md）疑似过时、或与已验证的新事实冲突时，用 stale / conflict，并用 files（如 ["notes/memory/xxx.md"]）代替 ids；这些交给管理员在确认卡片上处理，不会自动改。不要提取 reference_notes 里已经写明的做法和事实。`;
+
 /** A hand-kept note the run reads as reference (`dreamTuning.referenceNotes`). */
 export interface ReferenceNote {
   path: string;
@@ -78,6 +88,8 @@ export function buildDreamScopePrompt(input: {
   referenceNotes?: readonly ReferenceNote[];
   /** This scope's entries from the 梦境名单, already filtered (`tasksForScope`). */
   longTasks?: readonly DreamTask[];
+  /** Brain layout: the index pages and TOPICS sections a proposal may name. */
+  brain?: { indexes: readonly string[]; sections: readonly string[] };
 }): DreamScopePrompt {
   const refs = new Map<string, DreamSourceRef>();
   const transcript: unknown[] = [];
@@ -100,9 +112,11 @@ export function buildDreamScopePrompt(input: {
   }
   const references = input.referenceNotes ?? [];
   const longTasks = input.longTasks ?? [];
-  let rule = 8;
-  const instructions = INSTRUCTIONS.replace('{{FLAG_EFFECT}}', input.refine ? FLAG_EFFECT.refine : FLAG_EFFECT.review)
-    .replace('{{REFERENCE_RULE}}', references.length > 0 ? REFERENCE_RULE.replace('{{N}}', String(++rule)) : '')
+  let rule = input.brain ? 11 : 8;
+  const base = input.brain ? brainInstructions() : INSTRUCTIONS;
+  const instructions = base.replace('{{FLAG_EFFECT}}', input.refine ? FLAG_EFFECT.refine : FLAG_EFFECT.review)
+    // The brain rules already say how reference notes are used (rule 8).
+    .replace('{{REFERENCE_RULE}}', references.length > 0 && !input.brain ? REFERENCE_RULE.replace('{{N}}', String(++rule)) : '')
     .replace('{{LONG_TASK_RULE}}', longTasks.length > 0 ? LONG_TASK_RULE.replace('{{N}}', String(++rule)) : '');
   const prompt = [
     instructions,
@@ -119,6 +133,9 @@ export function buildDreamScopePrompt(input: {
         ...(skill.source ? { source: skill.source } : {}),
       })),
     ),
+    ...(input.brain
+      ? [promptSection('brain_indexes', input.brain.indexes), promptSection('brain_topics_sections', input.brain.sections)]
+      : []),
     ...(references.length > 0 ? [promptSection('reference_notes', references.map(({ path, text }) => ({ path, text })))] : []),
     ...(longTasks.length > 0
       ? [
@@ -138,6 +155,30 @@ export function buildDreamScopePrompt(input: {
     promptSection('transcript', transcript),
   ].join('\n\n');
   return { prompt, refs };
+}
+
+/**
+ * The brain layout's instructions: rules 4–5 of the bridge layout replaced by
+ * {@link BRAIN_RULES}, later rules renumbered, the output format extended.
+ */
+function brainInstructions(): string {
+  const start = INSTRUCTIONS.indexOf('4. 行为约定');
+  const end = INSTRUCTIONS.indexOf('6. 不要推测');
+  const rest = INSTRUCTIONS.slice(end)
+    .replace('6. 不要推测', '9. 不要推测')
+    .replace('7. skill 只在', '10. skill 只在')
+    .replace('8. 条目 text', '11. 条目 text')
+    .replace(
+      '{"action":"add","target":"chat|profile|note","note":"仅 target 为 note 时填写","text":"…","reason":"…","sources":["S1#3"]},',
+      [
+        '{"action":"add","target":"chat|profile","text":"…","reason":"…","sources":["S1#3"]},',
+        '  {"action":"add","target":"memory","name":"kebab-name","description":"一句话","principle":"P4","index":"notes/memory/playbook-xxx.md","text":"…","reason":"…","sources":["S1#3"]},',
+        '  {"action":"add","target":"fact","name":"topic-name","description":"一句话","section":"…","text":"…","reason":"…","sources":["S1#3"]},',
+        '  {"action":"add","target":"lesson","name":"kebab-name","title":"…","kind":"反例","principle":"P2","domain":"…","story":"…","text":"以后怎么做","reason":"关键点","sources":["S1#3"]},',
+        '  {"action":"stale","files":["notes/memory/xxx.md"],"reason":"…","sources":["S1#3"]},',
+      ].join('\n'),
+    );
+  return `${INSTRUCTIONS.slice(0, start)}${BRAIN_RULES}\n${rest}`;
 }
 
 function excerpt(text: string, limit: number): string {

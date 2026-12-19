@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isSafeSkillName, parseSkillHeader, type MemoryEntry, type SkillSummary } from '../knowledge/store';
 import type { DreamSourceRef } from './prompt';
+import { BRAIN_FILE_RE, BRAIN_SLUG_RE, PRINCIPLE_RE } from './brain-layout';
 import { findSecret } from './secrets';
 
 /**
@@ -12,7 +13,21 @@ import { findSecret } from './secrets';
  * paths are derived from the scope and a slug, never taken verbatim.
  */
 
-export type MemoryTarget = 'chat' | 'profile' | 'note';
+/**
+ * `chat` / `profile` / `note`: the bridge layout. `memory` / `fact` / `lesson`:
+ * the brain layout (`dreamTuning.layout: "brain"`), see `brain-layout.ts`.
+ */
+export type MemoryTarget = 'chat' | 'profile' | 'note' | 'memory' | 'fact' | 'lesson';
+
+/** A case write-up (`lesson`): the fields beyond text (the rule) and reason (the point). */
+export interface LessonFields {
+  title: string;
+  kind: '正例' | '反例';
+  domain: string;
+  story: string;
+  /** `YYYY-MM-DD`, the run's local date; part of the file name. */
+  date: string;
+}
 
 export interface MemoryAddition {
   kind: 'add';
@@ -20,6 +35,19 @@ export interface MemoryAddition {
   target: MemoryTarget;
   /** Topic slug, for `note`. */
   note?: string;
+  /** File slug, for `memory` / `fact` / `lesson`. */
+  name?: string;
+  /** One line for the index page, for `memory` / `fact`. */
+  description?: string;
+  /** Method principle (`P1`–`P5`), for `memory` / `lesson`. */
+  principle?: string;
+  /** Index page the line goes into, for `memory`. */
+  index?: string;
+  /** TOPICS section the line goes under, for `fact`. */
+  section?: string;
+  lesson?: LessonFields;
+  /** Set by the service for review marks in the brain layout, never by a proposal: write to the review file. */
+  reviewFile?: boolean;
   text: string;
   reason: string;
   sources: DreamSourceRef[];
@@ -33,6 +61,8 @@ export interface MemoryFlag {
   kind: 'merge' | 'conflict' | 'stale';
   scopeId: string;
   ids: Array<{ id: string; where: 'profile' | 'chat'; text: string }>;
+  /** Brain layout: memory / lesson files the mark is about (stale / conflict only; never applied automatically). */
+  files?: string[];
   text?: string;
   reason: string;
   sources: DreamSourceRef[];
@@ -66,8 +96,13 @@ export interface ValidatedProposals {
 }
 
 export const MAX_MEMORY_PER_SCOPE = 20;
+/** Brain layout: the injected lists stay short — the rest belongs in memory files. */
+export const BRAIN_MAX_PROFILE_ENTRIES = 15;
+export const BRAIN_MAX_CHAT_ENTRIES = 8;
 export const MAX_SKILLS_PER_SCOPE = 3;
 const MAX_TEXT = 500;
+const MAX_DESCRIPTION_LINE = 160;
+const MAX_STORY = 1_500;
 const MAX_REASON = 300;
 const MAX_SKILL_BODY = 20_000;
 const MAX_DESCRIPTION = 300;
@@ -105,6 +140,21 @@ export interface ValidateContext {
   skills: readonly SkillSummary[];
   /** Already proposed in an earlier batch (merged, open or rejected). */
   isPublished: (hash: string) => boolean;
+  /** `dreamTuning.layout`; absent: `bridge`. */
+  layout?: 'bridge' | 'brain';
+  /** Brain layout only: what a proposal may point at. */
+  brain?: BrainContext;
+}
+
+export interface BrainContext {
+  /** Index pages a `memory` line may go into (`notes/memory/playbook-*.md`, TOPICS). */
+  indexes: readonly string[];
+  /** `## ` headings of TOPICS a `fact` line may go under. */
+  sections: readonly string[];
+  /** Existing memory / lesson files a stale / conflict mark may name. */
+  files: ReadonlySet<string>;
+  /** The run's local date, `YYYY-MM-DD`. */
+  today: string;
 }
 
 export function validateDreamProposals(
@@ -132,6 +182,16 @@ export function validateDreamProposals(
     if (seen.has(result.hash) || ctx.isPublished(result.hash)) {
       reject('memory', '与已提交过的条目重复');
       continue;
+    }
+    if (result.kind === 'add' && ctx.layout === 'brain' && (result.target === 'chat' || result.target === 'profile')) {
+      const cap = result.target === 'profile' ? BRAIN_MAX_PROFILE_ENTRIES : BRAIN_MAX_CHAT_ENTRIES;
+      const have =
+        (result.target === 'profile' ? ctx.profileMemory.length : ctx.chatMemory.length) +
+        out.additions.filter((added) => added.target === result.target).length;
+      if (have >= cap) {
+        reject('memory', `${result.target === 'profile' ? '全局' : '本会话'}记忆已有 ${cap} 条，先用 merge 合并或改写成 memory`);
+        continue;
+      }
     }
     seen.add(result.hash);
     if (result.kind === 'add') out.additions.push(result);
@@ -178,6 +238,16 @@ function validateMemoryItem(
   if (action === 'add') {
     if (!text) return { error: '新增条目缺少内容' };
     let target = item.target;
+    const brain = ctx.layout === 'brain' ? ctx.brain : undefined;
+    if (brain && target === 'note') {
+      // The brain layout has no per-scope notes: a topic note is a fact page.
+      target = 'fact';
+      if (item.name === undefined) item.name = item.note;
+    }
+    if (target === 'memory' || target === 'fact' || target === 'lesson') {
+      if (!brain) return { error: `当前布局不支持 target ${target}` };
+      return validateBrainAddition(target, item, text, reason, sources, ctx.scopeId, brain);
+    }
     if (target !== 'chat' && target !== 'profile' && target !== 'note') return { error: '未知的 target' };
     let note: string | undefined;
     if (target === 'note') {
@@ -207,6 +277,28 @@ function validateMemoryItem(
       hash: hashOf(['add', target as string, target === 'profile' ? '' : ctx.scopeId, note ?? '', key]),
     };
   }
+  if ((action === 'conflict' || action === 'stale') && item.files !== undefined && item.ids === undefined) {
+    const brain = ctx.layout === 'brain' ? ctx.brain : undefined;
+    if (!brain) return { error: '当前布局不能按文件标记' };
+    if (!Array.isArray(item.files) || item.files.length === 0 || item.files.length > 5) return { error: 'files 缺失或过多' };
+    const files: string[] = [];
+    for (const file of item.files) {
+      const path = typeof file === 'string' ? file.trim() : '';
+      if (!BRAIN_FILE_RE.test(path) || !brain.files.has(path)) return { error: `引用了不存在的记忆文件 ${String(file).slice(0, 80)}` };
+      if (!files.includes(path)) files.push(path);
+    }
+    if (action === 'conflict' && !text) return { error: '冲突标记需要写出新的说法' };
+    return {
+      kind: action,
+      scopeId: ctx.scopeId,
+      ids: [],
+      files,
+      ...(text ? { text } : {}),
+      reason,
+      sources,
+      hash: hashOf([action, 'files', ...[...files].sort(), text ? normalizeText(text) : '']),
+    };
+  }
   if (action === 'merge' || action === 'conflict' || action === 'stale') {
     if (!Array.isArray(item.ids) || item.ids.length === 0 || item.ids.length > 10) return { error: 'ids 缺失或过多' };
     const ids: MemoryFlag['ids'] = [];
@@ -231,6 +323,63 @@ function validateMemoryItem(
     };
   }
   return { error: '未知的 action' };
+}
+
+function validateBrainAddition(
+  target: 'memory' | 'fact' | 'lesson',
+  item: Record<string, unknown>,
+  text: string,
+  reason: string,
+  sources: DreamSourceRef[],
+  scopeId: string,
+  brain: BrainContext,
+): MemoryAddition | { error: string } {
+  const name = typeof item.name === 'string' ? item.name.trim() : '';
+  if (!BRAIN_SLUG_RE.test(name)) return { error: 'name 不合法（小写字母、数字、连字符）' };
+  const principle = typeof item.principle === 'string' ? item.principle.trim().toUpperCase() : '';
+  if (principle && !PRINCIPLE_RE.test(principle)) return { error: 'principle 不合法（P1–P5）' };
+  const key = normalizeText(text);
+  const base = { kind: 'add' as const, scopeId, target, name, text, reason, sources };
+  if (target === 'lesson') {
+    if (!principle) return { error: '案例要写归属原则' };
+    const title = cleanLine(item.title, 80);
+    const domain = cleanLine(item.domain, 40);
+    const story = cleanLine(item.story, MAX_STORY);
+    const kind = item.kind === '正例' || item.kind === '反例' ? item.kind : undefined;
+    if (!title || !domain || !story || !kind) return { error: '案例缺少标题、领域、经过或类型' };
+    const secret = findSecret(`${title}
+${story}`);
+    if (secret) return { error: `疑似包含凭证（${secret}）` };
+    return {
+      ...base,
+      principle,
+      lesson: { title, kind, domain, story, date: brain.today },
+      hash: hashOf(['add', target, name, key]),
+    };
+  }
+  const description = cleanLine(item.description, MAX_DESCRIPTION_LINE);
+  if (!description) return { error: '缺少写进索引的一句话说明' };
+  const secret = findSecret(description);
+  if (secret) return { error: `疑似包含凭证（${secret}）` };
+  if (target === 'memory') {
+    const index = typeof item.index === 'string' ? item.index.trim() : '';
+    if (!brain.indexes.includes(index)) return { error: `index 不在可选的索引页里：${index.slice(0, 80)}` };
+    return {
+      ...base,
+      description,
+      ...(principle ? { principle } : {}),
+      index,
+      hash: hashOf(['add', target, name, key]),
+    };
+  }
+  const section = typeof item.section === 'string' ? item.section.trim() : '';
+  if (section && !brain.sections.includes(section)) return { error: `section 不在 TOPICS 的分节里：${section.slice(0, 80)}` };
+  return {
+    ...base,
+    description,
+    ...(section ? { section } : {}),
+    hash: hashOf(['add', target, name, key]),
+  };
 }
 
 function validateSkillItem(raw: unknown, ctx: ValidateContext): SkillProposal | { error: string } {

@@ -7,6 +7,23 @@ import { describeGhFailure, findPullRequestForBranch } from '../git/pr';
 import { maskUrlCredentials } from '../knowledge/libraries';
 import { defaultMemoryHeader, parseMemoryEntries, parseSkillHeader, sanitizeScopeId } from '../knowledge/store';
 import { isPlausibleGitUrl } from '../knowledge/sync';
+import {
+  BRAIN_LESSONS_INDEX,
+  BRAIN_REVIEW_FILE,
+  BRAIN_TOPICS,
+  brainLessonPath,
+  brainMemoryPath,
+  hrefFromIndex,
+  indexLine,
+  insertInSection,
+  insertIndexRow,
+  isBrainIndexPath,
+  isPlaybookSection,
+  lessonIndexRow,
+  renderLesson,
+  renderMemoryFile,
+  type BrainLesson,
+} from './brain-layout';
 import { normalizeText, type MemoryAddition, type MemoryFlag, type SkillProposal } from './proposal';
 
 /**
@@ -32,8 +49,13 @@ const CLONE_TIMEOUT_MS = 120_000;
 const PUSH_TIMEOUT_MS = 120_000;
 const GH_TIMEOUT_MS = 60_000;
 
-/** `MEMORY.md`, `chats/<scope>.md`, `notes/<scope>/<topic>.md` — nothing else in the knowledge repo. */
-const KNOWLEDGE_PATH_RE = /^(?:MEMORY\.md|chats\/[\w.-]+\.md|notes\/[\w.-]+\/[a-z0-9][a-z0-9-]*\.md)$/;
+/**
+ * `MEMORY.md`, `chats/<scope>.md`, `notes/<scope>/<topic>.md`, and in the brain
+ * layout `notes/memory/<name>.md`, `notes/lessons/<date>-<name>.md`, the lessons
+ * index and the review file — nothing else in the knowledge repo.
+ */
+const KNOWLEDGE_PATH_RE =
+  /^(?:MEMORY\.md|chats\/[\w.-]+\.md|notes\/[\w.-]+\/[a-z0-9][a-z0-9-]*\.md|notes\/memory\/[A-Za-z0-9][\w-]*\.md|notes\/lessons\/(?:\d{4}-\d{2}-\d{2}-[a-z0-9][a-z0-9-]*|README)\.md|notes\/dream-review\.md)$/;
 
 export function dreamBranch(batchId: string): string {
   return `dream/${batchId}`;
@@ -91,12 +113,23 @@ export async function prepareCheckout(
 export async function writeKnowledgeDraft(
   dir: string,
   additions: readonly MemoryAddition[],
+  meta: { batchId?: string } = {},
 ): Promise<{ files: string[]; written: MemoryAddition[]; duplicates: MemoryAddition[]; errors: string[] }> {
   const files = new Set<string>();
   const written: MemoryAddition[] = [];
   const duplicates: MemoryAddition[] = [];
   const errors: string[] = [];
   for (const addition of additions) {
+    if (addition.target === 'memory' || addition.target === 'fact' || addition.target === 'lesson') {
+      const result = await writeBrainAddition(dir, addition, meta.batchId ?? '');
+      if ('error' in result) errors.push(result.error);
+      else if (result.duplicate) duplicates.push(addition);
+      else {
+        for (const file of result.files) files.add(file);
+        written.push(addition);
+      }
+      continue;
+    }
     const rel = knowledgePath(addition);
     if (!KNOWLEDGE_PATH_RE.test(rel)) {
       errors.push(`路径越界：${rel}`);
@@ -117,8 +150,9 @@ export async function writeKnowledgeDraft(
     const taken = new Set(entries.map((entry) => entry.id));
     let id = randomBytes(3).toString('hex');
     while (taken.has(id)) id = randomBytes(3).toString('hex');
-    const header =
-      addition.target === 'note'
+    const header = addition.reviewFile
+      ? '# 梦境整理待确认\n\n过时、冲突等标记，由管理员在确认卡片上处理；处理完的条目会删掉。\n'
+      : addition.target === 'note'
         ? `# ${addition.note}\n\n梦境整理归纳的项目事实，范围 \`${addition.scopeId}\`。\n`
         : defaultMemoryHeader(
             addition.target === 'profile' ? { kind: 'profile' } : { kind: 'chat', scopeId: addition.scopeId },
@@ -130,6 +164,96 @@ export async function writeKnowledgeDraft(
     written.push(addition);
   }
   return { files: [...files], written, duplicates, errors };
+}
+
+/**
+ * Brain layout: write one `memory` / `fact` / `lesson` and its index line.
+ * A memory or fact whose file exists gets the text appended as a bullet (no
+ * second index line); a lesson whose file exists is a duplicate.
+ */
+async function writeBrainAddition(
+  dir: string,
+  addition: MemoryAddition,
+  batchId: string,
+): Promise<{ files: string[]; duplicate?: boolean } | { error: string }> {
+  const rel = knowledgePath(addition);
+  const file = await checkedFile(dir, rel);
+  if (!file) return { error: `路径越界：${rel}` };
+  const current = await readIfExists(file);
+  const refs = addition.sources.map((ref) => ref.ref).join('、');
+  const key = normalizeText(addition.text);
+  if (current !== undefined) {
+    if (addition.target === 'lesson' || normalizeText(current).includes(key)) return { files: [], duplicate: true };
+    const taken = new Set(parseMemoryEntries(current).map((entry) => entry.id));
+    let id = randomBytes(3).toString('hex');
+    while (taken.has(id)) id = randomBytes(3).toString('hex');
+    const why = addition.target === 'memory' ? `（Why: ${addition.reason}）` : '';
+    await writeFile(file, `${current.replace(/\s*$/, '')}\n- [${id}] ${addition.text}${why}\n`, 'utf8');
+    return { files: [rel] };
+  }
+  let indexRel: string;
+  let update: (text: string) => string;
+  let content: string;
+  if (addition.target === 'lesson') {
+    const lesson: BrainLesson = {
+      title: addition.lesson!.title,
+      date: addition.lesson!.date,
+      domain: addition.lesson!.domain,
+      kind: addition.lesson!.kind,
+      principle: addition.principle ?? '',
+      story: addition.lesson!.story,
+      rule: addition.text,
+      point: addition.reason,
+      batchId,
+      sources: refs,
+    };
+    content = renderLesson(lesson);
+    indexRel = BRAIN_LESSONS_INDEX;
+    update = (text) => insertIndexRow(text, lessonIndexRow(lesson, rel));
+  } else if (addition.target === 'memory') {
+    content = renderMemoryFile({
+      name: addition.name!,
+      description: addition.description!,
+      type: 'feedback',
+      layer: 'playbook',
+      ...(addition.principle ? { principle: addition.principle } : {}),
+      batchId,
+      body: `${addition.text}\n\n**Why:** ${addition.reason}\n\n来源：梦境整理批次 ${batchId}（${refs}）`,
+    });
+    indexRel = addition.index!;
+    if (!isBrainIndexPath(indexRel)) return { error: `索引页不合法：${indexRel}` };
+    const line = indexLine(addition.description!, hrefFromIndex(indexRel, rel), `${addition.principle ? `${addition.principle}；` : ''}梦境整理 ${batchId}`);
+    update = (text) => insertInSection(text, isPlaybookSection, line);
+  } else {
+    content = renderMemoryFile({
+      name: addition.name!,
+      description: addition.description!,
+      type: 'reference',
+      layer: 'reference',
+      batchId,
+      body: `梦境整理归纳的项目事实，按主题追加。\n\n- [${randomBytes(3).toString('hex')}] ${addition.text}`,
+    });
+    indexRel = BRAIN_TOPICS;
+    const line = indexLine(addition.description!, hrefFromIndex(indexRel, rel), `梦境整理 ${batchId}`);
+    const section = addition.section;
+    update = (text) => insertInSection(text, (heading) => heading === section, line);
+  }
+  const indexFile = await checkedFile(dir, indexRel);
+  if (!indexFile) return { error: `路径越界：${indexRel}` };
+  const indexText = (await readIfExists(indexFile)) ?? '';
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, content, 'utf8');
+  await mkdir(dirname(indexFile), { recursive: true });
+  await writeFile(indexFile, update(indexText), 'utf8');
+  return { files: [rel, indexRel] };
+}
+
+/** The absolute path of `rel` in the checkout, when it is allowed and not a symlink or outside. */
+async function checkedFile(dir: string, rel: string): Promise<string | undefined> {
+  if (!KNOWLEDGE_PATH_RE.test(rel)) return undefined;
+  const file = join(dir, ...rel.split('/'));
+  if (!(await isInsideReal(dir, dirname(file))) || (await isSymlink(file))) return undefined;
+  return file;
 }
 
 /** One `- [id] text` bullet. */
@@ -163,6 +287,7 @@ export async function applyFlagsDraft(
 }
 
 async function applyFlag(dir: string, flag: MemoryFlag): Promise<{ file: string } | { reason: string }> {
+  if (flag.files && flag.files.length > 0) return { reason: '记忆文件由管理员在确认卡片上处理' };
   if (flag.kind === 'conflict') return { reason: '冲突只做标记' };
   const where = new Set(flag.ids.map((entry) => entry.where));
   if (where.size !== 1) return { reason: '条目跨全局和本会话，不自动改' };
@@ -201,7 +326,12 @@ async function applyFlag(dir: string, flag: MemoryFlag): Promise<{ file: string 
   return { file: rel };
 }
 
-export function knowledgePath(addition: Pick<MemoryAddition, 'target' | 'scopeId' | 'note'>): string {
+export function knowledgePath(
+  addition: Pick<MemoryAddition, 'target' | 'scopeId' | 'note' | 'name' | 'lesson' | 'reviewFile'>,
+): string {
+  if (addition.reviewFile) return BRAIN_REVIEW_FILE;
+  if (addition.target === 'memory' || addition.target === 'fact') return brainMemoryPath(addition.name ?? '');
+  if (addition.target === 'lesson') return brainLessonPath(addition.lesson?.date ?? '', addition.name ?? '');
   if (addition.target === 'profile') return 'MEMORY.md';
   const scope = sanitizeScopeId(addition.scopeId);
   return addition.target === 'chat' ? `chats/${scope}.md` : `notes/${scope}/${addition.note ?? ''}.md`;
