@@ -83,6 +83,8 @@ export interface PendingResume {
   card?: object;
   resumeAt: number;
   limitType?: string;
+  /** When the quota resets, if the agent said so (`quota` only). */
+  resetsAt?: number;
   /**
    * `quota` (default): the plan's quota ran out. `interrupted`: the run was
    * killed or the bridge went down; it resumes from its task ledger.

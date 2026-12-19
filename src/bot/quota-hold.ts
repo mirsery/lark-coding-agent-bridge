@@ -1,5 +1,5 @@
 import type { RunLimit, Terminal } from '../card/run-state';
-import { formatMoment, limitLabel, RESUME_GRACE_MS } from './auto-resume';
+import { formatMoment, limitLabel, RESUME_GRACE_MS, type PendingResume } from './auto-resume';
 
 /** The plan quota is spent until `until` (epoch ms). */
 export interface QuotaHoldState {
@@ -26,6 +26,21 @@ export class QuotaHold {
     }
     if (terminal !== 'paused' || !limit?.resetsAt || limit.resetsAt <= now) return;
     this.state = { until: limit.resetsAt, ...(limit.limitType ? { limitType: limit.limitType } : {}) };
+  }
+
+  /**
+   * Rebuild the hold after a restart from the quota resumes still pending.
+   * Only a known reset counts: `resetsAt`, or — for entries saved before it
+   * was recorded — a `limitType`, whose resume time is the reset plus grace.
+   */
+  restore(resumes: readonly PendingResume[], now = Date.now()): void {
+    for (const r of resumes) {
+      if ((r.kind ?? 'quota') !== 'quota') continue;
+      const until = r.resetsAt ?? (r.limitType ? r.resumeAt - RESUME_GRACE_MS : undefined);
+      if (until === undefined || until <= now) continue;
+      if (this.state && this.state.until >= until) continue;
+      this.state = { until, ...(r.limitType ? { limitType: r.limitType } : {}) };
+    }
   }
 
   /** The hold in force at `now`, if any. */
