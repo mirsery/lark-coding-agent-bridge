@@ -9,6 +9,7 @@ import { buildAgentPrompt } from '../../../src/agent/prompt.js';
 import { evaluateRunPolicy } from '../../../src/policy/run-policy.js';
 import { SessionCatalog } from '../../../src/session/catalog.js';
 import { SessionStore } from '../../../src/session/store.js';
+import { log } from '../../../src/core/logger.js';
 import { WorkspaceStore } from '../../../src/workspace/store.js';
 import { FakeAgentAdapter } from '../../helpers/fake-agent.js';
 import { createTmpProfile, type TmpProfile } from '../../helpers/tmp-profile.js';
@@ -358,6 +359,64 @@ describe('会话智能压缩 in the IM flow', () => {
 });
 
 describe('自动切档 in the IM flow', () => {
+  it.each(['observe', 'apply'] as const)('IM-06 selects the first turn in %s mode', async (mode) => {
+    const h = await createHarness();
+    h.profileConfig.preferences.effort = 'high';
+    if (mode === 'apply') h.profileConfig.preferences.currentTurnEffort = mode;
+    h.agent.setEvents([[{ type: 'done', sessionId: 'sess-1', terminationReason: 'normal' }]]);
+    const effort = mode === 'apply' ? 'medium' : 'high';
+    const logging = vi.spyOn(log, 'info');
+    try {
+      await startTestBridge(h);
+      await h.channel.handlers.message?.(message({ messageId: 'om_1', content: '@Bridge 什么是消息去重？' }));
+      await waitFor(() => h.agent.runOptions.length === 1);
+      expect(h.agent.runOptions[0]?.effort).toBe(effort);
+      expect(logging).toHaveBeenCalledWith('session', 'effort-decision', expect.objectContaining({
+        mode, proposedEffort: 'medium', effort, resumed: false,
+      }));
+    } finally {
+      logging.mockRestore();
+    }
+  });
+
+  it('IM-06 keeps the previous effort for a short follow-up in the same session', async () => {
+    const h = await createHarness();
+    h.profileConfig.preferences.effort = 'medium';
+    h.profileConfig.preferences.currentTurnEffort = 'apply';
+    h.agent.setEvents([
+      [{ type: 'system', sessionId: 'sess-1' }, { type: 'done', sessionId: 'sess-1', terminationReason: 'normal' }],
+      [{ type: 'done', sessionId: 'sess-1', terminationReason: 'normal' }],
+    ]);
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message({ messageId: 'om_1', content: '@Bridge 排查这个超时问题' }));
+    await waitFor(() => h.sessions.getRaw('oc_chat')?.sessionId === 'sess-1');
+    await h.channel.handlers.message?.(message({ messageId: 'om_2', content: '@Bridge 继续' }));
+    await waitFor(() => h.agent.runOptions.length === 2);
+    expect(h.agent.runOptions.map(({ effort }) => effort)).toEqual(['high', 'high']);
+    expect(h.agent.runOptions[1]?.sessionId).toBe('sess-1');
+  });
+
+  it('IM-06 does not inherit a previous effort after session rotation', async () => {
+    const h = await createHarness();
+    h.profileConfig.preferences.effort = 'medium';
+    h.profileConfig.preferences.currentTurnEffort = 'apply';
+    h.agent.setEvents([
+      [
+        { type: 'system', sessionId: 'sess-1' },
+        { type: 'text', delta: '已完成。\n[[NEW_SESSION: 已完成]]' },
+        { type: 'done', sessionId: 'sess-1', terminationReason: 'normal' },
+      ],
+      [{ type: 'done', sessionId: 'sess-2', terminationReason: 'normal' }],
+    ]);
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message({ messageId: 'om_1', content: '@Bridge 排查这个超时问题' }));
+    await waitFor(() => h.sessions.getRaw('oc_chat')?.sessionId === 'sess-1');
+    await h.channel.handlers.message?.(message({ messageId: 'om_2', content: '@Bridge 继续' }));
+    await waitFor(() => h.agent.runOptions.length === 2);
+    expect(h.agent.runOptions[1]?.sessionId).toBeUndefined();
+    expect(h.agent.runOptions.map(({ effort }) => effort)).toEqual(['high', 'medium']);
+  });
+
   it('runs the next turn at the level the answer asked for, then falls back to the default', async () => {
     shown.length = 0;
     const h = await createHarness();

@@ -124,6 +124,7 @@ import {
   effortRequest,
   stripEffortMarker,
 } from '../session/effort-marker';
+import { recommendCurrentTurnEffort } from '../session/current-turn-effort';
 import { pickTurnStage, stageRequest, stageSpec, type StagedMessage, type StageState } from '../session/stage-model';
 import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
@@ -2049,6 +2050,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // and must not use up the level the last answer asked for) and while
   // `/effort` pins the conversation.
   const effortPrefs = controls.profileConfig.preferences;
+  const currentTurnEffortMode = effortPrefs.currentTurnEffort ?? 'observe';
   const effortLevels = supportedEfforts(agentKind);
   const lightBatch = isLightEffortTurn(effortPrefs, batch.map((m) => m.content));
   const autoEffortOn =
@@ -2080,7 +2082,12 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       : []),
     ...(smartSession ? [SMART_SESSION_INSTRUCTION] : []),
     ...(autoEffortOn
-      ? [autoEffortInstruction({ levels: effortLevels, current: autoEffort ?? baseEffort, base: baseEffort })]
+      ? [autoEffortInstruction({
+          levels: effortLevels,
+          base: baseEffort,
+          current: autoEffort ?? baseEffort,
+          chooseCurrentTurn: currentTurnEffortMode === 'apply',
+        })]
       : []),
   ];
   const extraInstructions = instructions.length > 0 ? instructions : undefined;
@@ -2285,6 +2292,16 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // A process still serving this scope (background work) would be retired by
   // a different effort; the light rule is not worth killing that work for.
   const lightTurn = !rotationBlocked && lightBatch;
+  const currentTurnEligible = autoEffortOn && !rotationBlocked && !stage &&
+    batch.every((message) => message.rawContentType === 'text');
+  const botMentionPrefix = channel.botIdentity?.name ? `@${channel.botIdentity.name} ` : undefined;
+  const currentTurnRecommendation = currentTurnEligible
+    ? recommendCurrentTurnEffort(
+        batch.map(({ content }) => botMentionPrefix && content.startsWith(botMentionPrefix)
+          ? content.slice(botMentionPrefix.length) : content),
+        resourceItems.length > 0 || quoteTargets.length > 0 || quotes.length > 0,
+      )
+    : undefined;
   // Button payloads belong to the session that created the card.
   const handoff = batch.some((msg) => msg.rawContentType === 'card_action') ? undefined : agentHandoff;
   // Match participants and permissions without binding the history to CLI
@@ -2329,6 +2346,12 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     ...(restrictedCwd ? { cwd: restrictedCwd } : {}),
     ...(lightTurn ? { lightTurn } : {}),
     ...(autoEffort ? { autoEffort } : {}),
+    ...(currentTurnEligible ? { currentTurnEffort: {
+      mode: currentTurnEffortMode,
+      ...(currentTurnRecommendation && (currentTurnRecommendation === 'follow-up' || effortLevels.includes(currentTurnRecommendation))
+        ? { recommendation: currentTurnRecommendation } : {}),
+      ...(autoState?.previous ? { previous: autoState.previous } : {}),
+    } } : {}),
     ...(stage ? { stage } : {}),
     ...(readHook ? { readHook } : {}),
     ...(knowledgeSwap ? { knowledge: knowledgeSwap } : {}),
@@ -2390,7 +2413,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   }
   // The asked-for level is spent; what this turn ran at is kept for a turn
   // that arrives while its background work is still running.
-  if (autoEffortOn) autoEfforts.set(scope, flow.effortSource === 'auto' && flow.effort ? { ran: flow.effort } : {});
+  if (autoEffortOn) autoEfforts.set(scope, {
+    ...(flow.effort ? { previous: flow.effort } : {}),
+    ...(flow.effortSource === 'auto' && flow.effort ? { ran: flow.effort } : {}),
+  });
   // Likewise the stage: spent, but kept as the one this turn ran in.
   if (stage) stageStates.set(scope, { ran: stage.name });
   else stageStates.delete(scope);

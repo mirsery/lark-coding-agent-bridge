@@ -23,6 +23,7 @@ import { log } from '../core/logger';
 import { findLedger } from './task-ledger';
 import { type EffortLevel, type EffortSource, pickTurnEffort, type SmartSessionSettings } from '../config/schema';
 import type { TurnStage } from '../session/stage-model';
+import type { CurrentTurnRecommendation } from '../session/current-turn-effort';
 import type { SessionCatalog } from '../session/catalog';
 import {
   decideRotation,
@@ -73,6 +74,11 @@ export interface StartRunFlowInput {
    * starts a fresh one (`/new`, `/cd`, 会话智能压缩).
    */
   autoEffort?: EffortLevel;
+  currentTurnEffort?: {
+    mode: 'observe' | 'apply';
+    recommendation?: CurrentTurnRecommendation;
+    previous?: EffortLevel;
+  };
   /** 按阶段切模型: the stage this turn runs in — its model replaces the profile's. */
   stage?: TurnStage;
   /** 会话智能压缩: see AgentRunOptions.compactWindowTokens. */
@@ -266,7 +272,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
   }
   // Read after 会话智能压缩: a rotated conversation has dropped its override.
   const sessionEffort = input.sessions.getEffort(input.scopeId);
-  const picked = pickTurnEffort({
+  const effortInput: Parameters<typeof pickTurnEffort>[0] = {
     prefs: input.profileConfig.preferences,
     chatId: input.scope.chatId,
     light: input.lightTurn,
@@ -277,8 +283,25 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
       : sessionEffort
         ? { override: { level: sessionEffort, source: 'session' as const } }
         : {}),
-  });
+  };
+  const current = input.currentTurnEffort;
+  const proposedLevel = current?.recommendation === 'follow-up'
+    ? (resumeFrom ? effortInput.auto ?? current.previous : undefined)
+    : current?.recommendation;
+  const baseline = pickTurnEffort(effortInput);
+  const proposed = proposedLevel ? pickTurnEffort({ ...effortInput, auto: proposedLevel }) : baseline;
+  const picked = current?.mode === 'apply' ? proposed : baseline;
   const effort = resolveEffortArg(input.profileConfig.agentKind, picked.level);
+  if (current) {
+    log.info('session', 'effort-decision', {
+      scope: input.scopeId,
+      mode: current.mode,
+      reason: current.recommendation ?? 'unclassified',
+      proposedEffort: resolveEffortArg(input.profileConfig.agentKind, proposed.level) ?? 'cli-default',
+      effort: effort ?? 'cli-default',
+      resumed: Boolean(resumeFrom),
+    });
+  }
   const effortSource = effort ? picked.source : undefined;
   const sessionId = descriptor.sessionHandle === 'sessionId' ? resumeFrom : undefined;
   const threadId = descriptor.sessionHandle === 'threadId' ? resumeFrom : undefined;

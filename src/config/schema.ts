@@ -166,6 +166,8 @@ export interface AppPreferences {
    * means back to the default). Default on; `false` turns it off.
    */
   autoEffort?: boolean;
+  /** Current-message effort selection. Observe logs the decision without applying it. Default: observe. */
+  currentTurnEffort?: 'observe' | 'apply';
   /**
    * 按阶段切模型: named stages of a multi-turn workflow, each with its own
    * model (and optionally effort / fallback models), e.g.

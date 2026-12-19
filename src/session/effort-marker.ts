@@ -16,6 +16,8 @@ import type { EffortLevel } from '../config/schema';
 export interface AutoEffortState {
   next?: EffortLevel;
   ran?: EffortLevel;
+  /** Actual level of the last ordinary turn, for explicit continuations. */
+  previous?: EffortLevel;
 }
 
 /** The marker on a line of its own, anywhere — it may sit before or after `[[NEW_SESSION…]]`. */
@@ -52,16 +54,20 @@ export function stripEffortMarker(text: string, streaming = false): string {
 /** Standing instruction for the agent while 自动切档 is on. */
 export function autoEffortInstruction(input: {
   levels: readonly EffortLevel[];
-  current: EffortLevel | undefined;
+  current?: EffortLevel;
   base: EffortLevel | undefined;
+  chooseCurrentTurn?: boolean;
 }): string {
   const base = input.base ?? 'CLI 默认';
-  const current = input.current ?? base;
+  const effort = input.chooseCurrentTurn
+    ? `默认推理强度（effort）是 ${base}。`
+    : `本轮推理强度（effort）是 ${input.current ?? base}，默认是 ${base}。`;
+  const fallback = input.chooseCurrentTurn ? 'bridge 会结合新消息判断。' : '不写就回到默认。';
   return (
-    `本轮推理强度（effort）是 ${current}，默认是 ${base}。` +
+    effort +
     '如果你判断这个会话的下一条消息需要不同的档位——比如接下来要做跨模块排查、方案设计、难定位的 bug，需要更高档；' +
     '只是确认、闲聊、发面板，用低档就够——在最终回复的最后单独一行写 ' +
-    `\`[[EFFORT: ${input.levels.join('|')}]]\`。只对下一轮生效，不写就回到默认，所以连续几轮都要高档就每轮都写。` +
+    `\`[[EFFORT: ${input.levels.join('|')}]]\`。该建议只对下一轮生效。${fallback}` +
     '默认档位合适时不要写；最高档只留给极难的问题。这个标记对用户不可见，不要在正文里提到它。'
   );
 }

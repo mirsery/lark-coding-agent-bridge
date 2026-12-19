@@ -666,6 +666,7 @@ function normalizePreferences(
     memoryPressureGate,
     codingBoardRoots,
     topicSessionRetentionMonths,
+    currentTurnEffort,
     ...rest
   } = preferences ?? {};
   if (codingBoardRoots !== undefined && (!Array.isArray(codingBoardRoots) || !codingBoardRoots.every(r => typeof r === 'string'))) {
@@ -683,8 +684,12 @@ function normalizePreferences(
   ) {
     throw new Error('preferences.topicSessionRetentionMonths must be a non-negative integer');
   }
+  if (currentTurnEffort !== undefined && currentTurnEffort !== 'observe' && currentTurnEffort !== 'apply') {
+    throw new Error('preferences.currentTurnEffort must be observe or apply');
+  }
   return {
     ...rest,
+    ...(currentTurnEffort !== undefined ? { currentTurnEffort } : {}),
     ...(forceReplyInThread !== undefined ? { forceReplyInThread } : {}),
     ...(memoryPressureGate !== undefined ? { memoryPressureGate } : {}),
     ...(codingBoardRoots?.length ? { codingBoardRoots } : {}),
