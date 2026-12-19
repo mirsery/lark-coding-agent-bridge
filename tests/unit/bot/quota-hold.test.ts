@@ -26,6 +26,29 @@ describe('QuotaHold', () => {
     expect(hold.active(NOW)).toBeUndefined();
   });
 
+  it('rebuilds the hold after a restart from pending quota resumes', () => {
+    const base = { chatId: 'oc', chatType: 'p2p' as const, senderId: 'ou', originMessageId: 'om', attempt: 1, createdAt: NOW };
+    const hold = new QuotaHold();
+    hold.restore(
+      [
+        // saved before resetsAt was recorded: reset = resumeAt - grace
+        { ...base, scope: 'a', kind: 'quota', limitType: 'five_hour', resumeAt: NOW + 3_600_000 + RESUME_GRACE_MS },
+        // later reset wins
+        { ...base, scope: 'b', kind: 'quota', limitType: 'five_hour', resetsAt: NOW + 7_200_000, resumeAt: NOW + 7_260_000 },
+        // unknown reset, interrupted run, past reset: ignored
+        { ...base, scope: 'c', kind: 'quota', resumeAt: NOW + 9_000_000 },
+        { ...base, scope: 'd', kind: 'interrupted', resumeAt: NOW + 9_000_000 },
+        { ...base, scope: 'e', kind: 'quota', limitType: 'five_hour', resetsAt: NOW - 1, resumeAt: NOW + 59_999 },
+      ],
+      NOW,
+    );
+    expect(hold.active(NOW)).toEqual({ until: NOW + 7_200_000, limitType: 'five_hour' });
+
+    const empty = new QuotaHold();
+    empty.restore([{ ...base, scope: 'c', kind: 'quota', resumeAt: NOW + 9_000_000 }], NOW);
+    expect(empty.active(NOW)).toBeUndefined();
+  });
+
   it('lifts the hold once a run gets through again', () => {
     const hold = new QuotaHold();
     hold.observe('paused', { resetsAt: NOW + 3_600_000, at: NOW }, NOW);

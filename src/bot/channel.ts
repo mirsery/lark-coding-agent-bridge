@@ -468,6 +468,9 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   await autoResumer.load();
   // Quota spent with a known reset: new messages wait for it (quota-hold.ts).
   const quotaHold = new QuotaHold();
+  // The hold lives in memory; a restart during a spent quota rebuilds it from
+  // the quota resumes still on disk, so the first message after it waits too.
+  quotaHold.restore(autoResumer.list());
   const quotaHoldTimers = new Set<NodeJS.Timeout>();
   const clearQuotaHoldTimers = (): void => {
     for (const timer of quotaHoldTimers) clearTimeout(timer);
@@ -3250,6 +3253,7 @@ function scheduleAutoResume(input: {
         : {}),
       resumeAt: resumeAtFor(limit),
       ...(limit.limitType ? { limitType: limit.limitType } : {}),
+      ...(limit.resetsAt ? { resetsAt: limit.resetsAt } : {}),
       kind: 'quota',
     });
     return;
