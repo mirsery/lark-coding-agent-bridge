@@ -24,11 +24,12 @@ import type { RunExecution, SubmitRunInput } from '../runtime/run-executor';
 import type { SessionCatalog, SessionCatalogEntry } from '../session/catalog';
 import { acquireDreamLocks, type HeldDreamLocks } from './lock';
 import { buildDreamScopePrompt, type ReferenceNote } from './prompt';
-import { loadReferenceNotes } from './reference';
+import { loadBrainContext, loadReferenceNotes } from './reference';
 import { loadDreamTasks, tasksForScope, type DreamTask } from './tasks';
 import {
   parseDreamOutput,
   validateDreamProposals,
+  type BrainContext,
   type DreamRejection,
   type MemoryAddition,
   type MemoryFlag,
@@ -683,6 +684,10 @@ export class DreamService {
       loadReferenceNotes(this.deps.knowledge.dir, settings.referenceNotes),
       loadDreamTasks(this.deps.knowledge.dir, settings.taskList),
     ]);
+    const brain =
+      settings.layout === 'brain'
+        ? await loadBrainContext(this.deps.knowledge.dir, settings.referenceNotes, settings.auto.timezone, this.now())
+        : undefined;
     const deadline = this.now() + settings.maxRunMinutes * 60_000;
     const additions: MemoryAddition[] = [];
     const flags: MemoryFlag[] = [];
@@ -711,6 +716,7 @@ export class DreamService {
         referenceNotes,
         // matched on the conversation scope the ledger names, before any memory-scope mapping
         longTasks: tasksForScope(taskList, scope.scopeId),
+        ...(brain ? { brain } : {}),
         remainingMs: remaining,
         signal,
       });
@@ -804,6 +810,7 @@ export class DreamService {
       refine: boolean;
       referenceNotes: ReferenceNote[];
       longTasks: DreamTask[];
+      brain?: BrainContext;
       remainingMs: number;
       signal: AbortSignal;
     },
@@ -817,6 +824,7 @@ export class DreamService {
       refine: ctx.refine,
       referenceNotes: ctx.referenceNotes,
       longTasks: ctx.longTasks,
+      ...(ctx.brain ? { brain: { indexes: ctx.brain.indexes, sections: ctx.brain.sections } } : {}),
     });
     const answer = await this.runAgent(`dream:${batch}:${ordinal + 1}`, built.prompt, ctx.actor, ctx.remainingMs, ctx.signal);
     if ('error' in answer) return answer;
@@ -829,6 +837,7 @@ export class DreamService {
       chatMemory: ctx.chatMemory,
       skills: ctx.skills,
       isPublished: (hash) => this.state.isPublished(hash),
+      ...(ctx.brain ? { layout: 'brain' as const, brain: ctx.brain } : {}),
     });
   }
 
@@ -975,7 +984,7 @@ export class DreamService {
     if (signal.aborted) return this.saveTarget(id, { ...target, error: '已取消' });
     // 精炼 on: merge / stale rewrite the entries they name first; whatever
     // cannot be applied safely falls back to a review mark with its reason.
-    const refine = resolveDreamSettings(this.deps.appConfig().preferences?.dreamTuning).refine;
+    const { refine, layout } = resolveDreamSettings(this.deps.appConfig().preferences?.dreamTuning);
     const refined = refine ? await applyFlagsDraft(dir, input.flags) : { files: [], applied: [], skipped: [] };
     const skippedReason = new Map(refined.skipped.map((item) => [item.flag.hash, item.reason]));
     const toReview = refine ? refined.skipped.map((item) => item.flag) : input.flags;
@@ -991,8 +1000,9 @@ export class DreamService {
       reason: flag.reason,
       sources: flag.sources,
       hash: flag.hash,
+      ...(layout === 'brain' ? { reviewFile: true } : {}),
     }));
-    const draft = await writeKnowledgeDraft(dir, [...input.additions, ...reviewEntries]);
+    const draft = await writeKnowledgeDraft(dir, [...input.additions, ...reviewEntries], { batchId: id });
     draft.files = [...new Set([...refined.files, ...draft.files])];
     const written = draft.written.filter((item) => !reviewEntries.includes(item));
     const writtenFlags = toReview.filter((flag) => draft.written.some((item) => item.hash === flag.hash && reviewEntries.includes(item)));
@@ -1017,6 +1027,7 @@ export class DreamService {
       duplicates: draft.duplicates.length,
       rejected: input.rejected.filter((item) => item.kind !== 'skill'),
       legend: input.legend,
+      ...(layout === 'brain' ? { brain: true } : {}),
     });
     return this.commitTarget(
       id,

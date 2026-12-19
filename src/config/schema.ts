@@ -402,6 +402,14 @@ export interface DreamTuning {
    * reads the entries registered for that scope as extra material to distill.
    */
   taskList?: string;
+  /**
+   * Where proposals are written. `bridge` (default): `MEMORY.md`, `chats/` and
+   * per-scope `notes/<scope>/`. `brain`: the brain repository's own layout —
+   * one-file memories under `notes/memory/` with a line in a playbook / TOPICS
+   * page, case write-ups under `notes/lessons/` — so what a dream finds lands
+   * where the agent already reads.
+   */
+  layout?: 'bridge' | 'brain';
   /** 自动整理: hours a run may start in, `HH:MM-HH:MM` (may wrap midnight). Default `01:00-07:00`. */
   window?: string;
   /** IANA time zone of {@link window}. Default: the host's. */
@@ -446,6 +454,7 @@ export interface DreamSettings {
   refine: boolean;
   referenceNotes: string[];
   taskList?: string;
+  layout: 'bridge' | 'brain';
   auto: DreamAutoSettings;
 }
 
@@ -468,6 +477,7 @@ export const DREAM_DEFAULTS: DreamSettings = {
   minIdleMinutes: 30,
   refine: false,
   referenceNotes: [],
+  layout: 'bridge',
   auto: DREAM_AUTO_DEFAULTS,
 };
 
@@ -787,6 +797,7 @@ export function resolveDreamSettings(tuning: DreamTuning | undefined): DreamSett
     refine: raw.refine === true,
     referenceNotes,
     ...(isSafeTaskList(taskList) ? { taskList } : {}),
+    layout: raw.layout === 'brain' ? 'brain' : 'bridge',
     auto: {
       window: (typeof raw.window === 'string' ? parseDreamWindow(raw.window) : undefined) ?? DREAM_AUTO_DEFAULTS.window,
       timezone: typeof raw.timezone === 'string' && isTimeZone(raw.timezone.trim()) ? raw.timezone.trim() : DREAM_AUTO_DEFAULTS.timezone,

@@ -1,6 +1,15 @@
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import { join, relative, isAbsolute } from 'node:path';
 import { isSafeReferenceNote } from '../config/schema';
+import {
+  BRAIN_FILE_RE,
+  BRAIN_LESSONS_DIR,
+  BRAIN_MEMORY_DIR,
+  BRAIN_TOPICS,
+  isBrainIndexPath,
+  sectionHeadings,
+} from './brain-layout';
+import type { BrainContext } from './proposal';
 import type { ReferenceNote } from './prompt';
 import { maskSecrets } from './secrets';
 
@@ -46,5 +55,38 @@ export async function readKnowledgeFile(dir: string, path: string): Promise<stri
     return await readFile(real, 'utf8');
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * Brain layout: what a proposal may point at — the index pages among the
+ * reference notes (TOPICS when none is configured), the TOPICS sections, the
+ * memory and lesson files that exist, and the run's local date.
+ */
+export async function loadBrainContext(
+  dir: string,
+  referenceNotes: readonly string[],
+  timezone: string,
+  now: number,
+): Promise<BrainContext> {
+  const indexes = referenceNotes.filter(isBrainIndexPath);
+  const topics = await readKnowledgeFile(dir, BRAIN_TOPICS);
+  if (indexes.length === 0 && topics !== undefined) indexes.push(BRAIN_TOPICS);
+  const files = new Set<string>();
+  for (const sub of [BRAIN_MEMORY_DIR, BRAIN_LESSONS_DIR]) {
+    const names = await readdir(join(dir, ...sub.split('/'))).catch(() => [] as string[]);
+    for (const name of names) {
+      const path = `${sub}/${name}`;
+      if (BRAIN_FILE_RE.test(path)) files.add(path);
+    }
+  }
+  return { indexes, sections: topics ? sectionHeadings(topics) : [], files, today: localDate(now, timezone) };
+}
+
+function localDate(now: number, timezone: string): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
+  } catch {
+    return new Date(now).toISOString().slice(0, 10);
   }
 }
