@@ -1,6 +1,7 @@
 import type { AgentEvent } from '../agent/types';
 import { stripEffortMarker } from '../session/effort-marker';
 import { stripNewSessionMarker } from '../session/smart-session';
+import { readCardTitle } from './task-title';
 
 export type ToolStatus = 'running' | 'done' | 'error';
 
@@ -36,6 +37,8 @@ export interface RunState {
   blocks: Block[];
   subagent?: { parentToolUseId: string; tool?: string; description?: string; at: number };
   finalText?: string;
+  /** Topic supplied by the agent, projected out of the reply text. */
+  title?: string;
   reasoning: { content: string; active: boolean };
   footer: FooterStatus;
   terminal: Terminal;
@@ -310,7 +313,24 @@ export function stripSessionMarker(state: RunState): RunState {
   };
 }
 
-/** Every agent-side reply marker: `[[NO_REPLY]]` answers, a trailing `[[NEW_SESSION…]]`, `[[EFFORT: …]]`. */
+function projectCardTitle(state: RunState): RunState {
+  let title = state.title;
+  let changed = false;
+  const blocks = state.blocks.flatMap((block): Block[] => {
+    if (block.kind !== 'text') return [block];
+    const parsed = readCardTitle(block.content, block.streaming);
+    title = parsed.title ?? title;
+    if (parsed.text === block.content) return [block];
+    changed = true;
+    return parsed.text.trim() ? [{ ...block, content: parsed.text }] : [];
+  });
+  const final = state.finalText === undefined ? undefined : readCardTitle(state.finalText);
+  title = final?.title ?? title;
+  if (!changed && final?.text === state.finalText && title === state.title) return state;
+  return { ...state, blocks, title, finalText: final?.text.trim() ? final.text : undefined };
+}
+
+/** Remove agent control markers before sending the reply to the user. */
 export function stripControlMarkers(state: RunState): RunState {
-  return stripNoReply(stripSessionMarker(state));
+  return stripNoReply(stripSessionMarker(projectCardTitle(state)));
 }

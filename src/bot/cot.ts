@@ -2,6 +2,7 @@ import type { AgentEvent } from '../agent/types';
 import type { CotMessagesMode, TenantBrand } from '../config/schema';
 import { log } from '../core/logger';
 import { toolHeaderText } from '../card/tool-render';
+import { readCardTitle } from '../card/task-title';
 import type { RunState } from '../card/run-state';
 
 const ENDPOINTS: Record<TenantBrand, string> = {
@@ -270,6 +271,8 @@ export async function consumeCotEvents(
   let textMessageOpen = false;
   let textMessageIndex = 0;
   let textMessageId: string | undefined;
+  let rawText = '';
+  let visibleTextLength = 0;
   const toolBrief = new Map<string, { name: string; input: unknown }>();
   const reasoningMessageId = `reasoning-${publisher.runId}`;
   const finalStepId = `step-process-${publisher.runId}`;
@@ -334,22 +337,11 @@ export async function consumeCotEvents(
       }
       if (evt.type === 'text') {
         closeReasoningIfNeeded();
-        if (!textStepOpen) {
-          textStepOpen = true;
-          publisher.enqueue('STEP_STARTED', {
-            stepId: finalStepId,
-            stepName: '输出过程',
-          });
-        }
-        if (!textMessageOpen) {
-          textMessageOpen = true;
-          textMessageId = `text-${publisher.runId}-${++textMessageIndex}`;
-          publisher.enqueue('TEXT_MESSAGE_START', { messageId: textMessageId, role: 'assistant' });
-        }
-        publisher.enqueue('TEXT_MESSAGE_CONTENT', {
-          messageId: textMessageId,
-          delta: truncateCot(evt.delta, COT_TEXT_MAX),
-        });
+        rawText += evt.delta;
+        const visible = readCardTitle(rawText, true).text;
+        const delta = visible.slice(visibleTextLength);
+        visibleTextLength = visible.length;
+        publishText(delta);
         continue;
       }
       if (evt.type === 'final_text') continue;
@@ -392,7 +384,31 @@ export async function consumeCotEvents(
     publisher.enqueue('REASONING_END', { messageId: reasoningMessageId });
   }
 
+  function publishText(delta: string): void {
+    if (!delta) return;
+    if (!textStepOpen) {
+      textStepOpen = true;
+      publisher.enqueue('STEP_STARTED', {
+        stepId: finalStepId,
+        stepName: '输出过程',
+      });
+    }
+    if (!textMessageOpen) {
+      textMessageOpen = true;
+      textMessageId = `text-${publisher.runId}-${++textMessageIndex}`;
+      publisher.enqueue('TEXT_MESSAGE_START', { messageId: textMessageId, role: 'assistant' });
+    }
+    publisher.enqueue('TEXT_MESSAGE_CONTENT', {
+      messageId: textMessageId,
+      delta: truncateCot(delta, COT_TEXT_MAX),
+    });
+  }
+
   function closeTextIfNeeded(): void {
+    const remainder = readCardTitle(rawText).text.slice(visibleTextLength);
+    publishText(remainder);
+    rawText = '';
+    visibleTextLength = 0;
     if (!textMessageOpen || !textMessageId) return;
     publisher.enqueue('TEXT_MESSAGE_END', { messageId: textMessageId });
     textMessageOpen = false;

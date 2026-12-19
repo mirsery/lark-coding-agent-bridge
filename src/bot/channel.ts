@@ -57,6 +57,7 @@ import {
   type Terminal,
 } from '../card/run-state';
 import { renderText } from '../card/text-renderer';
+import { CARD_TITLE_INSTRUCTION } from '../card/task-title';
 import { tryHandleCommand, type Controls } from '../commands';
 import { coffeeLeadInKey, coffeeLeadIns, parseCoffeeRequest } from '../commands/coffee-intent';
 import { getCardTheme } from '../config/card-theme';
@@ -2068,7 +2069,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const baseEffort = resolveEffortArg(agentKind, effortPrefForChat(effortPrefs, chatId));
   // A restricted chat fences every run there, the owner's included.
   const restrictedChat = controls.profileConfig.access.restrictedChats?.[chatId];
+  const replyMode = getMessageReplyMode(controls.cfg);
   const instructions = [
+    ...(replyMode === 'card' ? [CARD_TITLE_INSTRUCTION] : []),
     ...(restrictedChat ? [restrictedChatInstruction(restrictedChat)] : []),
     ...(modelSwitched
       ? [
@@ -2562,7 +2565,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     log.info('flush', 'idle-watchdog', { idleTimeoutMs });
   }
 
-  const replyMode = getMessageReplyMode(controls.cfg);
   log.info('flush', 'reply-mode', { mode: replyMode });
   const cotMessages = getCotMessages(controls.cfg);
   const cotEnabled = cotMessages !== 'off';
@@ -2592,7 +2594,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const locale = detectLocale(batch.map((m) => m.content));
   const filterForPrefs = (raw: RunState): RunState => {
     lastRawState = raw;
-    const state = withAutoResume(stripControlMarkers(withoutOffLocaleProgress(raw, locale)));
+    const state = withAutoResume(withoutOffLocaleProgress(stripControlMarkers(raw), locale));
     if (getShowToolCalls(controls.cfg)) return state;
     return {
       ...state,
@@ -2606,7 +2608,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const cardRenderOptions: RunCardRenderOptions = {
     theme: configuredTheme ?? getCardTheme(controls.cfg.preferences?.cardTheme),
     meta: {
-      title: channel.botIdentity?.name ?? controls.profile,
+      title: locale === 'zh' ? '任务回复' : 'Task reply',
       agent: capability.agentId,
       model: modelLabel(agentKind, modelPref, modelHome),
       ...(stage ? { stage: stage.name } : {}),

@@ -25,7 +25,7 @@ type Group = ToolGroup | TextGroup;
  * command cards (`/doctor`) can keep rendering a bare body.
  */
 export interface RunCardMeta {
-  /** Header bar title — the bot's own IM name, e.g. `CC`. */
+  /** Header fallback when the agent has not supplied a title. */
   title: string;
   agent?: string;
   model?: string;
@@ -130,7 +130,7 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
       streaming_mode: state.terminal === 'running',
       summary: { content: summaryText(state) },
     },
-    ...(options.meta ? { header: cardHeader(options.meta.title, state.terminal, palette.header) } : {}),
+    ...(options.meta ? { header: cardHeader(state.title ?? options.meta.title, state.terminal, palette.header) } : {}),
     body: { elements },
   });
 }

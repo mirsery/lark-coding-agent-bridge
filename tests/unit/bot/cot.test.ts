@@ -17,10 +17,13 @@ describe('COT event mapping', () => {
     await publisher.start();
 
     await consumeCotEvents(iterate([
-      { type: 'text', delta: '我会先生成图片。' },
+      { type: 'text', delta: '  ' },
+      { type: 'text', delta: '[[CARD_T' },
+      { type: 'text', delta: 'ITLE: 生成图片]]\r' },
+      { type: 'text', delta: '\n我会先生成图片。' },
       { type: 'tool_use', id: 'tool-1', name: 'command_execution', input: { command: 'echo bear' } },
       { type: 'tool_result', id: 'tool-1', output: 'ok', isError: false },
-      { type: 'text', delta: '图片已经生成。' },
+      { type: 'text', delta: '图片已经生成。\n[' },
       { type: 'done', terminationReason: 'normal' },
     ]), publisher, { detail: 'brief' });
 
@@ -35,7 +38,7 @@ describe('COT event mapping', () => {
     const textDeltas = client.events
       .filter((event) => event.event_type === 'TEXT_MESSAGE_CONTENT')
       .map((event) => JSON.parse(event.content).delta);
-    expect(textDeltas).toEqual(['我会先生成图片。', '图片已经生成。']);
+    expect(textDeltas).toEqual(['我会先生成图片。', '图片已经生成。\n', '[']);
 
     const toolResult = client.events.find((event) => event.event_type === 'TOOL_CALL_RESULT');
     expect(JSON.parse(toolResult?.content ?? '{}').content).toContain('command_execution');

@@ -1326,8 +1326,9 @@ describe('markdown stream startup failures', () => {
     const h = await createHarness({
       messageReply: 'card',
       events: [
-        { type: 'text', delta: '进度更新' },
-        { type: 'final_text', content: 'FINAL_SENTINEL' },
+        { type: 'text', delta: '[[CARD_T' },
+        { type: 'text', delta: 'ITLE: 飞书回复卡标题]]\n进度更新' },
+        { type: 'final_text', content: '[[CARD_TITLE: 飞书回复卡标题改造]]\nFINAL_SENTINEL' },
         { type: 'done', terminationReason: 'normal' },
       ],
       stream: async (_chatId, input) => {
@@ -1350,12 +1351,21 @@ describe('markdown stream startup failures', () => {
     // leaks into the progress card (it is held back for the dedicated reply).
     const progressJson = JSON.stringify(progressCards);
     expect(progressJson).toContain('进度更新');
+    expect(progressCards).toContainEqual(expect.objectContaining({
+      header: expect.objectContaining({ title: { tag: 'plain_text', content: '飞书回复卡标题' } }),
+    }));
+    expect(progressJson).not.toContain('[[CARD_T');
     expect(progressJson).not.toContain('FINAL_SENTINEL');
 
     // The terminal answer arrives as exactly one non-streaming card send.
     expect(h.channel.sent).toHaveLength(1);
     const finalJson = JSON.stringify(h.channel.sent[0]?.content);
     expect(finalJson).toContain('FINAL_SENTINEL');
+    expect(h.channel.sent[0]?.content).toMatchObject({
+      card: { header: { title: { content: '飞书回复卡标题改造' } } },
+    });
+    expect(finalJson).not.toContain('[[CARD_TITLE');
+    expect(h.agent.runOptions[0]?.prompt).toContain('[[CARD_TITLE:');
     expect(finalJson).not.toContain('进度更新');
     expect(h.channel.sent[0]?.options).toMatchObject({ replyTo: 'om_card_final' });
 
