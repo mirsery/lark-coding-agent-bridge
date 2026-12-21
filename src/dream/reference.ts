@@ -83,7 +83,7 @@ export async function loadBrainContext(
   return { indexes, sections: topics ? sectionHeadings(topics) : [], files, today: localDate(now, timezone) };
 }
 
-function localDate(now: number, timezone: string): string {
+export function localDate(now: number, timezone: string): string {
   try {
     return new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
   } catch {
