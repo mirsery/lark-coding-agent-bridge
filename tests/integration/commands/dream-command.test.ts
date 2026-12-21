@@ -78,7 +78,19 @@ async function createHarness(opts: { autoOn?: boolean } = {}) {
         ? { id, results: [{ label: '知识库', prUrl: 'https://github.com/acme/k/pull/9', note: '撤销 Draft PR 已开' }] }
         : { error: `没有批次 \`${id}\`。` },
     ),
+    sendReviewCard: vi.fn(async (send: (card: object) => Promise<unknown>) => {
+      await send({ schema: '2.0', review: true });
+      return 1;
+    }),
+    importReviews: vi.fn(async () => ({ added: 2, known: 1, skipped: 1 })),
+    decideReview: vi.fn(async (hash: string) =>
+      hash === 'a1b2c3'
+        ? { item: {}, card: { schema: '2.0', decided: hash }, note: '已提交到 https://github.com/acme/k/pull/7' }
+        : { error: '没有找到标记' },
+    ),
   };
+  const updateCard = vi.fn(async (_messageId: string, _card: object) => {});
+  (channel as unknown as { updateCard: typeof updateCard }).updateCard = updateCard;
   const controls = {
     profile: 'claude',
     profileConfig,
@@ -93,12 +105,15 @@ async function createHarness(opts: { autoOn?: boolean } = {}) {
     dream,
   } as unknown as Controls;
 
-  const run = (content: string, opts: { senderId?: string; chatType?: 'p2p' | 'group' } = {}): Promise<boolean> => {
+  const run = (
+    content: string,
+    opts: { senderId?: string; chatType?: 'p2p' | 'group'; fromCardAction?: boolean; messageId?: string } = {},
+  ): Promise<boolean> => {
     const chatType = opts.chatType ?? 'p2p';
     return tryHandleCommand({
       channel: channel as unknown as CommandContext['channel'],
       msg: {
-        messageId: `om-${Math.random().toString(16).slice(2)}`,
+        messageId: opts.messageId ?? `om-${Math.random().toString(16).slice(2)}`,
         chatId: 'chat-1',
         chatType,
         senderId: opts.senderId ?? 'ou-admin',
@@ -115,13 +130,14 @@ async function createHarness(opts: { autoOn?: boolean } = {}) {
       agent: createFakeAgent(),
       activeRuns: new ActiveRuns(),
       controls,
+      ...(opts.fromCardAction ? { fromCardAction: true } : {}),
     });
   };
   cleanups.push(async () => {
     await Promise.all([sessions.flush(), workspaces.flush()]);
     await tmp.cleanup();
   });
-  return { channel, dream, run, finish: (r: DreamRun) => finish?.(r) };
+  return { channel, dream, run, updateCard, finish: (r: DreamRun) => finish?.(r) };
 }
 
 function texts(channel: FakeChannel): string {
@@ -198,5 +214,33 @@ describe('/dream', () => {
     const last = texts(h.channel);
     expect(last).toContain('```diff');
     expect(last).toContain("'''");
+  });
+  it('keeps the confirmation card to the bot owner, not every admin', async () => {
+    const h = await createHarness();
+    await h.run('/dream review');
+    await h.run('/dream review a1b2c3 drop', { fromCardAction: true, messageId: 'om_card' });
+    expect(h.dream.sendReviewCard).not.toHaveBeenCalled();
+    expect(h.dream.decideReview).not.toHaveBeenCalled();
+    expect(texts(h.channel)).toContain('只有 bot 主人');
+  });
+
+  it('sends the card, imports old marks and redraws the card a click came from', async () => {
+    const h = await createHarness();
+    await h.run('/dream review', { senderId: 'ou-owner' });
+    expect(h.channel.sent.at(-1)?.content).toEqual({ card: { schema: '2.0', review: true } });
+    await h.run('/dream review import', { senderId: 'ou-owner' });
+    expect(texts(h.channel)).toContain('导入 2 条，1 条已经在卡片里，1 行看不懂');
+
+    const before = h.channel.sent.length;
+    await h.run('/dream review a1b2c3 drop', { senderId: 'ou-owner', fromCardAction: true, messageId: 'om_card' });
+    expect(h.dream.decideReview).toHaveBeenCalledWith('a1b2c3', 'drop', { id: 'ou-owner', name: 'User' }, 'om_card');
+    expect(h.updateCard).toHaveBeenCalledWith('om_card', { schema: '2.0', decided: 'a1b2c3' });
+    expect(h.channel.sent.length).toBe(before);
+
+    await h.run('/dream review ffffff keep', { senderId: 'ou-owner', fromCardAction: true, messageId: 'om_card' });
+    expect(texts(h.channel)).toContain('没有找到标记');
+    await h.run('/dream review a1b2c3 burn', { senderId: 'ou-owner' });
+    expect(h.dream.decideReview).toHaveBeenCalledTimes(2);
+    expect(texts(h.channel)).toContain('用法');
   });
 });

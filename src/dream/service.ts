@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdir, readdir, realpath, rm } from 'node:fs/promises';
+import { mkdir, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { agentCapability } from '../agent/capability';
 import { modelCatalogHome, resolveEffortArg, resolveModelArg } from '../agent/models';
@@ -16,15 +16,18 @@ import {
   type DreamSettings,
 } from '../config/schema';
 import { log } from '../core/logger';
+import { git } from '../git/exec';
 import { maskUrlCredentials } from '../knowledge/libraries';
 import type { KnowledgeStore, MemoryEntry, SkillSummary } from '../knowledge/store';
 import { knowledgeRemoteUrl } from '../knowledge/sync';
+import { findPullRequestForBranch } from '../git/pr';
 import { evaluateRunPolicy, type RunPolicyAllow } from '../policy/run-policy';
 import type { RunExecution, SubmitRunInput } from '../runtime/run-executor';
 import type { SessionCatalog, SessionCatalogEntry } from '../session/catalog';
+import { BRAIN_REVIEW_FILE } from './brain-layout';
 import { acquireDreamLocks, type HeldDreamLocks } from './lock';
 import { buildDreamScopePrompt, type ReferenceNote } from './prompt';
-import { loadBrainContext, loadReferenceNotes } from './reference';
+import { loadBrainContext, loadReferenceNotes, localDate } from './reference';
 import { loadDreamTasks, tasksForScope, type DreamTask } from './tasks';
 import {
   parseDreamOutput,
@@ -37,6 +40,7 @@ import {
 } from './proposal';
 import {
   checkoutDiff,
+  checkoutExistingBranch,
   checkPullRequestAccess,
   commitDraft,
   countOpenDreamPullRequests,
@@ -47,6 +51,7 @@ import {
   pullRequestMergeInfo,
   pullRequestState,
   pushDraft,
+  remoteBranchExists,
   revertDraft,
   applyFlagsDraft,
   writeKnowledgeDraft,
@@ -71,7 +76,24 @@ import {
   type DreamAutoLedger,
 } from './schedule';
 import { measureNewInput, selectDreamInputs, type DreamScopeInput } from './select';
-import { DreamStateStore, sessionKey, type DreamRun, type DreamSessionRecord, type DreamTarget } from './state';
+import {
+  applyReviewDecision,
+  locateChatScopes,
+  parseReviewLines,
+  REVIEW_ACTION_LABEL,
+  REVIEW_STATUS_OF,
+  reviewActions,
+} from './review-actions';
+import { buildReviewCard, REVIEW_CARD_MAX_ROWS } from './review-card';
+import {
+  DreamStateStore,
+  sessionKey,
+  type DreamReviewAction,
+  type DreamReviewItem,
+  type DreamRun,
+  type DreamSessionRecord,
+  type DreamTarget,
+} from './state';
 
 /**
  * 梦境整理: the bridge reads the conversations it ran since last time, has the
@@ -137,6 +159,11 @@ export interface DreamServiceDeps {
   readQuota?: () => Promise<QuotaReading | undefined>;
   /** Open `dream/*` PRs on a repository; undefined when it cannot be told. */
   countOpenPrs?: (url: string) => Promise<number | undefined>;
+  /**
+   * Send the confirmation card to the bot owner's private chat. Absent, or no
+   * owner known: no card is sent (`/dream review` still shows it).
+   */
+  notifyOwner?: (card: object) => Promise<{ messageId?: string } | void>;
   /** How often 自动整理 looks; 0: never on its own (tests call {@link DreamService.checkAuto}). */
   autoCheckMs?: number;
   /** How often a running automatic batch checks that the profile is still idle. */
@@ -179,6 +206,10 @@ export interface DreamStatusView {
   };
 }
 
+export type DreamReviewDecision =
+  | { item: DreamReviewItem; card: object; note: string; warning?: string }
+  | { error: string; card?: object };
+
 export interface DreamRevertResult {
   id: string;
   results: Array<{ label: string; prUrl?: string; note: string }>;
@@ -199,6 +230,9 @@ const AUTO_CHECK_MS = 30 * 60_000;
 const WATCHDOG_MS = 15_000;
 const UNKNOWN_QUOTA_BUDGET = 0.5;
 const AUTO_ACTOR: DreamActor = { id: 'dream-auto', name: '自动整理' };
+/** Branch for decisions on marks whose batch PR is no longer open; a fresh suffix when an old one is still around. */
+const REVIEW_BRANCH = 'dream/review-decisions';
+const REVIEW_PR_TITLE = '梦境整理：确认卡片上的处理';
 
 export class DreamService {
   private readonly state: DreamStateStore;
@@ -207,6 +241,8 @@ export class DreamService {
   /** A start is between its first check and owning {@link current}. */
   private starting = false;
   private reverting = false;
+  /** A confirmation-card decision is being committed: one at a time. */
+  private deciding = false;
   /** 自动整理 is opening PRs earlier runs could not ({@link resumeForAuto}). */
   private resuming = false;
   private checking: Promise<DreamAutoCheck> | undefined;
@@ -447,6 +483,225 @@ export class DreamService {
       this.checking = undefined;
     });
     return this.checking;
+  }
+
+  // ---------------------------------------------------------------------------
+  // The confirmation card: review marks the owner settles one click at a time.
+
+  /** Marks still waiting for a decision, newest batch first. */
+  pendingReviews(): DreamReviewItem[] {
+    return this.state
+      .reviews()
+      .filter((item) => item.status === 'pending')
+      .sort((a, b) => (a.batchId === b.batchId ? b.createdAt - a.createdAt : a.batchId < b.batchId ? 1 : -1));
+  }
+
+  /**
+   * Build the card of every pending mark and hand it to `send`; the message
+   * it lands in is remembered so a click redraws the same rows. Returns how
+   * many marks are pending (0: nothing was sent).
+   */
+  async sendReviewCard(
+    send: (card: object) => Promise<{ messageId?: string } | void>,
+    meta: { batchId?: string; prUrl?: string; summary?: string } = {},
+  ): Promise<number> {
+    const items = this.pendingReviews();
+    if (items.length === 0) return 0;
+    const shown = items.slice(0, REVIEW_CARD_MAX_ROWS);
+    const batches = [...new Set(shown.map((item) => item.batchId))];
+    const prUrl = meta.prUrl ?? (batches.length === 1 ? this.knowledgePrUrl(batches[0]!) : undefined);
+    const batchId = meta.batchId ?? (prUrl ? batches[0] : undefined);
+    const card = buildReviewCard({
+      ...(batchId ? { batchId } : {}),
+      ...(prUrl ? { prUrl } : {}),
+      ...(meta.summary ? { summary: meta.summary } : {}),
+      items,
+    });
+    const sent = await send(card);
+    if (sent?.messageId) {
+      this.state.addReviewCard({
+        messageId: sent.messageId,
+        hashes: shown.map((item) => item.hash),
+        ...(batchId ? { batchId } : {}),
+        ...(prUrl ? { prUrl } : {}),
+        sentAt: this.now(),
+      });
+    }
+    return items.length;
+  }
+
+  /**
+   * The card a click on message `messageId` redraws: the rows it was sent
+   * with, in their current state; an unknown card shows what is pending now,
+   * plus the mark just decided.
+   */
+  reviewCardFor(messageId: string | undefined, decided?: DreamReviewItem): object {
+    const sent = messageId ? this.state.reviewCard(messageId) : undefined;
+    const items = sent
+      ? sent.hashes.map((hash) => this.state.review(hash)).filter((item): item is DreamReviewItem => Boolean(item))
+      : [...(decided ? [decided] : []), ...this.pendingReviews().filter((item) => item.hash !== decided?.hash)];
+    return buildReviewCard({
+      ...(sent?.batchId ? { batchId: sent.batchId } : {}),
+      ...(sent?.prUrl ? { prUrl: sent.prUrl } : {}),
+      items,
+    });
+  }
+
+  /**
+   * Settle one mark: commit the decision to the batch's PR branch while that
+   * PR is open, otherwise to the review-decisions PR, then record it. Runs
+   * under the knowledge repo's lock, so it never races a dream run.
+   */
+  async decideReview(hash: string, action: DreamReviewAction, actor: DreamActor, messageId?: string): Promise<DreamReviewDecision> {
+    const item = this.state.review(hash);
+    if (!item) return { error: `没有找到标记 \`${hash}\`（更早的标记先发 \`/dream review import\` 导入）。` };
+    if (item.status !== 'pending') {
+      return { error: '这条已经处理过了。', card: this.reviewCardFor(messageId, item) };
+    }
+    if (!reviewActions(item).includes(action)) return { error: `这条标记不能「${REVIEW_ACTION_LABEL[action]}」。` };
+    if (this.deciding) return { error: '上一条还在提交，稍后再点。' };
+    this.deciding = true;
+    let locks: HeldDreamLocks | undefined;
+    const dir = join(this.deps.workDir, 'reviews', hash);
+    try {
+      const url = await knowledgeRemoteUrl(this.deps.knowledge).catch(() => undefined);
+      if (!url) return { error: '知识库没有绑定远端（/knowledge bind），没法提交。' };
+      const held = await acquireDreamLocks(this.lockDir(), [url], { profile: this.deps.profile, batch: `确认卡片 ${hash}` });
+      if ('error' in held) return { error: held.error };
+      locks = held;
+      const spec: RepoSpec = { repo: 'knowledge', label: '知识库', url };
+      const branch = await this.checkoutForReview(item, spec, dir);
+      if ('error' in branch) return { error: branch.error };
+      const timezone = resolveDreamSettings(this.deps.appConfig().preferences?.dreamTuning).auto.timezone;
+      const applied = await applyReviewDecision(dir, item, action, { date: localDate(this.now(), timezone) });
+      if ('error' in applied) return { error: applied.error };
+      const label = REVIEW_ACTION_LABEL[action];
+      let note = branch.prUrl ? `已提交到 ${branch.prUrl}` : '已提交';
+      let warning: string | undefined;
+      if (applied.files.length === 0) {
+        note = '分支上已经没有这条标记，没有需要改的文件';
+      } else {
+        const committed = await commitDraft(dir, applied.files, `dream: 确认卡片处理 ${hash}（${label}）\n`, this.hooksDir());
+        if ('error' in committed) return { error: committed.error };
+        if (!branch.existing) {
+          const access = await checkPullRequestAccess(dir);
+          if ('error' in access) return { error: access.error };
+        }
+        const pushed = await pushDraft(dir, branch.branch, this.hooksDir());
+        if ('error' in pushed) return { error: pushed.error };
+        if (!branch.existing) {
+          const pr = await openDraftPullRequest(dir, {
+            branch: branch.branch,
+            base: branch.base,
+            title: REVIEW_PR_TITLE,
+            body: [
+              `主人在梦境整理确认卡片上对 \`${BRAIN_REVIEW_FILE}\` 里标记的处理（批次 PR 已合并或关闭时提交到这里）。`,
+              '',
+              `由 profile \`${this.deps.profile}\` 生成；每次点击一个提交，合并这个 PR 才生效。`,
+            ].join('\n'),
+          });
+          // The commit is on the remote either way; a missing PR is reported, not undone.
+          if ('error' in pr) {
+            note = `已推送到分支 ${branch.branch}`;
+            warning = `处理已推送到分支 \`${branch.branch}\`，但 PR 没开成：${pr.error}。请手动开 PR。`;
+          } else {
+            note = `已提交到 ${pr.url}`;
+          }
+        }
+      }
+      const decided = this.state.decideReview(hash, REVIEW_STATUS_OF[action], actor.id, this.now()) ?? item;
+      log.info('dream', 'review-decided', { hash, action, branch: branch.branch });
+      return { item: decided, card: this.reviewCardFor(messageId, decided), note, ...(warning ? { warning } : {}) };
+    } finally {
+      this.deciding = false;
+      await locks?.release().catch(() => undefined);
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Read the marks on the knowledge repo's default branch that the state does
+   * not know yet (written before the card existed) and add them as pending.
+   */
+  async importReviews(): Promise<{ added: number; known: number; skipped: number } | { error: string }> {
+    const url = await knowledgeRemoteUrl(this.deps.knowledge).catch(() => undefined);
+    if (!url) return { error: '知识库没有绑定远端（/knowledge bind）。' };
+    const dir = join(this.deps.workDir, 'reviews', 'import');
+    try {
+      const prepared = await prepareCheckout({ repo: 'knowledge', label: '知识库', url }, dir, 'dream/review-import');
+      if ('error' in prepared) return { error: prepared.error };
+      const text = await readFile(join(dir, ...BRAIN_REVIEW_FILE.split('/')), 'utf8').catch(() => undefined);
+      if (text === undefined) return { added: 0, known: 0, skipped: 0 };
+      const parsed = parseReviewLines(text, this.now());
+      const fresh = parsed.items.filter((item) => !this.state.review(item.hash));
+      const located = await locateChatScopes(dir, fresh);
+      this.state.addReviews(located);
+      return { added: located.length, known: parsed.items.length - fresh.length, skipped: parsed.skipped };
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  /** After a run opened its knowledge PR with marks in it, put the card in front of the owner. */
+  private async notifyReviews(id: string): Promise<void> {
+    const notify = this.deps.notifyOwner;
+    if (!notify) return;
+    const target = this.state.run(id)?.targets.find((item) => item.repo === 'knowledge' && item.phase === 'pr-created');
+    if (!target?.prUrl) return;
+    const fresh = this.pendingReviews().filter((item) => item.batchId === id).length;
+    if (fresh === 0) return;
+    const total = await this.sendReviewCard(notify, {
+      batchId: id,
+      prUrl: target.prUrl,
+      summary: `批次 ${id} 有 ${fresh} 条记忆标记需要你确认${this.pendingReviews().length > fresh ? '（下面也列了之前没处理的）' : ''}。`,
+    });
+    log.info('dream', 'review-card-sent', { batch: id, pending: total });
+  }
+
+  /**
+   * Clone the branch a decision goes to: the mark's batch PR while it is open;
+   * otherwise the open review-decisions PR, or a new review-decisions branch
+   * off the default branch.
+   */
+  private async checkoutForReview(
+    item: DreamReviewItem,
+    spec: RepoSpec,
+    dir: string,
+  ): Promise<{ branch: string; base: string; existing: boolean; prUrl?: string } | { error: string }> {
+    const target = this.state.run(item.batchId)?.targets.find((entry) => entry.repo === 'knowledge');
+    if (target && (target.phase === 'committed' || target.phase === 'pushed')) {
+      return { error: '这一批的 PR 还没开出来（下一轮整理会补开），开出来以后再处理。' };
+    }
+    if (target?.prUrl) {
+      const info = await pullRequestMergeInfo(this.deps.workDir, target.prUrl);
+      if ('error' in info) return { error: `读不到批次 PR 的状态：${info.error}` };
+      if (info.state === 'OPEN') {
+        const cloned = await checkoutExistingBranch(spec, dir, target.branch);
+        if ('error' in cloned) return cloned;
+        return { branch: target.branch, base: target.base ?? 'main', existing: true, prUrl: target.prUrl };
+      }
+    }
+    const prepared = await prepareCheckout(spec, dir, REVIEW_BRANCH);
+    if ('error' in prepared) return prepared;
+    const open = await findPullRequestForBranch(dir, REVIEW_BRANCH);
+    if (open?.url) {
+      const cloned = await checkoutExistingBranch(spec, dir, REVIEW_BRANCH);
+      if ('error' in cloned) return cloned;
+      return { branch: REVIEW_BRANCH, base: prepared.base, existing: true, prUrl: open.url };
+    }
+    // An old review-decisions branch whose PR is merged or closed: never push
+    // on top of it, start a new one.
+    const exists = await remoteBranchExists(dir, REVIEW_BRANCH);
+    if (exists === undefined) return { error: '读不到远端分支列表' };
+    if (!exists) return { branch: REVIEW_BRANCH, base: prepared.base, existing: false };
+    const branch = `${REVIEW_BRANCH}-${batchId(this.now())}`;
+    const renamed = await git(dir, ['branch', '-m', branch]);
+    if (!renamed.ok) return { error: '创建分支失败' };
+    return { branch, base: prepared.base, existing: false };
+  }
+
+  private knowledgePrUrl(id: string): string | undefined {
+    return this.state.run(id)?.targets.find((item) => item.repo === 'knowledge')?.prUrl;
   }
 
   // ---------------------------------------------------------------------------
@@ -776,6 +1031,8 @@ export class DreamService {
       ),
       drafted.published,
     );
+    // Marks are only worth a card once their draft is kept for good.
+    this.state.addReviews(drafted.reviews);
 
     // Publish: push and open PRs. A failure here keeps the draft for the next run.
     for (const target of this.state.run(run.id)?.targets ?? []) {
@@ -787,6 +1044,7 @@ export class DreamService {
       return this.finish(run.id, 'cancelled', `${current.stopped ?? '已取消'}；草稿已保存，下一轮补推、补开 PR`);
     }
     await this.pruneCheckouts();
+    await this.notifyReviews(run.id).catch((err: unknown) => log.fail('dream', err, { step: 'review-card', batch: run.id }));
     const targets = this.state.run(run.id)?.targets ?? [];
     const problems = targets.filter((target) => target.error);
     const summary = [
@@ -960,34 +1218,40 @@ export class DreamService {
       legend: SessionLegend[];
     },
     signal: AbortSignal,
-  ): Promise<{ blocked: boolean; published: string[] }> {
+  ): Promise<{ blocked: boolean; published: string[]; reviews: DreamReviewItem[] }> {
     let blocked = false;
     const published: string[] = [];
+    let reviews: DreamReviewItem[] = [];
     if (input.additions.length > 0 || input.flags.length > 0) {
-      const target = await this.draftKnowledge(id, input, signal);
+      const drafted = await this.draftKnowledge(id, input, signal);
+      const target = drafted.target;
       if (target.phase === 'failed') blocked = true;
-      if (target.commit) published.push(...input.additions.map((item) => item.hash), ...input.flags.map((item) => item.hash));
+      if (target.commit) {
+        published.push(...input.additions.map((item) => item.hash), ...input.flags.map((item) => item.hash));
+        reviews = drafted.reviews;
+      }
     }
     if (input.skills.length > 0 && !signal.aborted && !blocked) {
       const outcome = await this.draftSkills(id, input.skills, input.rejected, input.legend, signal);
       if (outcome.blocked) blocked = true;
       published.push(...outcome.published);
     }
-    return { blocked, published };
+    return { blocked, published, reviews };
   }
 
   private async draftKnowledge(
     id: string,
     input: { additions: MemoryAddition[]; flags: MemoryFlag[]; rejected: DreamRejection[]; legend: SessionLegend[] },
     signal: AbortSignal,
-  ): Promise<DreamTarget> {
+  ): Promise<{ target: DreamTarget; reviews: DreamReviewItem[] }> {
+    const none = (target: DreamTarget) => ({ target, reviews: [] });
     const target: DreamTarget = { repo: 'knowledge', label: '知识库', branch: dreamBranch(id), phase: 'failed', items: 0 };
     const url = await knowledgeRemoteUrl(this.deps.knowledge);
-    if (!url) return this.saveTarget(id, { ...target, error: '知识库没有绑定远端（/knowledge bind），草稿未生成' });
+    if (!url) return none(this.saveTarget(id, { ...target, error: '知识库没有绑定远端（/knowledge bind），草稿未生成' }));
     const dir = join(this.deps.workDir, 'batches', id, 'knowledge');
     const prepared = await prepareCheckout({ repo: 'knowledge', label: '知识库', url }, dir, target.branch);
-    if ('error' in prepared) return this.saveTarget(id, { ...target, error: prepared.error });
-    if (signal.aborted) return this.saveTarget(id, { ...target, error: '已取消' });
+    if ('error' in prepared) return none(this.saveTarget(id, { ...target, error: prepared.error }));
+    if (signal.aborted) return none(this.saveTarget(id, { ...target, error: '已取消' }));
     // 精炼 on: merge / stale rewrite the entries they name first; whatever
     // cannot be applied safely falls back to a review mark with its reason.
     const { refine, layout } = resolveDreamSettings(this.deps.appConfig().preferences?.dreamTuning);
@@ -1014,13 +1278,15 @@ export class DreamService {
     const writtenFlags = toReview.filter((flag) => draft.written.some((item) => item.hash === flag.hash && reviewEntries.includes(item)));
     const applied = refined.applied;
     if (draft.files.length === 0) {
-      return this.saveTarget(id, {
-        ...target,
-        base: prepared.base,
-        phase: 'skipped',
-        error: draft.errors[0] ?? '提案都已在最新基线里，没有改动',
-        checkoutDir: dir,
-      });
+      return none(
+        this.saveTarget(id, {
+          ...target,
+          base: prepared.base,
+          phase: 'skipped',
+          error: draft.errors[0] ?? '提案都已在最新基线里，没有改动',
+          checkoutDir: dir,
+        }),
+      );
     }
     const title = knowledgePrTitle(id, written.length + writtenFlags.length + applied.length);
     const body = knowledgePrBody({
@@ -1035,12 +1301,22 @@ export class DreamService {
       legend: input.legend,
       ...(layout === 'brain' ? { brain: true } : {}),
     });
-    return this.commitTarget(
+    const committed = await this.commitTarget(
       id,
       { ...target, base: prepared.base, items: written.length + writtenFlags.length + applied.length, checkoutDir: dir, title, body },
       draft.files,
       `记忆 / 笔记 ${written.length} 条，${applied.length > 0 ? `精炼 ${applied.length} 条，` : ''}待确认标记 ${writtenFlags.length} 条`,
     );
+    // Brain layout: each mark in notes/dream-review.md becomes a row of the
+    // confirmation card, keyed by the id its line got.
+    const reviews: DreamReviewItem[] =
+      layout === 'brain'
+        ? writtenFlags.flatMap((flag) => {
+            const hash = draft.entryIds.get(flag.hash);
+            return hash ? [reviewItemOf(flag, hash, id, this.now())] : [];
+          })
+        : [];
+    return { target: committed, reviews };
   }
 
   private async draftSkills(
@@ -1398,6 +1674,21 @@ export function defaultSkillLibrary(
   }
   if (own.length > 1) return { problem: '配置了多个自己的 skill 库，需要在 preferences.dreamTuning.skillLibrary 里指定一个' };
   return { library: own[0]! };
+}
+
+function reviewItemOf(flag: MemoryFlag, hash: string, id: string, now: number): DreamReviewItem {
+  return {
+    hash,
+    batchId: id,
+    kind: flag.kind,
+    scopeId: flag.scopeId,
+    ...(flag.ids.length > 0 ? { ids: flag.ids.map((entry) => ({ ...entry })) } : {}),
+    ...(flag.files && flag.files.length > 0 ? { files: [...flag.files] } : {}),
+    ...(flag.text ? { text: flag.text } : {}),
+    reason: flag.reason,
+    status: 'pending',
+    createdAt: now,
+  };
 }
 
 function batchId(now: number): string {

@@ -91,6 +91,41 @@ export interface DreamRun {
   checkpointAt?: number;
 }
 
+export type DreamReviewKind = 'stale' | 'conflict' | 'merge';
+export type DreamReviewAction = 'drop' | 'keep' | 'rewrite';
+export type DreamReviewStatus = 'pending' | 'dropped' | 'kept' | 'rewritten';
+
+/**
+ * One review mark (`- [<hash>] …` in `notes/dream-review.md`) the owner
+ * settles on the confirmation card. Only what the card and the decision need:
+ * which entries / files it is about, the new statement, the reason.
+ */
+export interface DreamReviewItem {
+  /** The 6-hex id of the mark's line in the review file. */
+  hash: string;
+  batchId: string;
+  kind: DreamReviewKind;
+  /** Chat scope of the `chat` entries in {@link ids}; '' when unknown (an imported line). */
+  scopeId: string;
+  ids?: Array<{ id: string; where: 'profile' | 'chat'; text: string }>;
+  files?: string[];
+  text?: string;
+  reason: string;
+  status: DreamReviewStatus;
+  createdAt: number;
+  decidedAt?: number;
+  decidedBy?: string;
+}
+
+/** A confirmation card that was sent, so a click can redraw the same rows. */
+export interface DreamReviewCard {
+  messageId: string;
+  hashes: string[];
+  batchId?: string;
+  prUrl?: string;
+  sentAt: number;
+}
+
 interface DreamStateData {
   version: 1;
   sessions: Record<string, DreamSessionRecord>;
@@ -99,14 +134,19 @@ interface DreamStateData {
   published: string[];
   /** 自动整理 bookkeeping. */
   auto?: DreamAutoLedger;
+  /** Review marks for the confirmation card, by line id. */
+  reviews: Record<string, DreamReviewItem>;
+  reviewCards: DreamReviewCard[];
 }
 
 const MAX_SESSIONS = 1000;
 const MAX_RUNS = 30;
 const MAX_PUBLISHED = 5000;
+const MAX_REVIEWS = 500;
+const MAX_REVIEW_CARDS = 20;
 
 export class DreamStateStore {
-  private data: DreamStateData = { version: 1, sessions: {}, runs: [], published: [] };
+  private data: DreamStateData = { version: 1, sessions: {}, runs: [], published: [], reviews: {}, reviewCards: [] };
   private saving: Promise<void> = Promise.resolve();
   private readonly path: string;
 
@@ -178,7 +218,13 @@ export class DreamStateStore {
     if (cutAfterCheckpoint > (auto?.lastCompletedAt ?? 0)) {
       auto = { ...(auto ?? { consecutiveFailures: 0 }), lastCompletedAt: cutAfterCheckpoint };
     }
-    this.data = { version: 1, sessions, runs, published, ...(auto ? { auto } : {}) };
+    const reviews: Record<string, DreamReviewItem> = {};
+    for (const raw of Object.values(parsed.reviews ?? {})) {
+      const item = normalizeReview(raw);
+      if (item) reviews[item.hash] = item;
+    }
+    const reviewCards = (Array.isArray(parsed.reviewCards) ? parsed.reviewCards : []).filter(isReviewCard);
+    this.data = { version: 1, sessions, runs, published, ...(auto ? { auto } : {}), reviews, reviewCards };
     if (interrupted) this.schedulePersist();
   }
 
@@ -315,6 +361,46 @@ export class DreamStateStore {
     this.schedulePersist();
   }
 
+  reviews(): DreamReviewItem[] {
+    return Object.values(this.data.reviews).map(cloneReview);
+  }
+
+  review(hash: string): DreamReviewItem | undefined {
+    const item = this.data.reviews[hash];
+    return item ? cloneReview(item) : undefined;
+  }
+
+  /** Record new review marks as pending; a mark already known (decided or not) is left as it is. */
+  addReviews(items: readonly DreamReviewItem[]): void {
+    const fresh = items.filter((item) => !this.data.reviews[item.hash]);
+    if (fresh.length === 0) return;
+    for (const item of fresh) this.data.reviews[item.hash] = cloneReview(item);
+    this.pruneReviews();
+    this.schedulePersist();
+  }
+
+  decideReview(hash: string, status: Exclude<DreamReviewStatus, 'pending'>, by: string, at: number): DreamReviewItem | undefined {
+    const item = this.data.reviews[hash];
+    if (!item) return undefined;
+    this.data.reviews[hash] = { ...item, status, decidedAt: at, decidedBy: by };
+    this.schedulePersist();
+    return cloneReview(this.data.reviews[hash]!);
+  }
+
+  reviewCard(messageId: string): DreamReviewCard | undefined {
+    const card = this.data.reviewCards.find((item) => item.messageId === messageId);
+    return card ? { ...card, hashes: [...card.hashes] } : undefined;
+  }
+
+  addReviewCard(card: DreamReviewCard): void {
+    this.data.reviewCards = this.data.reviewCards.filter((item) => item.messageId !== card.messageId);
+    this.data.reviewCards.push({ ...card, hashes: [...card.hashes] });
+    if (this.data.reviewCards.length > MAX_REVIEW_CARDS) {
+      this.data.reviewCards.splice(0, this.data.reviewCards.length - MAX_REVIEW_CARDS);
+    }
+    this.schedulePersist();
+  }
+
   async flush(): Promise<void> {
     await this.saving;
   }
@@ -327,6 +413,19 @@ export class DreamStateStore {
       .sort((a, b) => a.lastSeenAt - b.lastSeenAt)
       .slice(0, keys.length - MAX_SESSIONS);
     for (const record of oldest) delete this.data.sessions[record.key];
+  }
+
+  /** Over the cap, forget decided marks first (oldest decision first), then the oldest pending ones. */
+  private pruneReviews(): void {
+    const all = Object.values(this.data.reviews);
+    if (all.length <= MAX_REVIEWS) return;
+    const order = [...all].sort((a, b) => {
+      const pa = a.status === 'pending' ? 1 : 0;
+      const pb = b.status === 'pending' ? 1 : 0;
+      if (pa !== pb) return pa - pb;
+      return (a.decidedAt ?? a.createdAt) - (b.decidedAt ?? b.createdAt);
+    });
+    for (const item of order.slice(0, all.length - MAX_REVIEWS)) delete this.data.reviews[item.hash];
   }
 
   private schedulePersist(): void {
@@ -365,6 +464,61 @@ function normalizeAuto(raw: unknown): DreamAutoLedger | undefined {
       ? { lastCheck: cloneCheck(item.lastCheck) }
       : {}),
   };
+}
+
+function cloneReview(item: DreamReviewItem): DreamReviewItem {
+  return {
+    ...item,
+    ...(item.ids ? { ids: item.ids.map((entry) => ({ ...entry })) } : {}),
+    ...(item.files ? { files: [...item.files] } : {}),
+  };
+}
+
+const REVIEW_HASH_RE = /^[0-9a-f]{6}$/;
+const REVIEW_KINDS: readonly string[] = ['stale', 'conflict', 'merge'];
+const REVIEW_STATUSES: readonly string[] = ['pending', 'dropped', 'kept', 'rewritten'];
+
+function normalizeReview(raw: unknown): DreamReviewItem | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const item = raw as Partial<DreamReviewItem>;
+  if (typeof item.hash !== 'string' || !REVIEW_HASH_RE.test(item.hash)) return undefined;
+  if (typeof item.kind !== 'string' || !REVIEW_KINDS.includes(item.kind)) return undefined;
+  if (typeof item.status !== 'string' || !REVIEW_STATUSES.includes(item.status)) return undefined;
+  const ids = Array.isArray(item.ids)
+    ? item.ids.filter(
+        (entry): entry is { id: string; where: 'profile' | 'chat'; text: string } =>
+          Boolean(entry) &&
+          typeof entry.id === 'string' &&
+          (entry.where === 'profile' || entry.where === 'chat') &&
+          typeof entry.text === 'string',
+      )
+    : undefined;
+  const files = Array.isArray(item.files) ? item.files.filter((file): file is string => typeof file === 'string') : undefined;
+  return {
+    hash: item.hash,
+    batchId: typeof item.batchId === 'string' ? item.batchId : '',
+    kind: item.kind,
+    scopeId: typeof item.scopeId === 'string' ? item.scopeId : '',
+    ...(ids && ids.length > 0 ? { ids } : {}),
+    ...(files && files.length > 0 ? { files } : {}),
+    ...(typeof item.text === 'string' && item.text ? { text: item.text } : {}),
+    reason: typeof item.reason === 'string' ? item.reason : '',
+    status: item.status,
+    createdAt: typeof item.createdAt === 'number' ? item.createdAt : 0,
+    ...(typeof item.decidedAt === 'number' ? { decidedAt: item.decidedAt } : {}),
+    ...(typeof item.decidedBy === 'string' ? { decidedBy: item.decidedBy } : {}),
+  };
+}
+
+function isReviewCard(raw: unknown): raw is DreamReviewCard {
+  if (!raw || typeof raw !== 'object') return false;
+  const card = raw as Partial<DreamReviewCard>;
+  return (
+    typeof card.messageId === 'string' &&
+    Array.isArray(card.hashes) &&
+    card.hashes.every((hash) => typeof hash === 'string') &&
+    typeof card.sentAt === 'number'
+  );
 }
 
 function cloneRun(run: DreamRun): DreamRun {

@@ -106,6 +106,36 @@ export async function prepareCheckout(
 }
 
 /**
+ * Clone an existing branch of the target (an open PR's head) into `dir`, to
+ * add a commit on top of it. Missing on the remote: an error.
+ */
+export async function checkoutExistingBranch(
+  spec: RepoSpec,
+  dir: string,
+  branch: string,
+): Promise<{ ok: true } | { error: string }> {
+  if (!isPlausibleGitUrl(spec.url)) return { error: '仓库地址不合法' };
+  if (!isSafeRef(branch)) return { error: '分支名不合法' };
+  await rm(dir, { recursive: true, force: true });
+  await mkdir(dirname(dir), { recursive: true, mode: 0o700 });
+  const cloned = await git(
+    dirname(dir),
+    ['-c', 'protocol.ext.allow=never', 'clone', '-q', '--no-tags', '--single-branch', '--depth', '50', '--branch', branch, '--', spec.url, dir],
+    { timeoutMs: CLONE_TIMEOUT_MS },
+  );
+  if (!cloned.ok) return { error: `拉取分支 ${branch} 失败：${gitFailure(cloned)}` };
+  const head = await git(dir, ['symbolic-ref', '-q', '--short', 'HEAD']);
+  if (!head.ok || head.stdout.trim() !== branch) return { error: `${branch} 不是分支` };
+  return { ok: true };
+}
+
+/** Whether `branch` exists on the checkout's `origin`; undefined when the remote cannot be asked. */
+export async function remoteBranchExists(dir: string, branch: string): Promise<boolean | undefined> {
+  const listed = await git(dir, ['ls-remote', '--heads', 'origin', `refs/heads/${branch}`], { timeoutMs: PUSH_TIMEOUT_MS });
+  return listed.ok ? listed.stdout.trim().length > 0 : undefined;
+}
+
+/**
  * Append each addition to its memory / note file in the checkout. An entry
  * whose text the latest baseline already holds is reported as a duplicate and
  * not written — the PR never repeats what a human already merged or edited in.
@@ -114,11 +144,19 @@ export async function writeKnowledgeDraft(
   dir: string,
   additions: readonly MemoryAddition[],
   meta: { batchId?: string } = {},
-): Promise<{ files: string[]; written: MemoryAddition[]; duplicates: MemoryAddition[]; errors: string[] }> {
+): Promise<{
+  files: string[];
+  written: MemoryAddition[];
+  duplicates: MemoryAddition[];
+  errors: string[];
+  /** The `- [id]` each bullet got, by proposal hash (bullets in memory / note / review files). */
+  entryIds: Map<string, string>;
+}> {
   const files = new Set<string>();
   const written: MemoryAddition[] = [];
   const duplicates: MemoryAddition[] = [];
   const errors: string[] = [];
+  const entryIds = new Map<string, string>();
   for (const addition of additions) {
     if (addition.target === 'memory' || addition.target === 'fact' || addition.target === 'lesson') {
       const result = await writeBrainAddition(dir, addition, meta.batchId ?? '');
@@ -162,8 +200,9 @@ export async function writeKnowledgeDraft(
     await writeFile(file, body, 'utf8');
     files.add(rel);
     written.push(addition);
+    entryIds.set(addition.hash, id);
   }
-  return { files: [...files], written, duplicates, errors };
+  return { files: [...files], written, duplicates, errors, entryIds };
 }
 
 /**
@@ -249,7 +288,7 @@ async function writeBrainAddition(
 }
 
 /** The absolute path of `rel` in the checkout, when it is allowed and not a symlink or outside. */
-async function checkedFile(dir: string, rel: string): Promise<string | undefined> {
+export async function checkedFile(dir: string, rel: string): Promise<string | undefined> {
   if (!KNOWLEDGE_PATH_RE.test(rel)) return undefined;
   const file = join(dir, ...rel.split('/'));
   if (!(await isInsideReal(dir, dirname(file))) || (await isSymlink(file))) return undefined;

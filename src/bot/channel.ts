@@ -1224,6 +1224,17 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         activeRuns.scopes().some(notDream) ||
         activeRuns.lingeringScopes().some(notDream) ||
         pending.totalDepth() > 0,
+      // The confirmation card goes to the owner's private chat only: it shows
+      // memory text from every chat, and only the owner may settle it.
+      notifyOwner: async (card) => {
+        const owner = controls.botOwnerId;
+        if (!owner) {
+          log.info('dream', 'review-card-skipped', { reason: 'no-owner' });
+          return;
+        }
+        const sent = await channel.send(owner, { card });
+        return { messageId: sent.messageId };
+      },
     });
     await dream.init().catch((err: unknown) => log.fail('dream', err, { step: 'init' }));
     controls.dream = dream;

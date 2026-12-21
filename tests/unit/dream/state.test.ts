@@ -113,4 +113,31 @@ describe('DreamStateStore', () => {
     await corrupt.load();
     expect(corrupt.sessions()).toEqual([]);
   });
+  it('reads an old state file without review marks, then keeps marks and cards across a reload', async () => {
+    const path = await file();
+    await writeFile(path, JSON.stringify({ version: 1, sessions: {}, runs: [], published: ['x'] }));
+    const store = new DreamStateStore(path);
+    await store.load();
+    expect(store.reviews()).toEqual([]);
+    expect(store.isPublished('x')).toBe(true);
+
+    const mark = { hash: 'a1b2c3', batchId: 'b1', kind: 'stale' as const, scopeId: 'oc', files: ['notes/memory/a.md'], reason: 'r', status: 'pending' as const, createdAt: 5 };
+    store.addReviews([mark]);
+    store.decideReview('a1b2c3', 'dropped', 'ou_owner', 9);
+    // a mark already known is not reset to pending by a second import
+    store.addReviews([mark]);
+    store.addReviewCard({ messageId: 'om_1', hashes: ['a1b2c3'], sentAt: 9 });
+    await store.flush();
+
+    const again = new DreamStateStore(path);
+    await again.load();
+    expect(again.review('a1b2c3')).toMatchObject({ status: 'dropped', decidedAt: 9, decidedBy: 'ou_owner', files: ['notes/memory/a.md'] });
+    expect(again.reviewCard('om_1')).toMatchObject({ hashes: ['a1b2c3'] });
+
+    await writeFile(path, JSON.stringify({ reviews: { bad: { hash: 'nothex', kind: 'stale', status: 'pending' }, ok: { ...mark, kind: 'weird' } }, reviewCards: [{ messageId: 1 }] }));
+    const broken = new DreamStateStore(path);
+    await broken.load();
+    expect(broken.reviews()).toEqual([]);
+    expect(broken.reviewCard('1')).toBeUndefined();
+  });
 });

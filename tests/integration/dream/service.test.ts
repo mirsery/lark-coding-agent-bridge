@@ -86,6 +86,7 @@ interface HarnessOptions {
   memoryScopeOf?: (scopeId: string) => string;
   /** Extra `dreamTuning` fields. */
   tuning?: Record<string, unknown>;
+  notifyOwner?: (card: object) => Promise<{ messageId?: string } | void>;
 }
 
 async function harness(opts: HarnessOptions = {}) {
@@ -165,6 +166,7 @@ async function harness(opts: HarnessOptions = {}) {
     isAdmin: (id) => id === 'ou-admin',
     isScopeBusy: () => false,
     ...(opts.memoryScopeOf ? { memoryScopeOf: opts.memoryScopeOf } : {}),
+    ...(opts.notifyOwner ? { notifyOwner: opts.notifyOwner } : {}),
     readTranscript: async (record) => {
       const exchanges = transcripts.get(record.handle);
       return exchanges ? { exchanges, lastActivityAt: NOW - HOUR } : undefined;
@@ -652,5 +654,75 @@ describe('DreamService', { timeout: TIMEOUT }, () => {
     expect(message.stdout).not.toMatch(/Co-Authored-By|Generated with/i);
     expect(await h.service.revert(run.id)).toMatchObject({ results: [{ note: expect.stringContaining('已经开过') }] });
     expect(await h.service.revert('nope')).toMatchObject({ error: expect.stringContaining('没有批次') });
+  });
+  it('brain layout: sends the owner a card for the marks and commits each decision to the right PR branch', async () => {
+    const cards: object[] = [];
+    const h = await harness({
+      tuning: { layout: 'brain' },
+      notifyOwner: async (card) => {
+        cards.push(card);
+        return { messageId: 'om_card' };
+      },
+      answer: () =>
+        JSON.stringify({
+          memory: [
+            { action: 'stale', ids: [h.memoryIds.a], reason: '已经不这么做', sources: ['S1#2'] },
+            { action: 'conflict', ids: [h.memoryIds.b], text: '周报改发到周会文档', reason: '说法不同', sources: ['S1#2'] },
+          ],
+          skills: [],
+        }),
+    });
+    // the remote holds the chat memory the run saw
+    await git(h.store.dir, ['add', 'chats']);
+    await git(h.store.dir, ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'memory']);
+    expect((await git(h.store.dir, ['push', '-q', 'origin', 'HEAD:main'])).ok).toBe(true);
+    talk(h, 's-brain');
+    const started = await h.service.start({ id: 'ou-admin' });
+    if ('error' in started) throw new Error(started.error);
+    await h.service.idle();
+    const run = h.service.runs()[0]!;
+    expect(run.targets.find((t) => t.repo === 'knowledge')?.phase).toBe('pr-created');
+
+    const pending = h.service.pendingReviews();
+    expect(pending.map((item) => [item.kind, item.batchId])).toEqual(
+      expect.arrayContaining([
+        ['stale', run.id],
+        ['conflict', run.id],
+      ]),
+    );
+    expect(cards).toHaveLength(1);
+    expect(JSON.stringify(cards[0])).toContain('dream.review');
+    const stale = pending.find((item) => item.kind === 'stale')!;
+    const conflict = pending.find((item) => item.kind === 'conflict')!;
+    const branch = `dream/${run.id}`;
+    const review = await showFile(h.knowledgeRemote, branch, 'notes/dream-review.md');
+    expect(review).toContain(`- [${stale.hash}] 疑似过时`);
+    expect(review).toContain(`- [${conflict.hash}] 冲突`);
+
+    // batch PR still open: the decision goes onto its branch
+    const dropped = await h.service.decideReview(stale.hash, 'drop', { id: 'ou-owner' }, 'om_card');
+    if ('error' in dropped) throw new Error(dropped.error);
+    expect(dropped.item.status).toBe('dropped');
+    expect(JSON.stringify(dropped.card)).toContain('已删掉');
+    expect(await showFile(h.knowledgeRemote, branch, 'chats/oc_team.md')).not.toContain(h.memoryIds.a);
+    expect(await showFile(h.knowledgeRemote, branch, 'notes/dream-review.md')).not.toContain(stale.hash);
+    expect(await showFile(h.knowledgeRemote, 'main', 'chats/oc_team.md')).toContain(h.memoryIds.a);
+    const message = await git(h.knowledgeRemote, ['log', '-1', '--format=%B', branch]);
+    expect(message.stdout).toContain(`dream: 确认卡片处理 ${stale.hash}（删掉）`);
+    expect(message.stdout).not.toMatch(/Co-Authored-By|Generated with/i);
+    expect(await h.service.decideReview(stale.hash, 'keep', { id: 'ou-owner' })).toMatchObject({ error: expect.stringContaining('已经处理过') });
+
+    // batch PR merged meanwhile: the decision goes to a review-decisions PR off main
+    process.env.FAKE_GH_PR_VIEW = JSON.stringify({ state: 'MERGED', baseRefName: 'main' });
+    process.env.FAKE_GH_PR_URL = 'https://github.com/acme/repo/pull/12';
+    const rewritten = await h.service.decideReview(conflict.hash, 'rewrite', { id: 'ou-owner' }, 'om_card');
+    if ('error' in rewritten) throw new Error(rewritten.error);
+    expect(rewritten.note).toContain('pull/12');
+    expect(await showFile(h.knowledgeRemote, 'dream/review-decisions', 'chats/oc_team.md')).toContain(
+      `- [${h.memoryIds.b}] 周报改发到周会文档`,
+    );
+    const created = (await gh.calls()).filter((call) => call.args?.[0] === 'pr' && call.args[1] === 'create').at(-1);
+    expect(created?.args).toContain('梦境整理：确认卡片上的处理');
+    expect(h.service.pendingReviews()).toEqual([]);
   });
 });

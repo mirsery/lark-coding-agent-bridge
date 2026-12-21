@@ -421,7 +421,7 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 | `/skills [show <名字>]` | agent 按需读取的 skill 索引 |
 | `/knowledge [bind\|sync\|unbind]` | 记忆与 skill 的 git 同步 |
 | `/knowledge lib [add\|sync\|write\|rm]` | 订阅其他知识库（部门共享库等），周会时可写（仅 bot 主人） |
-| `/dream [run\|cancel\|prs\|diff\|revert]` | 梦境整理：把已结束的会话整理成记忆 / skill 的 Draft PR（管理员私聊） |
+| `/dream [run\|cancel\|prs\|diff\|revert\|review]` | 梦境整理：把已结束的会话整理成记忆 / skill 的 Draft PR（管理员私聊；`review` 仅主人） |
 | `/diff [staged\|<ref>]` | 查看工作目录的改动，patch 过长时附带完整文件 |
 | `/worktree [add\|use\|remove]` | 管理任务级 worktree，会话自动跟着切 |
 | `/pr [编号\|链接]` | 当前分支的 PR、CI 与评审状态 |
@@ -611,6 +611,8 @@ Claude 和 Codex 读的是同一份 skill 索引，一个文件同时服务两�
 /dream prs             # 整理开出的 PR 及其审核状态
 /dream diff [批次]     # 某一批的差异（默认最近一次）
 /dream revert <批次>   # 撤销某一批：已合并的开 revert Draft PR，未合并的告诉你去关 PR
+/dream review          # 确认卡片：逐条处理过时 / 冲突 / 合并标记（仅主人）
+/dream review import   # 把卡片出现之前写进 notes/dream-review.md 的标记导入卡片
 ```
 
 - **开关**：`/config` 的「梦境整理」或 Web 控制台「配置 → 回复与运行」，默认关闭。关掉开关后正在跑的一轮在发布前会停下。`/dream` 只有管理员能用，而且只能私聊——一轮会读到所有会话的内容。
@@ -619,6 +621,7 @@ Claude 和 Codex 读的是同一份 skill 索引，一个文件同时服务两�
 - **怎么整理**：每个会话范围（一个群 / 私聊 / 话题）单独开一个只读 agent 运行（Claude 用 plan 模式，Codex 用只读沙箱，开不成只读就不跑），只给它看这个范围自己的对话、全局记忆、本会话记忆和 skill 索引。Claude 和 Codex profile 都能用，用的是 profile 自己的 agent。
 - **校验**：agent 的输出只是建议，写入前逐条校验——每条都要引用本次输入里真实存在的轮次；提升为全局约定必须有管理员本人在单独发言里直接提出，否则降级为只写进原会话；合并 / 冲突 / 过时默认只做标记（写进 `notes/<范围>/dream-review.md`），不改原条目——打开 `dreamTuning.refine`（精炼）后，合并和过时直接在草稿里改写原条目（合并保留第一个 id、换成合并后的写法并删掉其余条目，过时的删除），冲突仍只标记；跨全局和本会话的、改全局记忆却没有管理员本人直接发言作依据的、最新基线里已被人改过的，都退回成标记并在 PR 里写明原因；疑似密钥、令牌、凭证的条目直接丢弃，给 agent 的对话摘录里也先遮掉；文件路径由 bridge 按范围推出来，agent 不能指定路径。
 - **怎么提交**：从远端最新状态新拉一份，在 `dream/<批次>` 分支上提交一次，推送这个新分支并开 Draft PR；不 force push、不碰默认分支、不跑仓库的 hooks。所有目标仓库都先在本地提交，全部成功后才记下检查点（游标前移、候选标为已提）；检查点之前任何一处失败或被取消，整批草稿作废、下次重读，不会出现半批 PR。检查点之后中断（重启、断网）的推送和开 PR 下一轮接着做，不会重复开 PR。PR 正文写明每条的理由、来源（会话、范围、轮次）、哪些被降级、哪些没采纳。不要的条目直接在 PR 里删，整批不要就关掉 PR，同样的候选不会再提；已经合并的用 `/dream revert <批次>` 开一个 revert Draft PR。
+- **确认卡片**（`layout: "brain"`）：写进 `notes/dream-review.md` 的过时 / 冲突 / 合并标记，开出 PR 后私聊发给 bot 主人一张卡片，每条一行按钮：过时「删掉 / 保留 / 按新说法改」，冲突「保留旧说法 / 按新说法改」，合并「保留 / 按新说法改」。每次点击就是一个提交：批次 PR 还开着就提交到它的分支，已合并或关闭就提交到 `dream/review-decisions` 的 Draft PR（已有开着的就复用）。删掉 = 删条目，或删记忆文件并去掉索引页里指向它的行（索引页本身不删）；按新说法改 = 替换条目，或在记忆文件开头加一行「更正」；保留 = 只去掉这条标记。基线里条目已被改过的不动，回复原因。只有主人能点，和整理用同一把仓库锁。
 - **多个 bot 共用仓库**：两个 profile（比如 CC 和 Poki）绑了同一个知识库或 skill 库时，一轮开始前按仓库远端地址拿本机的锁，另一个正在整理同一个仓库就这轮不跑并说明是谁占着。
 - **目标仓库**：沿用现有配置——知识库用 `/knowledge bind` 绑定的 `origin`；skill 新建到 `skills.libraries` 里唯一的那个库（有多个库时在 `preferences.dreamTuning.skillLibrary` 指定），更新则回到该 skill 所在的库。当前 `gh` 账号对某个库没有写权限、或库固定在 tag / 提交上时，跳过该库并在结果里说明。`gh` 不可用或开 PR 临时失败时草稿留在本地，下一轮先补推、补开 PR；开着自动整理时，每次检查也会先补一次（没开成的草稿算进待审积压）。
 - **上限**（profile 的 `preferences.dreamTuning`，可选）：

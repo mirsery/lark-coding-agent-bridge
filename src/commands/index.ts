@@ -215,6 +215,7 @@ import { answerInMeeting, meetingScopeId } from '../meeting/orchestrator';
 import type { MeetingSession } from '../meeting/session';
 import { hasStructuredLarkCliUserAuth } from '../lark-cli/identity-policy';
 import { formatDreamPrs, formatDreamRevert, formatDreamRun, formatDreamStatus } from '../dream/format';
+import { isReviewAction, REVIEW_ACTION_LABEL } from '../dream/review-actions';
 import type { DreamService } from '../dream/service';
 
 export interface Controls {
@@ -1910,7 +1911,8 @@ const AUDIT_EVENT_LABELS: Record<string, string> = {
 /**
  * `/dream` — 梦境整理. Admin-only and DM-only: a run reads every chat's
  * conversations, and its drafts and diffs can carry any of them. The chat only
- * ever sees counts and PR links; `diff` is the one view of draft content.
+ * ever sees counts and PR links; `diff` and the owner's confirmation card
+ * (`review`) are the only views of draft content.
  */
 async function handleDream(args: string, ctx: CommandContext): Promise<void> {
   if (ctx.chatMode !== 'p2p') {
@@ -1956,6 +1958,9 @@ async function handleDream(args: string, ctx: CommandContext): Promise<void> {
       await reply(ctx, 'error' in result ? `❌ ${result.error}` : formatDreamRevert(result));
       return;
     }
+    case 'review':
+      await handleDreamReview(rest, ctx, dream);
+      return;
     case 'diff': {
       const result = await dream.diff(rest[0]);
       if ('error' in result) {
@@ -1981,12 +1986,67 @@ async function handleDream(args: string, ctx: CommandContext): Promise<void> {
           '`/dream prs` — 整理开出的 PR 及审核状态',
           '`/dream diff [批次]` — 查看某个批次的差异（默认最近一次）',
           '`/dream revert <批次>` — 撤销一个已合并的批次（开一个撤销用的 Draft PR）',
+          '`/dream review` — 发确认卡片：过时 / 冲突 / 合并标记逐条点按钮处理，每次点击提交到 PR 分支（仅主人）',
+          '`/dream review import` — 把知识库里卡片出现之前写下的标记导入卡片（仅主人）',
           '',
           '整理结果只以 Draft PR 的形式出现，审核合并后才生效；「梦境整理」「自动整理」两个开关在 `/config` 里。',
           '自动整理不按天跑：新内容攒够、距上次够久、上一批 PR 审完、在允许时段且没有别的任务时才跑，用户消息一来就让路。',
         ].join('\n'),
       );
   }
+}
+
+/**
+ * `/dream review …`: the confirmation card. Only the bot's owner — a decision
+ * deletes or rewrites memories every chat of the profile reads. A button
+ * click arrives here as `review <hash> <action>` and redraws its card.
+ */
+async function handleDreamReview(args: string[], ctx: CommandContext, dream: DreamService): Promise<void> {
+  if (!isCreator(ctx.controls, ctx.msg.senderId)) {
+    await reply(ctx, '确认卡片只有 bot 主人能处理。');
+    return;
+  }
+  const [first, second] = args;
+  if (!first) {
+    const pending = await dream.sendReviewCard(async (card) => ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx)));
+    if (pending === 0) await reply(ctx, '没有待确认的标记。卡片出现之前写下的标记，可以先用 `/dream review import` 导入。');
+    return;
+  }
+  if (first === 'import') {
+    const result = await dream.importReviews();
+    if ('error' in result) {
+      await reply(ctx, `❌ ${result.error}`);
+      return;
+    }
+    const parts = [`导入 ${result.added} 条`];
+    if (result.known > 0) parts.push(`${result.known} 条已经在卡片里`);
+    if (result.skipped > 0) parts.push(`${result.skipped} 行看不懂，跳过`);
+    await reply(ctx, `${parts.join('，')}。${result.added > 0 ? '发 `/dream review` 查看卡片。' : ''}`);
+    return;
+  }
+  if (!second || !isReviewAction(second)) {
+    await reply(ctx, '用法：`/dream review`（发确认卡片）、`/dream review import`，或在卡片上点按钮。');
+    return;
+  }
+  const actor = { id: ctx.msg.senderId, ...(ctx.msg.senderName ? { name: ctx.msg.senderName } : {}) };
+  const onCard = ctx.fromCardAction === true;
+  const result = await dream.decideReview(first, second, actor, onCard ? ctx.msg.messageId : undefined);
+  if ('error' in result) {
+    if (onCard && result.card) await ctx.channel.updateCard(ctx.msg.messageId, result.card).catch(() => undefined);
+    await reply(ctx, `❌ ${result.error}`);
+    return;
+  }
+  const label = REVIEW_ACTION_LABEL[second];
+  if (onCard) {
+    try {
+      await ctx.channel.updateCard(ctx.msg.messageId, result.card);
+      if (result.warning) await reply(ctx, `⚠️ ${result.warning}`);
+      return;
+    } catch (err) {
+      log.warn('command', 'dream-review-card-update-failed', { err: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  await reply(ctx, `✅ 标记 \`${first}\` 已「${label}」：${result.note}${result.warning ? `\n⚠️ ${result.warning}` : ''}`);
 }
 
 function clipDiff(diff: string, max: number): string {
