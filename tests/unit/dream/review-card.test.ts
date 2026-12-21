@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildReviewCard, clip } from '../../../src/dream/review-card.js';
+import { buildReviewCard, clip, HELD_LINE, MERGE_PENDING_HINT, SUPERSEDED_LINE } from '../../../src/dream/review-card.js';
 import type { DreamReviewItem } from '../../../src/dream/state.js';
 
 function item(patch: Partial<DreamReviewItem>): DreamReviewItem {
@@ -16,8 +16,9 @@ function item(patch: Partial<DreamReviewItem>): DreamReviewItem {
 }
 
 /** Every button on the card, as label + value / url. */
-function buttons(card: object): Array<{ label: string; value?: { cmd: string; arg: string }; url?: string; confirm?: boolean }> {
-  const out: Array<{ label: string; value?: { cmd: string; arg: string }; url?: string; confirm?: boolean }> = [];
+type Button = { label: string; value?: { cmd: string; arg: string }; url?: string; confirm?: boolean; disabled?: boolean };
+function buttons(card: object): Button[] {
+  const out: Button[] = [];
   const walk = (node: unknown) => {
     if (Array.isArray(node)) return node.forEach(walk);
     if (!node || typeof node !== 'object') return;
@@ -29,6 +30,7 @@ function buttons(card: object): Array<{ label: string; value?: { cmd: string; ar
         ...(behavior.type === 'callback' ? { value: behavior.value as { cmd: string; arg: string } } : {}),
         ...(behavior.type === 'open_url' ? { url: behavior.default_url as string } : {}),
         ...(record.confirm ? { confirm: true } : {}),
+        ...(record.disabled ? { disabled: true } : {}),
       });
       return;
     }
@@ -135,5 +137,60 @@ describe('buildReviewCard', () => {
     expect(buttons(card)).toHaveLength(20);
     expect(clip('一二三四五', 3)).toBe('一二…');
     expect(clip('a  b', 10)).toBe('a b');
+  });
+
+  describe('merge step', () => {
+    const decided = [item({ hash: 'aaaaaa', status: 'dropped', files: ['notes/memory/old-rule.md'] })];
+    const pending = [...decided, item({ hash: 'bbbbbb', kind: 'conflict', text: '新', files: ['notes/memory/a.md'] })];
+    const mergeButtons = (card: object) => buttons(card).filter((b) => b.value?.cmd === 'dream.merge' || b.value?.cmd === 'dream.hold');
+
+    it('shows 合并 disabled with a hint while a row is pending, and 先不合 next to it', () => {
+      const card = buildReviewCard({ items: pending, merge: { prNumber: 7 } }) as { header: { template: string } };
+      expect(mergeButtons(card)).toEqual([
+        { label: '合并', value: { cmd: 'dream.merge', arg: '7' }, disabled: true },
+        { label: '先不合', value: { cmd: 'dream.hold', arg: '7' } },
+      ]);
+      expect(markdownOf(card)).toContain(MERGE_PENDING_HINT);
+      expect(card.header.template).toBe('blue');
+    });
+
+    it('enables 合并 (behind a confirmation) once every row is decided, but the header is not green before the merge', () => {
+      const card = buildReviewCard({ items: decided, merge: { prNumber: 7 } }) as { header: { template: string; title: { content: string } } };
+      expect(mergeButtons(card)).toEqual([
+        { label: '合并', value: { cmd: 'dream.merge', arg: '7' }, confirm: true },
+        { label: '先不合', value: { cmd: 'dream.hold', arg: '7' } },
+      ]);
+      expect(markdownOf(card)).not.toContain(MERGE_PENDING_HINT);
+      expect(card.header.template).toBe('blue');
+      expect(card.header.title.content).toBe('梦境整理：已全部处理');
+    });
+
+    it('turns green with the merge commit and no buttons once merged', () => {
+      const card = buildReviewCard({
+        prUrl: 'https://github.com/acme/k/pull/7',
+        items: decided,
+        merge: { prNumber: 7, state: 'merged', mergeCommit: '0123456789abcdef0123456789abcdef01234567' },
+      }) as { header: { template: string; title: { content: string } } };
+      expect(card.header.template).toBe('green');
+      expect(card.header.title.content).toBe('梦境整理：已合并');
+      expect(markdownOf(card)).toContain('已合并 · `0123456`');
+      expect(buttons(card).filter((b) => b.value)).toEqual([]);
+    });
+
+    it('says 先不合 or 已重新发卡 instead of buttons, and shows a refusal above them', () => {
+      const held = buildReviewCard({ items: decided, merge: { prNumber: 7, state: 'held' } });
+      expect(markdownOf(held)).toContain(HELD_LINE);
+      expect(mergeButtons(held)).toEqual([]);
+      const superseded = buildReviewCard({ items: decided, merge: { prNumber: 7, state: 'superseded' } });
+      expect(markdownOf(superseded)).toContain(SUPERSEDED_LINE);
+      expect(mergeButtons(superseded)).toEqual([]);
+      const refused = buildReviewCard({ items: decided, merge: { prNumber: 7, error: 'PR 有冲突，先解决冲突再合并。' } });
+      expect(markdownOf(refused)).toContain('❌ PR 有冲突');
+      expect(mergeButtons(refused)).toHaveLength(2);
+    });
+
+    it('has no merge step without a PR', () => {
+      expect(mergeButtons(buildReviewCard({ items: decided }))).toEqual([]);
+    });
   });
 });

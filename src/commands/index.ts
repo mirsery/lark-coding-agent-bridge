@@ -1961,6 +1961,10 @@ async function handleDream(args: string, ctx: CommandContext): Promise<void> {
     case 'review':
       await handleDreamReview(rest, ctx, dream);
       return;
+    case 'merge':
+    case 'hold':
+      await handleDreamMergeStep(sub, rest, ctx, dream);
+      return;
     case 'diff': {
       const result = await dream.diff(rest[0]);
       if ('error' in result) {
@@ -1986,7 +1990,7 @@ async function handleDream(args: string, ctx: CommandContext): Promise<void> {
           '`/dream prs` — 整理开出的 PR 及审核状态',
           '`/dream diff [批次]` — 查看某个批次的差异（默认最近一次）',
           '`/dream revert <批次>` — 撤销一个已合并的批次（开一个撤销用的 Draft PR）',
-          '`/dream review` — 发确认卡片：过时 / 冲突 / 合并标记逐条点按钮处理，每次点击提交到 PR 分支（仅主人）',
+          '`/dream review` — 发确认卡片：过时 / 冲突 / 合并标记逐条点按钮处理，每次点击提交到 PR 分支；处理完可以在卡片底部「合并」这个 PR（仅主人）',
           '`/dream review import` — 把知识库里卡片出现之前写下的标记导入卡片（仅主人）',
           '',
           '整理结果只以 Draft PR 的形式出现，审核合并后才生效；「梦境整理」「自动整理」两个开关在 `/config` 里。',
@@ -2008,8 +2012,11 @@ async function handleDreamReview(args: string[], ctx: CommandContext, dream: Dre
   }
   const [first, second] = args;
   if (!first) {
-    const pending = await dream.sendReviewCard(async (card) => ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx)));
-    if (pending === 0) await reply(ctx, '没有待确认的标记。卡片出现之前写下的标记，可以先用 `/dream review import` 导入。');
+    const send = async (card: object) => ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
+    const pending = await dream.sendReviewCard(send);
+    if (pending === 0 && !(await dream.resendHeldCard(send))) {
+      await reply(ctx, '没有待确认的标记。卡片出现之前写下的标记，可以先用 `/dream review import` 导入。');
+    }
     return;
   }
   if (first === 'import') {
@@ -2047,6 +2054,71 @@ async function handleDreamReview(args: string[], ctx: CommandContext, dream: Dre
     }
   }
   await reply(ctx, `✅ 标记 \`${first}\` 已「${label}」：${result.note}${result.warning ? `\n⚠️ ${result.warning}` : ''}`);
+}
+
+/**
+ * 「合并」 / 「先不合」 at the bottom of the confirmation card, arriving as
+ * `merge <PR number>` / `hold <PR number>`. Only a click on the card by the
+ * bot's owner in the private chat counts: typed text never merges anything.
+ */
+async function handleDreamMergeStep(
+  sub: 'merge' | 'hold',
+  args: string[],
+  ctx: CommandContext,
+  dream: DreamService,
+): Promise<void> {
+  if (ctx.fromCardAction !== true) {
+    await reply(ctx, sub === 'merge' ? '合并只能在确认卡片上点。' : '「先不合」只能在确认卡片上点。');
+    return;
+  }
+  if (!isCreator(ctx.controls, ctx.msg.senderId)) {
+    await reply(ctx, sub === 'merge' ? '只有 bot 主人能合并。' : '确认卡片只有 bot 主人能处理。');
+    return;
+  }
+  if (ctx.chatMode !== 'p2p') {
+    await reply(ctx, '合并只能在和 bot 的私聊里点。');
+    return;
+  }
+  const prNumber = /^\d{1,9}$/.test(args[0] ?? '') ? Number(args[0]) : 0;
+  if (prNumber <= 0) {
+    await reply(ctx, '卡片上的按钮不完整，发 `/dream review` 重新发卡。');
+    return;
+  }
+  const messageId = ctx.msg.messageId;
+  let outcome: { card: object; done: string; warning?: string } | { error: string; card?: object };
+  if (sub === 'hold') {
+    const held = dream.holdReviewCard(messageId, prNumber);
+    outcome = 'error' in held ? held : { card: held.card, done: '已标记「先不合」，可以用 `/dream review` 重新发卡。' };
+  } else {
+    const merged = await dream.mergeReviewCard({
+      messageId,
+      prNumber,
+      actor: { id: ctx.msg.senderId, ...(ctx.msg.senderName ? { name: ctx.msg.senderName } : {}) },
+      chatId: ctx.msg.chatId,
+      send: async (card) => ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx)),
+    });
+    outcome =
+      'error' in merged
+        ? merged
+        : {
+            card: merged.card,
+            done: `✅ 已合并 ${merged.prUrl}${merged.mergeCommit ? `（${merged.mergeCommit.slice(0, 7)}）` : ''}`,
+            ...(merged.warning ? { warning: merged.warning } : {}),
+          };
+  }
+  if ('error' in outcome) {
+    if (outcome.card) await ctx.channel.updateCard(messageId, outcome.card).catch(() => undefined);
+    await reply(ctx, `❌ ${outcome.error}`);
+    return;
+  }
+  try {
+    await ctx.channel.updateCard(messageId, outcome.card);
+    if (outcome.warning) await reply(ctx, `⚠️ ${outcome.warning}`);
+    return;
+  } catch (err) {
+    log.warn('command', 'dream-merge-card-update-failed', { err: err instanceof Error ? err.message : String(err) });
+  }
+  await reply(ctx, `${outcome.done}${outcome.warning ? `\n⚠️ ${outcome.warning}` : ''}`);
 }
 
 function clipDiff(diff: string, max: number): string {

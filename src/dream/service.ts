@@ -84,11 +84,27 @@ import {
   REVIEW_STATUS_OF,
   reviewActions,
 } from './review-actions';
-import { buildReviewCard, REVIEW_CARD_MAX_ROWS } from './review-card';
+import {
+  appendMergeRecord,
+  defaultMergeLogFile,
+  isoWithOffset,
+  markPullRequestReady,
+  mergeBlocker,
+  mergedState,
+  prRefFromUrl,
+  remoteBranchHead,
+  squashMerge,
+  viewPullRequestForMerge,
+  type MergeRecord,
+  type MergeView,
+} from './merge';
+import { buildReviewCard, REVIEW_CARD_MAX_ROWS, SUPERSEDED_LINE } from './review-card';
 import {
   DreamStateStore,
   sessionKey,
+  type DreamCardPr,
   type DreamReviewAction,
+  type DreamReviewCard,
   type DreamReviewItem,
   type DreamRun,
   type DreamSessionRecord,
@@ -164,6 +180,14 @@ export interface DreamServiceDeps {
    * owner known: no card is sent (`/dream review` still shows it).
    */
   notifyOwner?: (card: object) => Promise<{ messageId?: string } | void>;
+  /**
+   * Where a merge from the confirmation card is recorded, one JSON line each —
+   * the file the host's `pr-merge` script writes. Default
+   * `~/.lark-channel/pr-merge/merged.jsonl` (or under `PR_MERGE_HOME`).
+   */
+  mergeLogFile?: string;
+  /** Runs after a PR was merged from the confirmation card (refreshing knowledge / skills goes here). Errors are logged only. */
+  afterMerge?: (info: DreamMergeInfo) => Promise<void>;
   /** How often 自动整理 looks; 0: never on its own (tests call {@link DreamService.checkAuto}). */
   autoCheckMs?: number;
   /** How often a running automatic batch checks that the profile is still idle. */
@@ -210,6 +234,35 @@ export type DreamReviewDecision =
   | { item: DreamReviewItem; card: object; note: string; warning?: string }
   | { error: string; card?: object };
 
+/** What a merge from the confirmation card did, for {@link DreamServiceDeps.afterMerge}. */
+export interface DreamMergeInfo {
+  repo: string;
+  prNumber: number;
+  prUrl: string;
+  base: string;
+  /** The head commit that was merged. */
+  head: string;
+  mergeCommit?: string;
+  /** Card message the click came from. */
+  messageId: string;
+  batchId?: string;
+}
+
+export interface DreamMergeRequest {
+  /** The card message the click came from. */
+  messageId: string;
+  /** The PR number the button carried. */
+  prNumber: number;
+  actor: DreamActor;
+  chatId: string;
+  /** Sends a fresh card into the chat the click came from (when the PR moved on since this one). */
+  send: (card: object) => Promise<{ messageId?: string } | void>;
+}
+
+export type DreamMergeResult =
+  | { merged: true; card: object; prUrl: string; mergeCommit?: string; warning?: string }
+  | { error: string; card?: object; resent?: boolean };
+
 export interface DreamRevertResult {
   id: string;
   results: Array<{ label: string; prUrl?: string; note: string }>;
@@ -241,7 +294,7 @@ export class DreamService {
   /** A start is between its first check and owning {@link current}. */
   private starting = false;
   private reverting = false;
-  /** A confirmation-card decision is being committed: one at a time. */
+  /** A confirmation-card decision is being committed or its PR merged: one at a time. */
   private deciding = false;
   /** 自动整理 is opening PRs earlier runs could not ({@link resumeForAuto}). */
   private resuming = false;
@@ -498,8 +551,11 @@ export class DreamService {
 
   /**
    * Build the card of every pending mark and hand it to `send`; the message
-   * it lands in is remembered so a click redraws the same rows. Returns how
-   * many marks are pending (0: nothing was sent).
+   * it lands in is remembered so a click redraws the same rows. When the card
+   * is about one batch whose PR is open, that PR (and its head right now) is
+   * what the card's 「合并」 merges; otherwise the PR is taken on by the first
+   * decision committed from the card. Returns how many marks are pending (0:
+   * nothing was sent).
    */
   async sendReviewCard(
     send: (card: object) => Promise<{ messageId?: string } | void>,
@@ -511,11 +567,13 @@ export class DreamService {
     const batches = [...new Set(shown.map((item) => item.batchId))];
     const prUrl = meta.prUrl ?? (batches.length === 1 ? this.knowledgePrUrl(batches[0]!) : undefined);
     const batchId = meta.batchId ?? (prUrl ? batches[0] : undefined);
+    const merge = batchId && prUrl ? await this.openBatchPr(batchId, prUrl) : undefined;
     const card = buildReviewCard({
       ...(batchId ? { batchId } : {}),
       ...(prUrl ? { prUrl } : {}),
       ...(meta.summary ? { summary: meta.summary } : {}),
       items,
+      ...(merge ? { merge: { prNumber: merge.pr.number } } : {}),
     });
     const sent = await send(card);
     if (sent?.messageId) {
@@ -525,26 +583,63 @@ export class DreamService {
         ...(batchId ? { batchId } : {}),
         ...(prUrl ? { prUrl } : {}),
         sentAt: this.now(),
+        ...(merge ? { pr: merge.pr, ...(merge.head ? { headAtSend: merge.head } : {}) } : {}),
       });
     }
     return items.length;
   }
 
   /**
-   * The card a click on message `messageId` redraws: the rows it was sent
-   * with, in their current state; an unknown card shows what is pending now,
-   * plus the mark just decided.
+   * Nothing pending, but a card was put on hold (先不合): send it again, with
+   * its PR's current head, so it can be merged. False when there is none.
    */
-  reviewCardFor(messageId: string | undefined, decided?: DreamReviewItem): object {
+  async resendHeldCard(send: (card: object) => Promise<{ messageId?: string } | void>): Promise<boolean> {
+    const held = this.state
+      .reviewCards()
+      .reverse()
+      .find((card) => card.merge === 'held' && card.pr);
+    if (!held?.pr) return false;
+    const view = await viewPullRequestForMerge(this.deps.workDir, held.pr.repo, held.pr.number);
+    if ('error' in view || view.state !== 'OPEN' || !view.headRefOid) return false;
+    return Boolean(await this.resendCard(held, view.headRefOid, send));
+  }
+
+  /**
+   * The card a click on message `messageId` redraws: the rows it was sent
+   * with, in their current state, and its merge step; an unknown card shows
+   * what is pending now, plus the mark just decided.
+   */
+  reviewCardFor(messageId: string | undefined, decided?: DreamReviewItem, mergeError?: string): object {
     const sent = messageId ? this.state.reviewCard(messageId) : undefined;
     const items = sent
-      ? sent.hashes.map((hash) => this.state.review(hash)).filter((item): item is DreamReviewItem => Boolean(item))
+      ? this.cardItems(sent)
       : [...(decided ? [decided] : []), ...this.pendingReviews().filter((item) => item.hash !== decided?.hash)];
+    return this.drawCard(sent, items, mergeError);
+  }
+
+  private drawCard(sent: DreamReviewCard | undefined, items: DreamReviewItem[], mergeError?: string): object {
+    // The link follows the PR the merge step is about; the batch label only fits the batch's own PR.
+    const prUrl = sent?.pr?.url ?? sent?.prUrl;
+    const batchLabel = sent?.batchId && prUrl === sent.prUrl ? sent.batchId : undefined;
     return buildReviewCard({
-      ...(sent?.batchId ? { batchId: sent.batchId } : {}),
-      ...(sent?.prUrl ? { prUrl: sent.prUrl } : {}),
+      ...(batchLabel ? { batchId: batchLabel } : {}),
+      ...(prUrl ? { prUrl } : {}),
       items,
+      ...(sent?.pr
+        ? {
+            merge: {
+              prNumber: sent.pr.number,
+              ...(sent.merge ? { state: sent.merge } : {}),
+              ...(sent.mergeCommit ? { mergeCommit: sent.mergeCommit } : {}),
+              ...(mergeError ? { error: mergeError } : {}),
+            },
+          }
+        : {}),
     });
+  }
+
+  private cardItems(card: DreamReviewCard): DreamReviewItem[] {
+    return card.hashes.map((hash) => this.state.review(hash)).filter((item): item is DreamReviewItem => Boolean(item));
   }
 
   /**
@@ -581,6 +676,8 @@ export class DreamService {
       if (applied.files.length === 0) {
         note = '分支上已经没有这条标记，没有需要改的文件';
       } else {
+        const before = await git(dir, ['rev-parse', 'HEAD']);
+        const parent = before.ok ? before.stdout.trim() : undefined;
         const committed = await commitDraft(dir, applied.files, `dream: 确认卡片处理 ${hash}（${label}）\n`, this.hooksDir());
         if ('error' in committed) return { error: committed.error };
         if (!branch.existing) {
@@ -589,6 +686,7 @@ export class DreamService {
         }
         const pushed = await pushDraft(dir, branch.branch, this.hooksDir());
         if ('error' in pushed) return { error: pushed.error };
+        let prUrl = branch.prUrl;
         if (!branch.existing) {
           const pr = await openDraftPullRequest(dir, {
             branch: branch.branch,
@@ -606,7 +704,16 @@ export class DreamService {
             warning = `处理已推送到分支 \`${branch.branch}\`，但 PR 没开成：${pr.error}。请手动开 PR。`;
           } else {
             note = `已提交到 ${pr.url}`;
+            prUrl = pr.url;
           }
+        }
+        if (messageId && prUrl) {
+          this.noteOwnCommit(messageId, {
+            prUrl,
+            branch: branch.branch,
+            commit: committed.commit,
+            ...(branch.existing && parent ? { parent } : {}),
+          });
         }
       }
       const decided = this.state.decideReview(hash, REVIEW_STATUS_OF[action], actor.id, this.now()) ?? item;
@@ -640,6 +747,241 @@ export class DreamService {
     } finally {
       await rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
+  }
+
+  /**
+   * 「合并」 on a confirmation card: squash-merge the card's PR, exactly at the
+   * head the card vouches for. Only the owner's click on the card reaches
+   * here (the command layer checks who and where); this refuses — merging
+   * nothing — while a row is pending, when the PR is not open, has conflicts
+   * or failing / unfinished checks, and when someone else pushed after the
+   * card was sent (then a fresh card goes out). Runs under the knowledge
+   * repo's lock; every attempt that reaches `gh pr merge` is recorded.
+   */
+  async mergeReviewCard(req: DreamMergeRequest): Promise<DreamMergeResult> {
+    const card = this.state.reviewCard(req.messageId);
+    if (!card) return { error: '找不到这张确认卡片（可能太旧了），发 `/dream review` 重新发卡。' };
+    const redraw = (error?: string) => this.reviewCardFor(req.messageId, undefined, error);
+    const refused = this.mergeStateRefusal(card, req.prNumber);
+    if (refused) return { error: refused, card: redraw() };
+    if (this.cardItems(card).some((item) => item.status === 'pending')) {
+      return { error: '先处理完上面的标记，再合并。', card: redraw() };
+    }
+    if (this.deciding) return { error: '上一个操作还在进行，稍后再点。' };
+    this.deciding = true;
+    let locks: HeldDreamLocks | undefined;
+    let outcome: { result: DreamMergeResult; info?: DreamMergeInfo };
+    try {
+      const url = await knowledgeRemoteUrl(this.deps.knowledge).catch(() => undefined);
+      if (!url) return { error: '知识库没有绑定远端（/knowledge bind），没法合并。', card: redraw() };
+      const held = await acquireDreamLocks(this.lockDir(), [url], { profile: this.deps.profile, batch: `合并 PR #${req.prNumber}` });
+      if ('error' in held) return { error: held.error, card: redraw(held.error) };
+      locks = held;
+      outcome = await this.mergeUnderLock(req);
+    } finally {
+      this.deciding = false;
+      await locks?.release().catch(() => undefined);
+    }
+    if (outcome.info && this.deps.afterMerge) {
+      await this.deps.afterMerge(outcome.info).catch((err: unknown) => log.fail('dream', err, { step: 'after-merge' }));
+    }
+    return outcome.result;
+  }
+
+  /** 「先不合」 on a confirmation card: no merge buttons any more, nothing done to the repository. */
+  holdReviewCard(messageId: string, prNumber: number): { card: object } | { error: string; card?: object } {
+    const card = this.state.reviewCard(messageId);
+    if (!card) return { error: '找不到这张确认卡片（可能太旧了），发 `/dream review` 重新发卡。' };
+    const refused = card.merge === 'held' ? undefined : this.mergeStateRefusal(card, prNumber);
+    if (refused) return { error: refused, card: this.reviewCardFor(messageId) };
+    this.state.updateReviewCard(messageId, { merge: 'held' });
+    log.info('dream', 'review-card-held', { pr: prNumber });
+    return { card: this.reviewCardFor(messageId) };
+  }
+
+  /** Why the card's merge step cannot take this click, if it cannot. */
+  private mergeStateRefusal(card: DreamReviewCard, prNumber: number): string | undefined {
+    if (!card.pr || card.pr.number !== prNumber) return '这张卡片上没有这个 PR（可能已经换了），发 `/dream review` 重新发卡。';
+    if (card.merge === 'merged') return `PR #${prNumber} 已经合并过了。`;
+    if (card.merge === 'held') return '这张卡片选了「先不合」，发 `/dream review` 重新发卡再合并。';
+    if (card.merge === 'superseded') return `${SUPERSEDED_LINE}，请在新卡片上操作。`;
+    return undefined;
+  }
+
+  private async mergeUnderLock(req: DreamMergeRequest): Promise<{ result: DreamMergeResult; info?: DreamMergeInfo }> {
+    const refuse = (error: string, extra: { resent?: boolean } = {}) => ({
+      result: { error, card: this.reviewCardFor(req.messageId, undefined, error), ...extra },
+    });
+    // Read again under the lock: a decision may have landed in between.
+    const card = this.state.reviewCard(req.messageId);
+    const pr = card?.pr;
+    if (!card || !pr) return refuse('这张卡片上没有 PR。');
+    const stale = this.mergeStateRefusal(card, req.prNumber);
+    if (stale) return refuse(stale);
+    if (this.cardItems(card).some((item) => item.status === 'pending')) return refuse('先处理完上面的标记，再合并。');
+
+    const view = await viewPullRequestForMerge(this.deps.workDir, pr.repo, pr.number);
+    if ('error' in view) return refuse(`读不到 PR 状态：${view.error}`);
+    if (view.state !== 'OPEN') return refuse(mergeBlocker(view)!);
+    const head = view.headRefOid;
+    if (!/^[0-9a-f]{40,64}$/i.test(head)) return refuse('读不到 PR 的最新提交，没有合并。');
+    if (head !== card.headAtSend && !(card.ownCommits ?? []).includes(head)) {
+      // Someone else pushed after the card was sent: the owner has not seen
+      // that version. A fresh card carries the new head; this one is retired.
+      const resent = await this.resendCard(card, head, req.send).catch((err: unknown) => {
+        log.fail('dream', err, { step: 'review-card-resend' });
+        return undefined;
+      });
+      if (!resent) return refuse('PR 在卡片发出后有了新提交，新卡片没发出去：发 `/dream review` 重新发卡。');
+      this.state.updateReviewCard(req.messageId, { merge: 'superseded' });
+      log.info('dream', 'review-card-superseded', { pr: pr.number, head });
+      return refuse(SUPERSEDED_LINE, { resent: true });
+    }
+    const blocker = mergeBlocker(view);
+    if (blocker) return refuse(blocker);
+
+    if (view.isDraft) {
+      const ready = await markPullRequestReady(this.deps.workDir, pr.repo, pr.number);
+      if ('error' in ready) {
+        await this.recordMerge(req, pr, view, 'failed', ready.out);
+        return refuse(ready.error);
+      }
+    }
+    const attempt = await squashMerge(this.deps.workDir, pr.repo, pr.number, head);
+    const after = await mergedState(this.deps.workDir, pr.repo, pr.number);
+    const merged = after.state ? after.state === 'MERGED' : attempt.ok;
+    const warning = await this.recordMerge(req, pr, view, merged ? 'merged' : 'failed', attempt.out, after.mergeCommit);
+    if (!merged) {
+      log.warn('dream', 'review-card-merge-failed', { pr: pr.number, state: after.state });
+      return refuse(attempt.error ? `合并失败：${attempt.error}` : `合并没有完成（PR 现在是 ${after.state ?? '未知'} 状态）。`);
+    }
+    this.state.updateReviewCard(req.messageId, {
+      merge: 'merged',
+      mergedAt: this.now(),
+      mergedBy: req.actor.id,
+      ...(after.mergeCommit ? { mergeCommit: after.mergeCommit } : {}),
+    });
+    log.info('dream', 'review-card-merged', { pr: pr.number, repo: pr.repo, head, merge: after.mergeCommit });
+    const prUrl = view.url || pr.url;
+    return {
+      result: {
+        merged: true,
+        card: this.reviewCardFor(req.messageId),
+        prUrl,
+        ...(after.mergeCommit ? { mergeCommit: after.mergeCommit } : {}),
+        ...(warning ? { warning } : {}),
+      },
+      info: {
+        repo: pr.repo,
+        prNumber: pr.number,
+        prUrl,
+        base: view.baseRefName,
+        head,
+        ...(after.mergeCommit ? { mergeCommit: after.mergeCommit } : {}),
+        messageId: req.messageId,
+        ...(card.batchId ? { batchId: card.batchId } : {}),
+      },
+    };
+  }
+
+  /** Append the attempt to the merge record; a write failure comes back as a warning, never undoes anything. */
+  private async recordMerge(
+    req: DreamMergeRequest,
+    pr: DreamCardPr,
+    view: MergeView,
+    result: 'merged' | 'failed',
+    out: string,
+    mergeCommit?: string,
+  ): Promise<string | undefined> {
+    const record: MergeRecord = {
+      at: isoWithOffset(this.now()),
+      repo: pr.repo,
+      pr: pr.number,
+      title: view.title,
+      url: view.url || pr.url,
+      base: view.baseRefName,
+      head: view.headRefOid,
+      method: 'squash',
+      mode: 'card',
+      approver: req.actor.id,
+      chat_id: req.chatId,
+      approval: req.messageId,
+      result,
+      merge_commit: mergeCommit ?? null,
+      out,
+    };
+    try {
+      await appendMergeRecord(this.deps.mergeLogFile ?? defaultMergeLogFile(), record);
+      return undefined;
+    } catch (err) {
+      log.fail('dream', err, { step: 'merge-record' });
+      return `合并记录没写上：${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  /**
+   * A decision from card `messageId` was pushed to `prUrl`. The same PR as the
+   * card's: the commit counts as the bridge's own — unless what it was
+   * pushed on top of is neither the head the card saw nor an own commit
+   * (someone else pushed in between; then the merge resends the card).
+   * Another PR: the card's decisions now go there, so that is what it merges.
+   */
+  private noteOwnCommit(messageId: string, push: { prUrl: string; branch: string; commit: string; parent?: string }): void {
+    const card = this.state.reviewCard(messageId);
+    if (!card || card.merge === 'merged') return;
+    const ref = prRefFromUrl(push.prUrl);
+    if (!ref) return;
+    if (card.pr?.url === push.prUrl) {
+      const own = card.ownCommits ?? [];
+      const trusted = push.parent !== undefined && (push.parent === card.headAtSend || own.includes(push.parent));
+      if (!trusted) {
+        log.info('dream', 'review-card-foreign-base', { pr: ref.number, parent: push.parent });
+        return;
+      }
+      this.state.updateReviewCard(messageId, { ownCommits: [...own, push.commit] });
+      return;
+    }
+    this.state.updateReviewCard(messageId, {
+      pr: { url: push.prUrl, number: ref.number, repo: ref.repo, branch: push.branch },
+      headAtSend: push.parent,
+      ownCommits: [push.commit],
+      merge: card.merge === 'superseded' ? 'superseded' : undefined,
+      mergeCommit: undefined,
+    });
+  }
+
+  /** The batch's knowledge PR, while it is open, with its branch head now. */
+  private async openBatchPr(batchId: string, prUrl: string): Promise<{ pr: DreamCardPr; head?: string } | undefined> {
+    const target = this.state.run(batchId)?.targets.find((item) => item.repo === 'knowledge');
+    const ref = prRefFromUrl(prUrl);
+    if (!target || target.prUrl !== prUrl || !ref) return undefined;
+    await mkdir(this.deps.workDir, { recursive: true }).catch(() => undefined);
+    const info = await pullRequestMergeInfo(this.deps.workDir, prUrl);
+    if ('error' in info || info.state !== 'OPEN') return undefined;
+    const url = await knowledgeRemoteUrl(this.deps.knowledge).catch(() => undefined);
+    const head = url ? await remoteBranchHead(this.deps.workDir, url, target.branch) : undefined;
+    return { pr: { url: prUrl, number: ref.number, repo: ref.repo, branch: target.branch }, ...(head ? { head } : {}) };
+  }
+
+  /** Send `old`'s rows again as a new card for the same PR, vouching for `head`. Returns the new message id. */
+  private async resendCard(
+    old: DreamReviewCard,
+    head: string,
+    send: (card: object) => Promise<{ messageId?: string } | void>,
+  ): Promise<string | undefined> {
+    const fresh: DreamReviewCard = {
+      messageId: '',
+      hashes: [...old.hashes],
+      ...(old.batchId ? { batchId: old.batchId } : {}),
+      ...(old.prUrl ? { prUrl: old.prUrl } : {}),
+      sentAt: this.now(),
+      ...(old.pr ? { pr: { ...old.pr } } : {}),
+      headAtSend: head,
+    };
+    const sent = await send(this.drawCard(fresh, this.cardItems(old)));
+    if (!sent?.messageId) return undefined;
+    this.state.addReviewCard({ ...fresh, messageId: sent.messageId });
+    return sent.messageId;
   }
 
   /** After a run opened its knowledge PR with marks in it, put the card in front of the owner. */
