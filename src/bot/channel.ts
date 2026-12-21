@@ -142,7 +142,17 @@ import {
   type PendingResume,
 } from './auto-resume';
 import { KickoffInbox, kickoffScope, type Kickoff } from './kickoff-inbox';
-import { findLedger, INTERRUPT_RESUME_DELAY_MS, MAX_INTERRUPT_RESUMES, isKilledExit } from './task-ledger';
+import {
+  findLedger,
+  INTERRUPT_RESUME_DELAY_MS,
+  MAX_INTERRUPT_RESUMES,
+  MAX_NETWORK_RESUMES,
+  NETWORK_GIVE_UP_MS,
+  NETWORK_PROBE_INTERVAL_MS,
+  isKilledExit,
+  isNetworkFailure,
+} from './task-ledger';
+import { isAgentApiReachable } from '../runtime/network-probe';
 import { inheritLedger, ScopeLedgers } from './scope-ledgers';
 import { loadDreamTasks, openLedgersForScope } from '../dream/tasks';
 import {
@@ -378,6 +388,8 @@ export interface StartChannelDeps {
         | 'larkCliSourceConfigFile'
       >
     >;
+  /** Whether the agent's API answers again, before a network-failure resume (tests stub it). */
+  apiReachable?: (provider: string) => Promise<boolean>;
 }
 
 /** lark-channel env for broker-run tools; empty context outside a profile. */
@@ -847,7 +859,31 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // because all three sources live only inside this channel instance.
   controls.runsMonitor = createRunsMonitor({ activeRuns, pending, ...(runs ? { runs } : {}) });
 
+  const apiReachable = deps.apiReachable ?? ((provider: string) => isAgentApiReachable(provider));
   fireAutoResume = async (resume) => {
+    // A task stopped by the network waits until the agent's API answers again:
+    // checked now, pushed back while it is still down, dropped after a while.
+    if (resume.kind === 'network') {
+      const provider = agentDescriptor(controls.profileConfig.agentKind).provider;
+      const reachable = await apiReachable(provider).catch(() => false);
+      if (autoResumer.isFiringCancelled(resume.scope)) return;
+      if (!reachable) {
+        if (Date.now() - resume.createdAt >= NETWORK_GIVE_UP_MS) {
+          log.warn('auto-resume', 'network-gave-up', { scope: resume.scope, attempt: resume.attempt });
+          void channel
+            .send(
+              resume.chatId,
+              { markdown: '⚠️ 网络一直没有恢复，已停止等待，这个任务不再自动继续。网络好了以后发「继续」接着做。' },
+              { replyTo: resume.originMessageId, ...(resume.threadId ? { replyInThread: true } : {}) },
+            )
+            .catch((err) => log.fail('auto-resume', err, { step: 'network-gave-up-notice' }));
+          return;
+        }
+        log.info('auto-resume', 'network-still-down', { scope: resume.scope });
+        await autoResumer.schedule({ ...resume, resumeAt: Date.now() + NETWORK_PROBE_INTERVAL_MS });
+        return;
+      }
+    }
     // Runs on the starter's behalf, so their access is re-checked now: a
     // resume must not outlive the permission that started the task.
     const access =
@@ -3282,6 +3318,29 @@ function scheduleAutoResume(input: {
   }
   if (terminal === 'done') {
     void autoResumer.cancel(scope, 'run-completed');
+    return;
+  }
+  // The model's API could not be reached: note where the task stopped and go
+  // on once the network is back. Anyone's task, not just the owner's — it is
+  // the run they asked for, never finished; access is checked again on resume.
+  if (terminal === 'error' && isNetworkFailure(input.finalState?.errorCause, input.finalState?.errorMsg)) {
+    if (scope.startsWith('cron:')) return;
+    if (resumeAttempt > MAX_NETWORK_RESUMES) {
+      log.warn('auto-resume', 'network-gave-up', { scope, attempts: resumeAttempt - 1 });
+      return;
+    }
+    void autoResumer.schedule({
+      ...base,
+      resumeAt: Date.now() + NETWORK_PROBE_INTERVAL_MS,
+      kind: 'network',
+      ...(input.handle.ledger ? { ledger: input.handle.ledger } : {}),
+    });
+    const text =
+      '⏸ 连不上模型服务（网络断开），任务停在这里，断点已记下。网络恢复后自动接着做' +
+      `（每分钟检查一次，最多等 ${NETWORK_GIVE_UP_MS / 3_600_000} 小时）；发 \`/stop\` 可以取消。`;
+    void input.channel
+      .send(input.chatId, { markdown: text }, input.sendOpts)
+      .catch((err) => log.fail('auto-resume', err, { step: 'network-notice' }));
     return;
   }
   const killed = terminal === 'error' && isKilledExit(input.finalState?.errorMsg);

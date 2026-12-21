@@ -431,7 +431,7 @@ async function* createEventStream(
   let refused = false;
   // The last turn's login was rejected: its `error` ended it, so the `result`
   // that follows is not a second end (cleared when a new turn starts).
-  let authFailed = false;
+  let apiFailed = false;
   let silentExitTimer: ReturnType<typeof setTimeout> | undefined;
   const closeSilentStdout = (): void => {
     silentExitTimer = setTimeout(() => {
@@ -506,7 +506,7 @@ async function* createEventStream(
       if (replayed !== undefined) {
         if (deferredDone) queuedTurnStarted = true;
         turnTerminal = false;
-        authFailed = false;
+        apiFailed = false;
         const preview = input.ack(replayed);
         if (preview !== undefined) {
           const evt: AgentEvent = { type: 'supplement', preview };
@@ -523,7 +523,7 @@ async function* createEventStream(
       for (const raw of translateEvent(parsed)) {
         const evt = raw.type === 'usage' ? perTurnCost(raw)
           : raw.type === 'done' && wasStopped() ? { ...raw, terminationReason: 'interrupted' as const } : raw;
-        if (evt.type === 'done' && authFailed) continue;
+        if (evt.type === 'done' && apiFailed) continue;
         if (evt.type === 'done') {
           heldResult = undefined;
           if (moreInput && !wasStopped()) {
@@ -534,8 +534,8 @@ async function* createEventStream(
           }
           deferredDone = undefined;
         }
-        if (evt.type === 'error' && evt.cause === 'auth') {
-          authFailed = true;
+        if (evt.type === 'error' && (evt.cause === 'auth' || evt.cause === 'network')) {
+          apiFailed = true;
           heldResult = undefined;
           deferredDone = undefined;
         }
@@ -596,10 +596,10 @@ async function* createEventStream(
     log.info('agent', 'exit-after-refusal', { pid: child.pid ?? null, exitCode });
     return;
   }
-  // Same after a rejected login: the turn already failed with the CLI's own
-  // reason, a bare "exited with code 1" after it says nothing more.
-  if (turnTerminal && authFailed && exitCode === 1 && child.signalCode === null) {
-    log.info('agent', 'exit-after-auth-failure', { pid: child.pid ?? null, exitCode });
+  // Same after a rejected login or an unreachable API: the turn already failed
+  // with the CLI's own reason, a bare "exited with code 1" after it says nothing more.
+  if (turnTerminal && apiFailed && exitCode === 1 && child.signalCode === null) {
+    log.info('agent', 'exit-after-api-failure', { pid: child.pid ?? null, exitCode });
     return;
   }
   if ((exitCode !== 0 && exitCode !== null) || child.signalCode !== null) {
