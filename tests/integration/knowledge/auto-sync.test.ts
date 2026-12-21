@@ -11,6 +11,7 @@ import {
 } from '../../../src/knowledge/auto-sync';
 import { KnowledgeStore } from '../../../src/knowledge/store';
 import { bindKnowledgeRemote, syncKnowledge } from '../../../src/knowledge/sync';
+import { pullKnowledgeForRefresh } from '../../../src/dream/refresh';
 
 /** Real git against a local bare repository, timers driven by calling `tick()` directly. */
 
@@ -157,6 +158,33 @@ describe('knowledge auto-sync', { timeout: GIT_TIMEOUT_MS }, () => {
     expect(memory).toContain('自动那轮的');
     expect(memory).toContain('手动那轮的');
     expect((await git(store.dir, ['status', '--porcelain'])).stdout.trim()).toBe('');
+  });
+
+  it('pulls for 合并后刷新 in the same queue as the timed round, and records it as a manual sync', async () => {
+    expect(await pullKnowledgeForRefresh(store, () => undefined)).toEqual({ skipped: '跳过（知识库没有绑定远端）' });
+    expect(isGitError(await bindKnowledgeRemote(store, remote))).toBe(false);
+    await store.addMemory({ kind: 'profile' }, '定时那轮的');
+    const loop = autoSync();
+
+    const auto = loop.tick();
+    await store.addMemory({ kind: 'profile' }, '刷新那轮的');
+    const refresh = pullKnowledgeForRefresh(store, () => loop);
+    const [autoRecord, outcome] = await Promise.all([auto, refresh]);
+
+    expect(autoRecord?.ok).toBe(true);
+    expect(outcome).toMatchObject({ ok: true });
+    const memory = await remoteFile('MEMORY.md');
+    expect(memory).toContain('定时那轮的');
+    expect(memory).toContain('刷新那轮的');
+    expect((await git(store.dir, ['status', '--porcelain'])).stdout.trim()).toBe('');
+    expect(loop.status().last).toMatchObject({ ok: true, trigger: 'manual' });
+
+    // a failed pull shows on the card as a short reason, and counts as the last sync
+    await rename(remote, join(root, 'remote-gone.git'));
+    await store.addMemory({ kind: 'profile' }, '推不上去');
+    const failed = await pullKnowledgeForRefresh(store, () => loop);
+    expect(failed).toMatchObject({ error: expect.stringMatching(/fatal:/) });
+    expect(loop.status().last).toMatchObject({ ok: false, trigger: 'manual' });
   });
 
   it('tells the owner once per failure streak, on the second failed round', async () => {

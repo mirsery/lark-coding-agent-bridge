@@ -177,6 +177,7 @@ import { brainMemoryDirs } from '../agent/brain-memory';
 import { BrainTools, mergeBrokerTools } from '../runtime/brain-tools';
 import { BRAIN_JOBS_FILE } from '../scheduler/brain-jobs';
 import { Scheduler } from '../scheduler/scheduler';
+import { pullKnowledgeForRefresh } from '../dream/refresh';
 import { DreamService } from '../dream/service';
 import { jobOriginScope } from '../scheduler/runner';
 import { JobStore } from '../scheduler/store';
@@ -1235,6 +1236,16 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         const sent = await channel.send(owner, { card });
         return { messageId: sent.messageId };
       },
+      // 合并后刷新 (dream/refresh.ts): after the owner merges from the card the
+      // bridge pulls the knowledge repo through the timed sync's queue, pulls
+      // the skill library mirrors the PR changed, runs `<knowledge>/bin/brain
+      // refresh` and `eval --skill`, and marks the batch's ledgers with
+      // `<knowledge>/bin/dream-list done`, redrawing the card after each step.
+      refresh: {
+        pullKnowledge: () => pullKnowledgeForRefresh(knowledge, () => controls.knowledgeAutoSync),
+        ...(skillLibraries ? { skillLibraries } : {}),
+      },
+      updateCard: (messageId, card) => channel.updateCard(messageId, card),
     });
     await dream.init().catch((err: unknown) => log.fail('dream', err, { step: 'init' }));
     controls.dream = dream;

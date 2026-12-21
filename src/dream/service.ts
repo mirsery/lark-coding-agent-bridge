@@ -98,6 +98,20 @@ import {
   type MergeRecord,
   type MergeView,
 } from './merge';
+import {
+  freshRefresh,
+  pathExists,
+  pullRequestFiles,
+  repoSlugFromGitUrl,
+  retryRefreshFrom,
+  runRefresh,
+  runTool,
+  DEFAULT_EVAL_TIMEOUT_MS,
+  DEFAULT_TOOL_TIMEOUT_MS,
+  type DreamRefreshDeps,
+  type DreamRefreshEnv,
+  type RefreshTarget,
+} from './refresh';
 import { buildReviewCard, REVIEW_CARD_MAX_ROWS, SUPERSEDED_LINE } from './review-card';
 import {
   DreamStateStore,
@@ -186,8 +200,15 @@ export interface DreamServiceDeps {
    * `~/.lark-channel/pr-merge/merged.jsonl` (or under `PR_MERGE_HOME`).
    */
   mergeLogFile?: string;
-  /** Runs after a PR was merged from the confirmation card (refreshing knowledge / skills goes here). Errors are logged only. */
-  afterMerge?: (info: DreamMergeInfo) => Promise<void>;
+  /**
+   * 合并后刷新: after a merge from the confirmation card the bridge pulls the
+   * knowledge repo, syncs changed skill libraries, refreshes terminal plugins,
+   * runs changed skills' regression cases and marks the batch's ledgers
+   * (`refresh.ts`). Absent: nothing runs after a merge.
+   */
+  refresh?: DreamRefreshDeps;
+  /** Redraw a card message in place — the refresh shows its progress on the merged card. */
+  updateCard?: (messageId: string, card: object) => Promise<unknown>;
   /** How often 自动整理 looks; 0: never on its own (tests call {@link DreamService.checkAuto}). */
   autoCheckMs?: number;
   /** How often a running automatic batch checks that the profile is still idle. */
@@ -234,20 +255,6 @@ export type DreamReviewDecision =
   | { item: DreamReviewItem; card: object; note: string; warning?: string }
   | { error: string; card?: object };
 
-/** What a merge from the confirmation card did, for {@link DreamServiceDeps.afterMerge}. */
-export interface DreamMergeInfo {
-  repo: string;
-  prNumber: number;
-  prUrl: string;
-  base: string;
-  /** The head commit that was merged. */
-  head: string;
-  mergeCommit?: string;
-  /** Card message the click came from. */
-  messageId: string;
-  batchId?: string;
-}
-
 export interface DreamMergeRequest {
   /** The card message the click came from. */
   messageId: string;
@@ -260,8 +267,24 @@ export interface DreamMergeRequest {
 }
 
 export type DreamMergeResult =
-  | { merged: true; card: object; prUrl: string; mergeCommit?: string; warning?: string }
+  | {
+      merged: true;
+      card: object;
+      prUrl: string;
+      mergeCommit?: string;
+      warning?: string;
+      /**
+       * Starts 合并后刷新 (configured only). Call it once the card shows the
+       * merge, so the refresh's own redraws come after; resolves when it ends.
+       */
+      startRefresh?: () => Promise<void>;
+    }
   | { error: string; card?: object; resent?: boolean };
+
+/** 「重试刷新」: the card to show now, and the round to start once it is shown. */
+export type DreamRefreshRetry =
+  | { card: object; startRefresh: () => Promise<void> }
+  | { error: string; card?: object; running?: boolean };
 
 export interface DreamRevertResult {
   id: string;
@@ -300,6 +323,10 @@ export class DreamService {
   private resuming = false;
   private checking: Promise<DreamAutoCheck> | undefined;
   private lastCheck: DreamAutoCheck | undefined;
+  /** Cards whose 合并后刷新 is running or about to start; rounds run one at a time ({@link refreshChain}). */
+  private readonly refreshing = new Set<string>();
+  private refreshChain: Promise<void> = Promise.resolve();
+  private disposed = false;
   private autoTimer: NodeJS.Timeout | undefined;
   private unsubscribe: (() => void) | undefined;
 
@@ -324,6 +351,9 @@ export class DreamService {
   }
 
   async dispose(): Promise<void> {
+    // A refresh round stops after the step it is on (an eval can take minutes;
+    // shutdown does not wait for it). What it did not reach stays pending.
+    this.disposed = true;
     if (this.autoTimer) clearInterval(this.autoTimer);
     this.autoTimer = undefined;
     this.unsubscribe?.();
@@ -632,6 +662,15 @@ export class DreamService {
               ...(sent.merge ? { state: sent.merge } : {}),
               ...(sent.mergeCommit ? { mergeCommit: sent.mergeCommit } : {}),
               ...(mergeError ? { error: mergeError } : {}),
+              ...(sent.merge === 'merged' && sent.refresh
+                ? {
+                    refresh: {
+                      steps: sent.refresh.steps,
+                      running: this.refreshing.has(sent.messageId),
+                      ...(sent.refresh.evalFailures ? { evalFailures: sent.refresh.evalFailures } : {}),
+                    },
+                  }
+                : {}),
             },
           }
         : {}),
@@ -770,22 +809,129 @@ export class DreamService {
     if (this.deciding) return { error: '上一个操作还在进行，稍后再点。' };
     this.deciding = true;
     let locks: HeldDreamLocks | undefined;
-    let outcome: { result: DreamMergeResult; info?: DreamMergeInfo };
+    let result: DreamMergeResult;
     try {
       const url = await knowledgeRemoteUrl(this.deps.knowledge).catch(() => undefined);
       if (!url) return { error: '知识库没有绑定远端（/knowledge bind），没法合并。', card: redraw() };
       const held = await acquireDreamLocks(this.lockDir(), [url], { profile: this.deps.profile, batch: `合并 PR #${req.prNumber}` });
       if ('error' in held) return { error: held.error, card: redraw(held.error) };
       locks = held;
-      outcome = await this.mergeUnderLock(req);
+      result = await this.mergeUnderLock(req);
     } finally {
       this.deciding = false;
       await locks?.release().catch(() => undefined);
     }
-    if (outcome.info && this.deps.afterMerge) {
-      await this.deps.afterMerge(outcome.info).catch((err: unknown) => log.fail('dream', err, { step: 'after-merge' }));
+    if ('merged' in result && this.refreshing.has(req.messageId)) {
+      result.startRefresh = () => this.startRefresh(req.messageId);
     }
-    return outcome.result;
+    return result;
+  }
+
+  /**
+   * 「重试刷新」 on a merged card: set the refresh up again from the first
+   * step that did not finish. Only the owner's click on the card reaches here
+   * (the command layer checks). One round at a time: a click while one runs
+   * is refused with 「正在刷新」.
+   */
+  retryRefresh(messageId: string, prNumber: number): DreamRefreshRetry {
+    const card = this.state.reviewCard(messageId);
+    if (!card) return { error: '找不到这张确认卡片（可能太旧了）。' };
+    if (!card.pr || card.pr.number !== prNumber) return { error: '这张卡片上没有这个 PR。', card: this.reviewCardFor(messageId) };
+    if (card.merge !== 'merged') return { error: `PR #${prNumber} 还没合并，没有要刷新的。`, card: this.reviewCardFor(messageId) };
+    if (!this.deps.refresh) return { error: '这个 bridge 没有配置合并后刷新。' };
+    if (this.refreshing.size > 0) {
+      return {
+        error: this.refreshing.has(messageId) ? '正在刷新，卡片会随进度更新。' : '正在刷新另一张卡片，等它跑完再点。',
+        running: true,
+      };
+    }
+    const next = card.refresh ? retryRefreshFrom(card.refresh, this.now()) : freshRefresh(this.now());
+    if (!next) return { error: '刷新的每一步都已完成，没有要重试的。', card: this.reviewCardFor(messageId) };
+    this.state.updateReviewCard(messageId, { refresh: next });
+    this.refreshing.add(messageId);
+    log.info('dream', 'refresh-retry', { pr: prNumber, attempt: next.attempts });
+    return { card: this.reviewCardFor(messageId), startRefresh: () => this.startRefresh(messageId) };
+  }
+
+  /** Wait for refresh rounds started so far (tests, shutdown). */
+  async refreshIdle(): Promise<void> {
+    await this.refreshChain;
+  }
+
+  /** Queue the card's refresh round behind any other; the card is redrawn after every step. */
+  private startRefresh(messageId: string): Promise<void> {
+    const round = this.refreshChain.then(() => this.runRefreshRound(messageId));
+    this.refreshChain = round.catch(() => undefined);
+    return this.refreshChain;
+  }
+
+  private async runRefreshRound(messageId: string): Promise<void> {
+    try {
+      const card = this.state.reviewCard(messageId);
+      const deps = this.deps.refresh;
+      if (!card?.refresh || !card.pr || !deps || this.disposed) return;
+      const target: RefreshTarget = { repo: card.pr.repo, prNumber: card.pr.number, ledgers: [] };
+      // Ledgers only for the batch's own PR: the review-decisions PR carries no batch's input.
+      const run = card.batchId ? this.state.run(card.batchId) : undefined;
+      if (run && run.targets.find((item) => item.repo === 'knowledge')?.prUrl === card.pr.url) {
+        target.batchId = run.id;
+        target.ledgers = run.ledgers ?? [];
+      }
+      log.info('dream', 'refresh-start', { pr: card.pr.number, attempt: card.refresh.attempts });
+      const final = await runRefresh(
+        card.refresh,
+        target,
+        this.refreshEnv(deps),
+        async (refresh) => {
+          this.state.updateReviewCard(messageId, { refresh });
+          await this.pushCard(messageId);
+        },
+        { now: this.now, stopped: () => this.disposed },
+      );
+      this.state.updateReviewCard(messageId, { refresh: final });
+      log.info('dream', 'refresh-done', {
+        pr: card.pr.number,
+        steps: final.steps.map((step) => `${step.id}:${step.status}`).join(','),
+      });
+    } catch (err) {
+      log.fail('dream', err, { step: 'refresh' });
+    } finally {
+      this.refreshing.delete(messageId);
+      if (!this.disposed) await this.pushCard(messageId);
+    }
+  }
+
+  private refreshEnv(deps: DreamRefreshDeps): DreamRefreshEnv {
+    const knowledgeDir = this.deps.knowledge.dir;
+    return {
+      pullKnowledge: deps.pullKnowledge,
+      prFiles: async (repo, number) => {
+        await mkdir(this.deps.workDir, { recursive: true }).catch(() => undefined);
+        return pullRequestFiles(this.deps.workDir, repo, number);
+      },
+      libraries: () => this.deps.profileConfig().skills?.libraries ?? [],
+      ...(deps.skillLibraries ? { skillLibraries: deps.skillLibraries } : {}),
+      knowledgeDir,
+      knowledgeRepo: async () => {
+        const url = await knowledgeRemoteUrl(this.deps.knowledge).catch(() => undefined);
+        return url ? repoSlugFromGitUrl(url) : undefined;
+      },
+      brainBin: deps.brainBin ?? join(knowledgeDir, 'bin', 'brain'),
+      dreamListBin: deps.dreamListBin ?? join(knowledgeDir, 'bin', 'dream-list'),
+      exec: deps.exec ?? ((command, args, timeoutMs) => runTool(knowledgeDir, command, args, timeoutMs)),
+      exists: pathExists,
+      evalTimeoutMs: deps.evalTimeoutMs ?? DEFAULT_EVAL_TIMEOUT_MS,
+      toolTimeoutMs: deps.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS,
+    };
+  }
+
+  /** Redraw the card message with its current state; a failed update is only logged. */
+  private async pushCard(messageId: string): Promise<void> {
+    const update = this.deps.updateCard;
+    if (!update) return;
+    await update(messageId, this.reviewCardFor(messageId)).catch((err: unknown) =>
+      log.warn('dream', 'refresh-card-update-failed', { err: err instanceof Error ? err.message : String(err) }),
+    );
   }
 
   /** 「先不合」 on a confirmation card: no merge buttons any more, nothing done to the repository. */
@@ -808,9 +954,11 @@ export class DreamService {
     return undefined;
   }
 
-  private async mergeUnderLock(req: DreamMergeRequest): Promise<{ result: DreamMergeResult; info?: DreamMergeInfo }> {
-    const refuse = (error: string, extra: { resent?: boolean } = {}) => ({
-      result: { error, card: this.reviewCardFor(req.messageId, undefined, error), ...extra },
+  private async mergeUnderLock(req: DreamMergeRequest): Promise<DreamMergeResult> {
+    const refuse = (error: string, extra: { resent?: boolean } = {}): DreamMergeResult => ({
+      error,
+      card: this.reviewCardFor(req.messageId, undefined, error),
+      ...extra,
     });
     // Read again under the lock: a decision may have landed in between.
     const card = this.state.reviewCard(req.messageId);
@@ -855,32 +1003,24 @@ export class DreamService {
       log.warn('dream', 'review-card-merge-failed', { pr: pr.number, state: after.state });
       return refuse(attempt.error ? `合并失败：${attempt.error}` : `合并没有完成（PR 现在是 ${after.state ?? '未知'} 状态）。`);
     }
+    // 合并后刷新 is set up with the merge, in the same write: a restart before
+    // it starts leaves a card that offers 「重试刷新」.
+    const refresh = this.deps.refresh ? freshRefresh(this.now()) : undefined;
     this.state.updateReviewCard(req.messageId, {
       merge: 'merged',
       mergedAt: this.now(),
       mergedBy: req.actor.id,
       ...(after.mergeCommit ? { mergeCommit: after.mergeCommit } : {}),
+      ...(refresh ? { refresh } : {}),
     });
+    if (refresh) this.refreshing.add(req.messageId);
     log.info('dream', 'review-card-merged', { pr: pr.number, repo: pr.repo, head, merge: after.mergeCommit });
-    const prUrl = view.url || pr.url;
     return {
-      result: {
-        merged: true,
-        card: this.reviewCardFor(req.messageId),
-        prUrl,
-        ...(after.mergeCommit ? { mergeCommit: after.mergeCommit } : {}),
-        ...(warning ? { warning } : {}),
-      },
-      info: {
-        repo: pr.repo,
-        prNumber: pr.number,
-        prUrl,
-        base: view.baseRefName,
-        head,
-        ...(after.mergeCommit ? { mergeCommit: after.mergeCommit } : {}),
-        messageId: req.messageId,
-        ...(card.batchId ? { batchId: card.batchId } : {}),
-      },
+      merged: true,
+      card: this.reviewCardFor(req.messageId),
+      prUrl: view.url || pr.url,
+      ...(after.mergeCommit ? { mergeCommit: after.mergeCommit } : {}),
+      ...(warning ? { warning } : {}),
     };
   }
 
@@ -1361,6 +1501,12 @@ export class DreamService {
       this.discardDrafts(run.id, `${lateOff}，草稿作废`);
       return this.finish(run.id, 'cancelled', `${lateOff}，草稿未发布，游标未移动`);
     }
+
+    // The 梦境名单 ledgers the agent was shown: marked 已提炼 once this batch's PR is merged from the card.
+    const ledgers = [
+      ...new Set(done.flatMap((scope) => tasksForScope(taskList, scope.scopeId)).map((task) => task.ledger ?? task.id)),
+    ];
+    if (ledgers.length > 0) this.state.updateRun(run.id, { ledgers });
 
     // Checkpoint: the drafts exist, so these exchanges are consumed — in one
     // write with the run, so a restart can tell a finished draft phase from

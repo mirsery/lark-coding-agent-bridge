@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { buildReviewCard, clip, HELD_LINE, MERGE_PENDING_HINT, SUPERSEDED_LINE } from '../../../src/dream/review-card.js';
-import type { DreamReviewItem } from '../../../src/dream/state.js';
+import {
+  buildReviewCard,
+  clip,
+  HELD_LINE,
+  MERGE_PENDING_HINT,
+  REFRESH_RUNNING_LINE,
+  REFRESH_TITLE,
+  SUPERSEDED_LINE,
+} from '../../../src/dream/review-card.js';
+import type { DreamRefreshStep, DreamReviewItem } from '../../../src/dream/state.js';
 
 function item(patch: Partial<DreamReviewItem>): DreamReviewItem {
   return {
@@ -191,6 +199,85 @@ describe('buildReviewCard', () => {
 
     it('has no merge step without a PR', () => {
       expect(mergeButtons(buildReviewCard({ items: decided }))).toEqual([]);
+    });
+  });
+
+  describe('合并后刷新', () => {
+    const decided = [item({ hash: 'aaaaaa', status: 'dropped', files: ['notes/memory/old-rule.md'] })];
+    const merged = (steps: DreamRefreshStep[], running: boolean, evalFailures?: Array<{ skill: string; tail: string }>) =>
+      buildReviewCard({
+        items: decided,
+        merge: {
+          prNumber: 7,
+          state: 'merged',
+          mergeCommit: '0123456789abcdef0123456789abcdef01234567',
+          refresh: { steps, running, ...(evalFailures ? { evalFailures } : {}) },
+        },
+      }) as { header: { template: string } };
+    const refreshButtons = (card: object) => buttons(card).filter((b) => b.value?.cmd === 'dream.refresh');
+    const steps = (...statuses: Array<[DreamRefreshStep['status'], string?]>): DreamRefreshStep[] =>
+      (['knowledge', 'skills', 'plugins', 'evals', 'ledgers'] as const).map((id, index) => {
+        const [status, detail] = statuses[index] ?? ['pending'];
+        return { id, status, ...(detail ? { detail } : {}) };
+      });
+
+    it('shows every step waiting, then each one as it runs, with no retry button while running', () => {
+      const waiting = merged(steps(), true);
+      const text = markdownOf(waiting);
+      expect(text).toContain(REFRESH_TITLE);
+      expect(text).toContain('⏳ 1. 拉取知识库 · 等待');
+      expect(text).toContain('⏳ 5. 标记梦境名单台账 · 等待');
+      expect(text).toContain(REFRESH_RUNNING_LINE);
+      expect(refreshButtons(waiting)).toEqual([]);
+      expect(waiting.header.template).toBe('green');
+
+      const midway = markdownOf(merged(steps(['ok', '已拉取，下一轮对话生效'], ['running']), true));
+      expect(midway).toContain('✅ 1. 拉取知识库 · 已拉取，下一轮对话生效');
+      expect(midway).toContain('⏳ 2. 同步技能库 · 进行中');
+      expect(midway).toContain('⏳ 3. 刷新终端插件 · 等待');
+    });
+
+    it('sums up a finished refresh, skipped steps included, without buttons', () => {
+      const card = merged(
+        steps(['ok'], ['skipped', '跳过（没有技能改动）'], ['ok', '技能库、插件和部门知识库已刷新'], ['skipped', '跳过（没有技能改动）'], ['ok', '已标记 1 份台账为已提炼']),
+        false,
+      );
+      const text = markdownOf(card);
+      expect(text).toContain('⏭ 2. 同步技能库 · 跳过（没有技能改动）');
+      expect(text).toContain('刷新完成：3 步成功，2 步跳过');
+      expect(text).not.toContain(REFRESH_RUNNING_LINE);
+      expect(refreshButtons(card)).toEqual([]);
+      expect(card.header.template).toBe('green');
+    });
+
+    it('marks failed steps, lists failing regression cases and offers 重试刷新 from the first failed step', () => {
+      const card = merged(
+        steps(['ok'], ['ok'], ['failed', 'brain refresh 失败（退出码 1）：a / b / c'], ['failed', '1 个没通过：deploy'], ['ok']),
+        false,
+        [{ skill: 'deploy', tail: 'case-1 0.2 / 不及格' }],
+      );
+      const text = markdownOf(card);
+      expect(text).toContain('❌ 3. 刷新终端插件 · brain refresh 失败（退出码 1）：a / b / c');
+      expect(text).toContain('回归题没通过');
+      expect(text).toContain('`deploy`：case-1 0.2 / 不及格');
+      expect(text).toContain('2 步失败');
+      expect(text).toContain('从第 3 步重跑');
+      expect(refreshButtons(card)).toEqual([{ label: '重试刷新', value: { cmd: 'dream.refresh', arg: '7' } }]);
+      expect(card.header.template).toBe('orange');
+    });
+
+    it('shows steps a restart never reached as not run, with the retry button', () => {
+      const card = merged(steps(['ok'], ['failed', 'bridge 重启时中断']), false);
+      const text = markdownOf(card);
+      expect(text).toContain('❌ 2. 同步技能库 · bridge 重启时中断');
+      expect(text).toContain('⏸ 3. 刷新终端插件 · 没有执行');
+      expect(text).toContain('3 步没有执行');
+      expect(refreshButtons(card)).toHaveLength(1);
+    });
+
+    it('has no refresh section before the merge', () => {
+      const card = buildReviewCard({ items: decided, merge: { prNumber: 7, refresh: { steps: steps(), running: true } } });
+      expect(markdownOf(card)).not.toContain(REFRESH_TITLE);
     });
   });
 });
