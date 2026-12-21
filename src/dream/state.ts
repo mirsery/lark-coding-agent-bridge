@@ -89,6 +89,12 @@ export interface DreamRun {
    * pushed / opened, never redone.
    */
   checkpointAt?: number;
+  /**
+   * Task ledgers (梦境名单 entries) whose digest this batch handed to the agent,
+   * as `dream-list done` takes them (the ledger path, else its id). When the
+   * batch's PR is merged from the card they are marked 已提炼.
+   */
+  ledgers?: string[];
 }
 
 export type DreamReviewKind = 'stale' | 'conflict' | 'merge';
@@ -132,6 +138,36 @@ export interface DreamCardPr {
  */
 export type DreamCardMergeState = 'held' | 'merged' | 'superseded';
 
+/** The steps the bridge runs after a merge from the card, in order. */
+export type DreamRefreshStepId = 'knowledge' | 'skills' | 'plugins' | 'evals' | 'ledgers';
+export const DREAM_REFRESH_STEPS: readonly DreamRefreshStepId[] = ['knowledge', 'skills', 'plugins', 'evals', 'ledgers'];
+export type DreamRefreshStepStatus = 'pending' | 'running' | 'ok' | 'failed' | 'skipped';
+
+export interface DreamRefreshStep {
+  id: DreamRefreshStepId;
+  status: DreamRefreshStepStatus;
+  /** One short line for the card: what happened, or why it failed / was skipped. */
+  detail?: string;
+}
+
+/**
+ * 合并后刷新 of a merged card: where each step stands. Kept with the card so a
+ * 「重试刷新」 after a restart knows what is left; a step cut off by a restart
+ * reads as failed.
+ */
+export interface DreamCardRefresh {
+  /** One per {@link DREAM_REFRESH_STEPS}, in that order. */
+  steps: DreamRefreshStep[];
+  startedAt: number;
+  endedAt?: number;
+  /** Rounds started so far (1 = the one right after the merge). */
+  attempts: number;
+  /** Skills the merged PR touched, as step 2 found them; step 4 runs their regression cases. */
+  skills?: Array<{ name: string; library?: string }>;
+  /** Skills whose regression cases did not pass, with the last lines of the output. */
+  evalFailures?: Array<{ skill: string; tail: string }>;
+}
+
 /** A confirmation card that was sent, so a click can redraw the same rows. */
 export interface DreamReviewCard {
   messageId: string;
@@ -149,6 +185,8 @@ export interface DreamReviewCard {
   mergeCommit?: string;
   mergedAt?: number;
   mergedBy?: string;
+  /** 合并后刷新, once the card's PR was merged. */
+  refresh?: DreamCardRefresh;
 }
 
 interface DreamStateData {
@@ -211,7 +249,7 @@ export class DreamStateStore {
     }
     let interrupted = false;
     let cutAfterCheckpoint = 0;
-    const runs = (Array.isArray(parsed.runs) ? parsed.runs : []).filter(isRun).map((run) => {
+    const runs = (Array.isArray(parsed.runs) ? parsed.runs : []).filter(isRun).map(normalizeRunLedgers).map((run) => {
       if (options.readOnly || (run.status !== 'queued' && run.status !== 'running')) return run;
       interrupted = true;
       if (run.checkpointAt !== undefined) {
@@ -248,9 +286,17 @@ export class DreamStateStore {
       const item = normalizeReview(raw);
       if (item) reviews[item.hash] = item;
     }
-    const reviewCards = (Array.isArray(parsed.reviewCards) ? parsed.reviewCards : []).filter(isReviewCard).map(normalizeReviewCard);
+    let refreshCut = false;
+    const reviewCards = (Array.isArray(parsed.reviewCards) ? parsed.reviewCards : []).filter(isReviewCard).map((raw) => {
+      const card = normalizeReviewCard(raw, !options.readOnly);
+      const steps: unknown = (raw.refresh as { steps?: unknown } | undefined)?.steps;
+      if (card.refresh && Array.isArray(steps) && steps.some((step) => (step as { status?: unknown } | null)?.status === 'running')) {
+        refreshCut = true;
+      }
+      return card;
+    });
     this.data = { version: 1, sessions, runs, published, ...(auto ? { auto } : {}), reviews, reviewCards };
-    if (interrupted) this.schedulePersist();
+    if ((interrupted || refreshCut) && !options.readOnly) this.schedulePersist();
   }
 
   autoLedger(): DreamAutoLedger {
@@ -565,8 +611,11 @@ function isReviewCard(raw: unknown): raw is DreamReviewCard {
 const OID_RE = /^[0-9a-f]{7,64}$/i;
 const CARD_MERGE_STATES: readonly string[] = ['held', 'merged', 'superseded'];
 
-/** Keep what a card was sent with; drop merge fields that do not read right. */
-function normalizeReviewCard(card: DreamReviewCard): DreamReviewCard {
+/**
+ * Keep what a card was sent with; drop merge fields that do not read right.
+ * `interrupt`: a refresh step still marked running was cut off by a restart.
+ */
+function normalizeReviewCard(card: DreamReviewCard, interrupt: boolean): DreamReviewCard {
   const pr = card.pr as Partial<DreamCardPr> | undefined;
   const validPr =
     pr &&
@@ -593,7 +642,89 @@ function normalizeReviewCard(card: DreamReviewCard): DreamReviewCard {
     ...(typeof card.mergeCommit === 'string' && OID_RE.test(card.mergeCommit) ? { mergeCommit: card.mergeCommit } : {}),
     ...(typeof card.mergedAt === 'number' ? { mergedAt: card.mergedAt } : {}),
     ...(typeof card.mergedBy === 'string' ? { mergedBy: card.mergedBy } : {}),
+    ...(() => {
+      const refresh = normalizeRefresh(card.refresh, interrupt);
+      return refresh ? { refresh } : {};
+    })(),
   };
+}
+
+const REFRESH_STATUSES: readonly string[] = ['pending', 'running', 'ok', 'failed', 'skipped'];
+const REFRESH_DETAIL_MAX = 300;
+const REFRESH_SKILL_RE = /^\w[\w.-]{0,63}$/;
+export const REFRESH_INTERRUPTED = 'bridge 重启时中断';
+
+/** A stored refresh, every step in its place; undefined when it does not read as one. */
+function normalizeRefresh(raw: unknown, interrupt: boolean): DreamCardRefresh | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const item = raw as Partial<DreamCardRefresh>;
+  if (!Array.isArray(item.steps) || typeof item.startedAt !== 'number') return undefined;
+  const steps: DreamRefreshStep[] = [];
+  for (const id of DREAM_REFRESH_STEPS) {
+    const found = (item.steps as unknown[]).find(
+      (step): step is DreamRefreshStep =>
+        Boolean(step) &&
+        typeof step === 'object' &&
+        (step as DreamRefreshStep).id === id &&
+        typeof (step as DreamRefreshStep).status === 'string' &&
+        REFRESH_STATUSES.includes((step as DreamRefreshStep).status),
+    );
+    if (!found) {
+      steps.push({ id, status: 'pending' });
+      continue;
+    }
+    if (interrupt && found.status === 'running') {
+      steps.push({ id, status: 'failed', detail: REFRESH_INTERRUPTED });
+      continue;
+    }
+    const detail = typeof found.detail === 'string' ? found.detail.slice(0, REFRESH_DETAIL_MAX) : '';
+    steps.push({ id, status: found.status, ...(detail ? { detail } : {}) });
+  }
+  const skills = Array.isArray(item.skills)
+    ? item.skills
+        .filter(
+          (skill): skill is { name: string; library?: string } =>
+            Boolean(skill) &&
+            typeof skill.name === 'string' &&
+            REFRESH_SKILL_RE.test(skill.name) &&
+            (skill.library === undefined || typeof skill.library === 'string'),
+        )
+        .map((skill) => ({ name: skill.name, ...(skill.library ? { library: skill.library } : {}) }))
+    : undefined;
+  const evalFailures = Array.isArray(item.evalFailures)
+    ? item.evalFailures
+        .filter(
+          (entry): entry is { skill: string; tail: string } =>
+            Boolean(entry) && typeof entry.skill === 'string' && typeof entry.tail === 'string',
+        )
+        .map((entry) => ({ skill: entry.skill.slice(0, 64), tail: entry.tail.slice(0, REFRESH_DETAIL_MAX) }))
+    : undefined;
+  const attempts = typeof item.attempts === 'number' && Number.isSafeInteger(item.attempts) && item.attempts > 0 ? item.attempts : 1;
+  return {
+    steps,
+    startedAt: item.startedAt,
+    ...(typeof item.endedAt === 'number' ? { endedAt: item.endedAt } : {}),
+    attempts,
+    ...(skills ? { skills } : {}),
+    ...(evalFailures && evalFailures.length > 0 ? { evalFailures } : {}),
+  };
+}
+
+export function cloneRefresh(refresh: DreamCardRefresh): DreamCardRefresh {
+  return {
+    ...refresh,
+    steps: refresh.steps.map((step) => ({ ...step })),
+    ...(refresh.skills ? { skills: refresh.skills.map((skill) => ({ ...skill })) } : {}),
+    ...(refresh.evalFailures ? { evalFailures: refresh.evalFailures.map((entry) => ({ ...entry })) } : {}),
+  };
+}
+
+/** Drop a run's ledger list when it does not read as one. */
+function normalizeRunLedgers(run: DreamRun): DreamRun {
+  if (run.ledgers === undefined) return run;
+  const ledgers = Array.isArray(run.ledgers) ? run.ledgers.filter((entry): entry is string => typeof entry === 'string') : [];
+  const { ledgers: _raw, ...rest } = run;
+  return ledgers.length > 0 ? { ...rest, ledgers } : rest;
 }
 
 function cloneReviewCard(card: DreamReviewCard): DreamReviewCard {
@@ -602,6 +733,7 @@ function cloneReviewCard(card: DreamReviewCard): DreamReviewCard {
     hashes: [...card.hashes],
     ...(card.pr ? { pr: { ...card.pr } } : {}),
     ...(card.ownCommits ? { ownCommits: [...card.ownCommits] } : {}),
+    ...(card.refresh ? { refresh: cloneRefresh(card.refresh) } : {}),
   };
 }
 
@@ -610,6 +742,7 @@ function cloneRun(run: DreamRun): DreamRun {
     ...run,
     deferred: run.deferred.map((item) => ({ ...item })),
     targets: run.targets.map((target) => ({ ...target })),
+    ...(run.ledgers ? { ledgers: [...run.ledgers] } : {}),
   };
 }
 

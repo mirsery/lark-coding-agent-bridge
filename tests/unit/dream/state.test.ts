@@ -173,4 +173,81 @@ describe('DreamStateStore', () => {
     await broken.load();
     expect(broken.reviewCard('om_2')).toEqual({ messageId: 'om_2', hashes: [], sentAt: 1 });
   });
+
+  it('keeps 合并后刷新 and the batch\'s ledgers across a reload; a step cut off by a restart reads as failed', async () => {
+    const path = await file();
+    const store = new DreamStateStore(path);
+    await store.load();
+    store.addRun({ ...run('b1', 'succeeded'), ledgers: ['~/.lark-channel/tasks/t1.md', 't2'] });
+    const pr = { url: 'https://github.com/acme/k/pull/7', number: 7, repo: 'acme/k' };
+    store.addReviewCard({ messageId: 'om_1', hashes: [], sentAt: 9, pr, merge: 'merged' });
+    store.updateReviewCard('om_1', {
+      refresh: {
+        steps: [
+          { id: 'knowledge', status: 'ok', detail: '已拉取' },
+          { id: 'skills', status: 'running' },
+          { id: 'plugins', status: 'pending' },
+          { id: 'evals', status: 'pending' },
+          { id: 'ledgers', status: 'pending' },
+        ],
+        startedAt: 10,
+        attempts: 1,
+        skills: [{ name: 'deploy', library: 'team' }],
+        evalFailures: [{ skill: 'deploy', tail: 'bad' }],
+      },
+    });
+    await store.flush();
+
+    // a viewer in another process sees it as it is, and writes nothing
+    const viewer = new DreamStateStore(path);
+    await viewer.load(20, { readOnly: true });
+    expect(viewer.reviewCard('om_1')!.refresh!.steps[1]).toEqual({ id: 'skills', status: 'running' });
+
+    const again = new DreamStateStore(path);
+    await again.load();
+    expect(again.run('b1')!.ledgers).toEqual(['~/.lark-channel/tasks/t1.md', 't2']);
+    const refresh = again.reviewCard('om_1')!.refresh!;
+    expect(refresh.steps).toEqual([
+      { id: 'knowledge', status: 'ok', detail: '已拉取' },
+      { id: 'skills', status: 'failed', detail: 'bridge 重启时中断' },
+      { id: 'plugins', status: 'pending' },
+      { id: 'evals', status: 'pending' },
+      { id: 'ledgers', status: 'pending' },
+    ]);
+    expect(refresh).toMatchObject({ startedAt: 10, attempts: 1, skills: [{ name: 'deploy', library: 'team' }], evalFailures: [{ skill: 'deploy', tail: 'bad' }] });
+    await again.flush();
+    expect(JSON.parse(await readFile(path, 'utf8')).reviewCards[0].refresh.steps[1].status).toBe('failed');
+
+    await writeFile(
+      path,
+      JSON.stringify({
+        runs: [{ ...run('b2', 'succeeded'), ledgers: 'nope' }],
+        reviewCards: [
+          { messageId: 'om_2', hashes: [], sentAt: 1, refresh: { steps: 'x', startedAt: 1 } },
+          {
+            messageId: 'om_3',
+            hashes: [],
+            sentAt: 1,
+            refresh: { steps: [{ id: 'plugins', status: 'ok' }, { id: 'weird', status: 'ok' }, { id: 'skills', status: 'odd' }], startedAt: 2, skills: [{ name: '-rf' }, { name: 'ok' }] },
+          },
+        ],
+      }),
+    );
+    const broken = new DreamStateStore(path);
+    await broken.load();
+    expect(broken.run('b2')).not.toHaveProperty('ledgers');
+    expect(broken.reviewCard('om_2')).not.toHaveProperty('refresh');
+    expect(broken.reviewCard('om_3')!.refresh).toEqual({
+      steps: [
+        { id: 'knowledge', status: 'pending' },
+        { id: 'skills', status: 'pending' },
+        { id: 'plugins', status: 'ok' },
+        { id: 'evals', status: 'pending' },
+        { id: 'ledgers', status: 'pending' },
+      ],
+      startedAt: 2,
+      attempts: 1,
+      skills: [{ name: 'ok' }],
+    });
+  });
 });

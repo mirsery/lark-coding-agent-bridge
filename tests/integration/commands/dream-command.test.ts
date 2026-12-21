@@ -47,6 +47,7 @@ async function createHarness(opts: { autoOn?: boolean } = {}) {
   });
   profileConfig.workspaces.default = tmp.workspace;
   let finish: ((run: DreamRun) => void) | undefined;
+  const startRefresh = vi.fn(async () => {});
   const dream = {
     status: vi.fn(async () => ({
       enabled: true,
@@ -89,14 +90,28 @@ async function createHarness(opts: { autoOn?: boolean } = {}) {
         : { error: '没有找到标记' },
     ),
     resendHeldCard: vi.fn(async () => false),
+    refreshCalls: startRefresh,
     mergeReviewCard: vi.fn(async (req: { prNumber: number; send: (card: object) => Promise<unknown> }) => {
       if (req.prNumber === 8) {
         await req.send({ schema: '2.0', fresh: true });
         return { error: 'PR 在卡片发出后有了新提交，已重新发卡', card: { schema: '2.0', superseded: true }, resent: true };
       }
-      return { merged: true, card: { schema: '2.0', merged: req.prNumber }, prUrl: 'https://github.com/acme/k/pull/7', mergeCommit: 'c0ffee0123' };
+      return {
+        merged: true,
+        card: { schema: '2.0', merged: req.prNumber },
+        prUrl: 'https://github.com/acme/k/pull/7',
+        mergeCommit: 'c0ffee0123',
+        startRefresh,
+      };
     }),
     holdReviewCard: vi.fn((_messageId: string, prNumber: number) => ({ card: { schema: '2.0', held: prNumber } })),
+    retryRefresh: vi.fn((_messageId: string, prNumber: number) =>
+      prNumber === 9
+        ? { error: '正在刷新，卡片会随进度更新。', running: true }
+        : prNumber === 8
+          ? { error: '刷新的每一步都已完成，没有要重试的。' }
+          : { card: { schema: '2.0', retrying: prNumber }, startRefresh },
+    ),
   };
   const updateCard = vi.fn(async (_messageId: string, _card: object) => {});
   (channel as unknown as { updateCard: typeof updateCard }).updateCard = updateCard;
@@ -287,6 +302,42 @@ describe('/dream', () => {
     await h.run('/dream hold 7', { senderId: 'ou-owner', fromCardAction: true, messageId: 'om_card' });
     expect(h.dream.holdReviewCard).toHaveBeenCalledWith('om_card', 7);
     expect(h.updateCard).toHaveBeenLastCalledWith('om_card', { schema: '2.0', held: 7 });
+  });
+
+  it('retries 合并后刷新 only on the owner\'s click on the card in the private chat', async () => {
+    const h = await createHarness();
+    await h.run('/dream refresh 7', { senderId: 'ou-owner' });
+    expect(texts(h.channel)).toContain('「重试刷新」只能在确认卡片上点');
+    await h.run('/dream refresh 7', { senderId: 'ou-admin', fromCardAction: true, messageId: 'om_card' });
+    expect(texts(h.channel)).toContain('只有 bot 主人能重试刷新');
+    const before = h.channel.sent.length;
+    await h.run('/dream refresh 7', { senderId: 'ou-owner', fromCardAction: true, messageId: 'om_card', chatType: 'group' });
+    expect(JSON.stringify(h.channel.sent.slice(before))).toContain('私聊');
+    await h.run('/dream refresh x', { senderId: 'ou-owner', fromCardAction: true, messageId: 'om_card' });
+    expect(texts(h.channel)).toContain('按钮不完整');
+    expect(h.dream.retryRefresh).not.toHaveBeenCalled();
+    expect(h.dream.refreshCalls).not.toHaveBeenCalled();
+    expect(h.updateCard).not.toHaveBeenCalled();
+  });
+
+  it('redraws the card for 重试刷新 before the refresh runs, and says so when one is already running', async () => {
+    const h = await createHarness();
+    await h.run('/dream refresh 7', { senderId: 'ou-owner', fromCardAction: true, messageId: 'om_card' });
+    expect(h.dream.retryRefresh).toHaveBeenCalledWith('om_card', 7);
+    expect(h.updateCard).toHaveBeenLastCalledWith('om_card', { schema: '2.0', retrying: 7 });
+    expect(h.dream.refreshCalls).toHaveBeenCalledTimes(1);
+    expect(h.updateCard.mock.invocationCallOrder[0]!).toBeLessThan(h.dream.refreshCalls.mock.invocationCallOrder[0]!);
+
+    await h.run('/dream refresh 9', { senderId: 'ou-owner', fromCardAction: true, messageId: 'om_card' });
+    expect(texts(h.channel)).toContain('正在刷新');
+    expect(texts(h.channel)).not.toContain('❌ 正在刷新');
+    await h.run('/dream refresh 8', { senderId: 'ou-owner', fromCardAction: true, messageId: 'om_card' });
+    expect(texts(h.channel)).toContain('❌ 刷新的每一步都已完成');
+    expect(h.dream.refreshCalls).toHaveBeenCalledTimes(1);
+
+    // a merge starts the refresh once its card is up
+    await h.run('/dream merge 7', { senderId: 'ou-owner', fromCardAction: true, messageId: 'om_card' });
+    expect(h.dream.refreshCalls).toHaveBeenCalledTimes(2);
   });
 
   it('sends a held card again when /dream review finds nothing pending', async () => {

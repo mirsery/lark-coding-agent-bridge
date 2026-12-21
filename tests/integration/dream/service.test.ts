@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { QuotaReading } from '../../../src/agent/quota.js';
 import type { AgentEvent } from '../../../src/agent/types.js';
@@ -8,8 +8,9 @@ import type { TranscriptExchange } from '../../../src/agent/session-transcript.j
 import { createDefaultProfileConfig, type ProfileConfig } from '../../../src/config/profile-schema.js';
 import type { AppConfig } from '../../../src/config/schema.js';
 import { acquireDreamLocks } from '../../../src/dream/lock.js';
-import { HELD_LINE, SUPERSEDED_LINE } from '../../../src/dream/review-card.js';
-import { DreamService, type DreamMergeInfo } from '../../../src/dream/service.js';
+import type { DreamRefreshDeps, RefreshOutcome, ToolResult } from '../../../src/dream/refresh.js';
+import { HELD_LINE, REFRESH_TITLE, SUPERSEDED_LINE } from '../../../src/dream/review-card.js';
+import { DreamService } from '../../../src/dream/service.js';
 import { git } from '../../../src/git/exec.js';
 import { KnowledgeStore } from '../../../src/knowledge/store.js';
 import { bindKnowledgeRemote } from '../../../src/knowledge/sync.js';
@@ -88,7 +89,8 @@ interface HarnessOptions {
   /** Extra `dreamTuning` fields. */
   tuning?: Record<string, unknown>;
   notifyOwner?: (card: object) => Promise<{ messageId?: string } | void>;
-  afterMerge?: (info: DreamMergeInfo) => Promise<void>;
+  refresh?: DreamRefreshDeps;
+  updateCard?: (messageId: string, card: object) => Promise<unknown>;
 }
 
 async function harness(opts: HarnessOptions = {}) {
@@ -156,7 +158,7 @@ async function harness(opts: HarnessOptions = {}) {
     },
   };
   const transcripts = new Map<string, TranscriptExchange[]>();
-  const service = new DreamService({
+  const deps: ConstructorParameters<typeof DreamService>[0] = {
     profile: 'claude',
     stateFile: join(root, 'profile', 'dream-state.json'),
     workDir: join(root, 'profile', 'dream'),
@@ -169,7 +171,8 @@ async function harness(opts: HarnessOptions = {}) {
     isScopeBusy: () => false,
     ...(opts.memoryScopeOf ? { memoryScopeOf: opts.memoryScopeOf } : {}),
     ...(opts.notifyOwner ? { notifyOwner: opts.notifyOwner } : {}),
-    ...(opts.afterMerge ? { afterMerge: opts.afterMerge } : {}),
+    ...(opts.refresh ? { refresh: opts.refresh } : {}),
+    ...(opts.updateCard ? { updateCard: opts.updateCard } : {}),
     mergeLogFile: join(root, 'pr-merge', 'merged.jsonl'),
     readTranscript: async (record) => {
       const exchanges = transcripts.get(record.handle);
@@ -181,11 +184,20 @@ async function harness(opts: HarnessOptions = {}) {
     autoCheckMs: 0,
     watchdogMs: 20,
     now: () => clock.now,
-  });
+  };
+  const service = new DreamService(deps);
   await service.init();
   disposers.push(() => service.dispose());
   return {
     service,
+    /** A new service on the same state, as after a bridge restart (the old one is disposed). */
+    restart: async () => {
+      await service.dispose();
+      const again = new DreamService(deps);
+      await again.init();
+      disposers.push(() => again.dispose());
+      return again;
+    },
     memoryIds: { a: String(a.id), b: String(b.id) },
     catalog,
     executor,
@@ -735,20 +747,65 @@ describe('DreamService', { timeout: TIMEOUT }, () => {
   describe('merging from the confirmation card', () => {
     const PR_URL = 'https://github.com/acme/repo/pull/7';
 
-    async function cardBatch() {
+    interface CardBatchOptions {
+      /** Configure 合并后刷新 with stand-ins for every tool. */
+      refresh?: boolean;
+      pull?: () => Promise<RefreshOutcome>;
+      tools?: (args: readonly string[]) => ToolResult;
+    }
+
+    async function cardBatch(opts: CardBatchOptions = {}) {
       const sent: Array<{ card: object; messageId: string }> = [];
       const send = async (card: object) => {
         const messageId = `om_card${sent.length + 1}`;
         sent.push({ card, messageId });
         return { messageId };
       };
-      const after: DreamMergeInfo[] = [];
+      const updates: Array<{ messageId: string; card: object }> = [];
+      const pulls: number[] = [];
+      const syncs: string[] = [];
+      const tools: string[][] = [];
+      let refresh: DreamRefreshDeps | undefined;
+      if (opts.refresh) {
+        const bin = join(root, 'brain', 'bin');
+        await mkdir(bin, { recursive: true });
+        await writeFile(join(bin, 'brain'), '#!/bin/sh\nexit 9\n');
+        await writeFile(join(bin, 'dream-list'), '#!/bin/sh\nexit 9\n');
+        await mkdir(join(root, 'mirrors', 'team', 'skills', 'deploy'), { recursive: true });
+        await writeFile(join(root, 'mirrors', 'team', 'skills', 'deploy', 'SKILL.md'), '---\nname: deploy\n---\n');
+        refresh = {
+          pullKnowledge:
+            opts.pull ??
+            (async () => {
+              pulls.push(1);
+              return { ok: true, detail: '已拉取，下一轮对话生效' };
+            }),
+          skillLibraries: {
+            syncLibrary: async (library) => {
+              syncs.push(library.name);
+              return { name: library.name, ok: true, commit: 'abc1234' };
+            },
+            mirrorDir: (name) => join(root, 'mirrors', name),
+          },
+          brainBin: join(bin, 'brain'),
+          dreamListBin: join(bin, 'dream-list'),
+          exec: async (command, args) => {
+            tools.push([basename(command), ...args]);
+            return opts.tools?.(args) ?? { ok: true, code: 0, timedOut: false, out: '技能库、插件和部门知识库已刷新' };
+          },
+        };
+      }
       const h = await harness({
-        tuning: { layout: 'brain' },
+        tuning: { layout: 'brain', taskList: 'notes/dream-list.json' },
         notifyOwner: send,
-        afterMerge: async (info) => {
-          after.push(info);
-        },
+        ...(refresh
+          ? {
+              refresh,
+              updateCard: async (messageId: string, card: object) => {
+                updates.push({ messageId, card });
+              },
+            }
+          : {}),
         answer: () =>
           JSON.stringify({
             memory: [{ action: 'stale', ids: [h.memoryIds.a], reason: '已经不这么做', sources: ['S1#2'] }],
@@ -758,12 +815,20 @@ describe('DreamService', { timeout: TIMEOUT }, () => {
       await git(h.store.dir, ['add', 'chats']);
       await git(h.store.dir, ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'memory']);
       expect((await git(h.store.dir, ['push', '-q', 'origin', 'HEAD:main'])).ok).toBe(true);
+      // the 梦境名单 registers a long task of this chat: the batch reads its ledger
+      await mkdir(join(h.store.dir, 'notes'), { recursive: true });
+      await writeFile(
+        join(h.store.dir, 'notes', 'dream-list.json'),
+        JSON.stringify({ tasks: [{ id: 't1', title: '长任务', scope: 'oc_team', ledger: '~/.lark-channel/tasks/t1.md', distill: '待提炼', digest: '要点' }] }),
+      );
       talk(h, 's-merge');
       const started = await h.service.start({ id: 'ou-admin' });
       if ('error' in started) throw new Error(started.error);
       await h.service.idle();
       const run = h.service.runs()[0]!;
       const branch = `dream/${run.id}`;
+      // the PR's repository is also where the team's skill library comes from (set after the run, which would push there)
+      h.profileConfig.skills = { libraries: [{ name: 'team', url: 'https://github.com/acme/repo.git', path: 'skills' }] };
       const head = async () => (await git(h.knowledgeRemote, ['rev-parse', branch])).stdout.trim();
       /** What `gh pr view` reports from now on. */
       const view = async (patch: Record<string, unknown> = {}) => {
@@ -794,7 +859,7 @@ describe('DreamService', { timeout: TIMEOUT }, () => {
           .split('\n')
           .filter(Boolean)
           .map((line) => JSON.parse(line) as Record<string, unknown>);
-      return { h, run, branch, head, view, merge, sent, send, after, ghCalls, settle, records };
+      return { h, run, branch, head, view, merge, sent, send, ghCalls, settle, records, updates, pulls, syncs, tools };
     }
 
     it('merges once every mark is settled: draft → ready → squash at the head the card vouches for, recorded as a card merge', async () => {
@@ -845,9 +910,10 @@ describe('DreamService', { timeout: TIMEOUT }, () => {
       expect(JSON.stringify(card)).toContain(`已合并 · \`${FAKE_MERGE_COMMIT.slice(0, 7)}\``);
       expect(JSON.stringify(card)).not.toContain('dream.merge');
       expect(JSON.stringify(card)).not.toContain('dream.hold');
-      expect(b.after).toEqual([
-        expect.objectContaining({ repo: 'acme/repo', prNumber: 7, head: own, mergeCommit: FAKE_MERGE_COMMIT, messageId: 'om_card1' }),
-      ]);
+      // without 合并后刷新 configured nothing runs after the merge
+      expect(merged.startRefresh).toBeUndefined();
+      expect(JSON.stringify(card)).not.toContain(REFRESH_TITLE);
+      expect(b.run.ledgers).toEqual(['~/.lark-channel/tasks/t1.md']);
 
       expect(await b.merge()).toMatchObject({ error: expect.stringContaining('已经合并过') });
       expect(await b.ghCalls('merge')).toHaveLength(1);
@@ -883,7 +949,6 @@ describe('DreamService', { timeout: TIMEOUT }, () => {
         expect.objectContaining({ result: 'failed', mode: 'card', merge_commit: null, out: expect.stringContaining('Head branch was modified') }),
       ]);
       expect(JSON.stringify((failed as { card: object }).card)).toContain('dream.merge');
-      expect(b.after).toEqual([]);
     });
 
     it('sends a fresh card when someone else pushed after the card went out, and merges only from that one', async () => {
@@ -935,6 +1000,108 @@ describe('DreamService', { timeout: TIMEOUT }, () => {
       expect(JSON.stringify(b.sent[1]!.card)).toContain('"cmd":"dream.merge","arg":"7"');
       const merged = await b.merge('om_card2');
       expect(merged).toMatchObject({ merged: true });
+    });
+
+    describe('合并后刷新', () => {
+      const FILES = [{ path: 'skills/deploy/SKILL.md' }, { path: 'notes/memory/new-rule.md' }];
+      const text = (card: object) => JSON.stringify(card);
+
+      async function mergedBatch(opts: CardBatchOptions = {}) {
+        const b = await cardBatch({ refresh: true, ...opts });
+        await b.settle();
+        await b.view({ headRefOid: await b.head(), files: FILES });
+        const merged = await b.merge();
+        if ('error' in merged) throw new Error(merged.error);
+        return { ...b, merged };
+      }
+
+      it('runs every step in order after the merge, redrawing the same card after each one', async () => {
+        const b = await mergedBatch();
+        // the merge's own card already lists the steps, waiting; nothing ran before it was shown
+        expect(text(b.merged.card)).toContain(REFRESH_TITLE);
+        expect(text(b.merged.card)).toContain('⏳ 1. 拉取知识库 · 等待');
+        expect(b.updates).toEqual([]);
+        expect(b.pulls).toEqual([]);
+
+        await b.merged.startRefresh!();
+        expect(b.updates.every((update) => update.messageId === 'om_card1')).toBe(true);
+        // running + done for each of the 5 steps, then the summary
+        expect(b.updates).toHaveLength(11);
+        expect(text(b.updates[0]!.card)).toContain('⏳ 1. 拉取知识库 · 进行中');
+        expect(text(b.updates[2]!.card)).toContain('⏳ 2. 同步技能库 · 进行中');
+        expect(text(b.updates[2]!.card)).toContain('✅ 1. 拉取知识库 · 已拉取，下一轮对话生效');
+        const last = text(b.updates.at(-1)!.card);
+        expect(last).toContain('✅ 2. 同步技能库 · 已同步 team @abc1234');
+        expect(last).toContain('✅ 3. 刷新终端插件 · 技能库、插件和部门知识库已刷新');
+        expect(last).toContain('✅ 4. 跑技能回归题 · 通过 deploy');
+        expect(last).toContain('✅ 5. 标记梦境名单台账 · 已标记 1 份台账为已提炼');
+        expect(last).toContain('刷新完成：5 步成功');
+        expect(last).not.toContain('dream.refresh');
+        expect(b.pulls).toEqual([1]);
+        expect(b.syncs).toEqual(['team']);
+        expect(b.tools).toEqual([
+          ['brain', 'refresh'],
+          ['brain', 'eval', '--skill', 'deploy'],
+          ['dream-list', 'done', '~/.lark-channel/tasks/t1.md', '--note', `梦境批次 ${b.run.id} 已合并`],
+        ]);
+        expect((await b.ghCalls('view')).map((call) => call.args)).toContainEqual(['pr', 'view', '7', '-R', 'acme/repo', '--json', 'files']);
+        expect(b.h.service.retryRefresh('om_card1', 7)).toMatchObject({ error: expect.stringContaining('没有要重试的') });
+      });
+
+      it('records a failed step without undoing the merge, offers 重试刷新, and the retry reruns from the failed step', async () => {
+        let refreshes = 0;
+        const b = await mergedBatch({
+          tools: (args) =>
+            args[0] === 'refresh' && refreshes++ === 0
+              ? { ok: false, code: 1, timedOut: false, out: 'a\nb\n拉取失败：network\n有仓库没拉下来' }
+              : { ok: true, code: 0, timedOut: false, out: 'ok' },
+        });
+        await b.merged.startRefresh!();
+        const failed = b.updates.at(-1)!.card as { header: { template: string } };
+        expect(text(failed)).toContain('❌ 3. 刷新终端插件 · brain refresh 失败（退出码 1）');
+        expect(text(failed)).toContain('⏭ 4. 跑技能回归题 · 跳过（技能库或插件没刷新成功，先不跑）');
+        expect(text(failed)).toContain('✅ 5. 标记梦境名单台账');
+        expect(text(failed)).toContain('"cmd":"dream.refresh","arg":"7"');
+        expect(text(failed)).toContain('已合并');
+        expect(failed.header.template).toBe('orange');
+        expect(await b.ghCalls('merge')).toHaveLength(1);
+
+        expect(b.h.service.retryRefresh('om_card1', 8)).toMatchObject({ error: expect.stringContaining('没有这个 PR') });
+        const retry = b.h.service.retryRefresh('om_card1', 7);
+        if ('error' in retry) throw new Error(retry.error);
+        expect(text(retry.card)).toContain('⏳ 3. 刷新终端插件 · 等待');
+        expect(text(retry.card)).toContain('✅ 1. 拉取知识库');
+        expect(text(retry.card)).not.toContain('dream.refresh');
+        // one round at a time
+        expect(b.h.service.retryRefresh('om_card1', 7)).toMatchObject({ error: expect.stringContaining('正在刷新'), running: true });
+
+        const before = b.tools.length;
+        await retry.startRefresh();
+        expect(b.pulls).toEqual([1]);
+        expect(b.syncs).toEqual(['team']);
+        expect(b.tools.slice(before).map((call) => call.slice(0, 2))).toEqual([
+          ['brain', 'refresh'],
+          ['brain', 'eval'],
+          ['dream-list', 'done'],
+        ]);
+        const done = text(b.updates.at(-1)!.card);
+        expect(done).toContain('刷新完成：5 步成功');
+        expect(done).not.toContain('dream.refresh');
+      });
+
+      it('offers 重试刷新 after a restart cut the refresh off, and the retry runs it', async () => {
+        const b = await mergedBatch();
+        // the bridge went down before the refresh started
+        const again = await b.h.restart();
+        const card = text(again.reviewCardFor('om_card1'));
+        expect(card).toContain('⏸ 1. 拉取知识库 · 没有执行');
+        expect(card).toContain('"cmd":"dream.refresh","arg":"7"');
+        const retry = again.retryRefresh('om_card1', 7);
+        if ('error' in retry) throw new Error(retry.error);
+        await retry.startRefresh();
+        expect(b.pulls).toEqual([1]);
+        expect(text(b.updates.at(-1)!.card)).toContain('刷新完成：5 步成功');
+      });
     });
   });
 });
