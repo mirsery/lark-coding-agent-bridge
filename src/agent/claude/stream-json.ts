@@ -17,6 +17,9 @@ interface ClaudeRawEvent {
   subtype?: string;
   /** On a synthetic assistant message: why the API call failed. */
   error?: string;
+  /** Finer reason on the same message, e.g. `connection_failed`. */
+  api_error?: string;
+  is_api_error_message?: boolean;
   rate_limit_info?: {
     status?: string;
     resetsAt?: number;
@@ -128,6 +131,16 @@ export function* translateEvent(raw: unknown): Generator<AgentEvent> {
   if (evt.type === 'assistant' && evt.error === 'authentication_failed') {
     const message = assistantText(evt) || 'Failed to authenticate';
     yield { type: 'error', message, terminationReason: 'failed', cause: 'auth' };
+    return;
+  }
+
+  // The API could not be reached ("API Error: Connection dropped (ECONNRESET)"):
+  // flagged `error: "server_error"`, `api_error: "connection_failed"`, then an
+  // `is_error` result and exit code 1 (tests/fixtures/claude-network-error-stream.jsonl).
+  // Not an answer: the turn failed for a reason the bridge can wait out.
+  if (evt.type === 'assistant' && evt.is_api_error_message === true && evt.api_error === 'connection_failed') {
+    const message = assistantText(evt) || 'API Error: connection failed';
+    yield { type: 'error', message, terminationReason: 'failed', cause: 'network' };
     return;
   }
 

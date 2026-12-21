@@ -44,6 +44,8 @@ export interface RunState {
   footer: FooterStatus;
   terminal: Terminal;
   errorMsg?: string;
+  /** Why the run failed, when the agent said (`network`: the API was unreachable). */
+  errorCause?: 'auth' | 'network';
   /** Set when terminal === 'idle_timeout' — how long claude was idle before
    * the watchdog gave up (so the message can say "N 分钟无响应"). */
   idleTimeoutMinutes?: number;
@@ -216,6 +218,7 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
         ...(limit ? { limit } : {}),
         terminal,
         errorMsg: terminal === 'error' ? evt.message : state.errorMsg,
+        ...(terminal === 'error' && evt.cause ? { errorCause: evt.cause } : {}),
         footer: null,
       };
     }

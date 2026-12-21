@@ -82,8 +82,10 @@ export type AgentEvent =
       /**
        * `auth`: the agent's login was rejected (token revoked or expired). The
        * account is unusable, not the task: another account may still run it.
+       * `network`: the API could not be reached (connection dropped / refused).
+       * Nothing is wrong with the task; it can go on once the network is back.
        */
-      cause?: 'auth';
+      cause?: 'auth' | 'network';
     }
   /**
    * How many background tasks (backgrounded shell commands, background

@@ -34,3 +34,26 @@ export function isKilledExit(message: string | undefined): boolean {
 export const MAX_INTERRUPT_RESUMES = 3;
 /** Pause before resuming an interrupted task, so a crash loop can't spin. */
 export const INTERRUPT_RESUME_DELAY_MS = 30_000;
+
+/**
+ * The run failed because the model's API could not be reached — the
+ * connection dropped or was refused, or the CLI could not even start its
+ * session. The task itself is fine; it can go on once the network is back.
+ * `cause` is what the adapter reported (Claude: `api_error: "connection_failed"`);
+ * the message is checked too, for agents and failures that only say it in words.
+ */
+export function isNetworkFailure(cause: string | undefined, message: string | undefined): boolean {
+  if (cause === 'network') return true;
+  if (cause || !message) return false;
+  return NETWORK_FAILURE_RE.test(message);
+}
+
+const NETWORK_FAILURE_RE =
+  /\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|EPIPE)\b|socket hang up|Connection (?:dropped|refused|error)|couldn't reach Anthropic|fetch failed/i;
+
+/** Network-failure resumes in a row (each one a run that failed again) before giving up. */
+export const MAX_NETWORK_RESUMES = 3;
+/** How often to check whether the network is back. */
+export const NETWORK_PROBE_INTERVAL_MS = 60_000;
+/** Stop waiting for the network after this long. */
+export const NETWORK_GIVE_UP_MS = 6 * 60 * 60_000;

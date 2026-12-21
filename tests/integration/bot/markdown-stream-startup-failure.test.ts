@@ -1123,6 +1123,85 @@ describe('markdown stream startup failures', () => {
     expect(h.agent.runs[1]?.opts.prompt).toContain('进程被终止');
   });
 
+  it('notes where a task stopped on a dropped connection and resumes it once the network is back', async () => {
+    const streams: Array<{ cards: unknown[] }> = [];
+    const dropped: AgentEvent[] = [
+      { type: 'text', delta: '先查配置。' },
+      { type: 'error', message: 'API Error: Connection dropped (ECONNRESET).', terminationReason: 'failed', cause: 'network' },
+    ];
+    let reachable = false;
+    const h = await createHarness({
+      agentKind: 'claude',
+      messageReply: 'card',
+      events: [dropped, [{ type: 'text', delta: 'RESUMED_SENTINEL' }, { type: 'done', terminationReason: 'normal' }]],
+      stream: async (_chatId, input) => {
+        const record = { cards: [] as unknown[] };
+        streams.push(record);
+        await sdkLikeCardStream(async (card) => {
+          record.cards.push(card);
+        })(_chatId, input);
+      },
+    });
+    const probes: string[] = [];
+    await startTestBridge({
+      ...h,
+      apiReachable: async (provider) => {
+        probes.push(provider);
+        return reachable;
+      },
+    });
+
+    // Not only the owner's tasks: nobody is set as owner here.
+    await h.channel.handlers.message?.(message('om_net_task', '把汤欢加进管理员'));
+    await waitFor(() => h.controls.autoResumer?.get('oc_dm') !== undefined);
+    const resume = h.controls.autoResumer!.get('oc_dm')!;
+    expect(resume).toMatchObject({ kind: 'network', originMessageId: 'om_net_task', attempt: 1 });
+    await waitFor(() => JSON.stringify(h.channel.sent).includes('断点已记下'));
+
+    // Still down: pushed back, no new run.
+    await h.controls.autoResumer!.tick(resume.resumeAt);
+    expect(probes).toEqual(['anthropic']);
+    await waitFor(() => (h.controls.autoResumer?.get('oc_dm')?.resumeAt ?? 0) > resume.resumeAt);
+    expect(h.agent.runs).toHaveLength(1);
+
+    // Back: the task goes on in a new card, told why it stopped.
+    reachable = true;
+    const later = h.controls.autoResumer!.get('oc_dm')!;
+    await h.controls.autoResumer!.tick(later.resumeAt);
+    await waitFor(() => JSON.stringify(streams[1]?.cards ?? []).includes('RESUMED_SENTINEL'));
+    expect(h.agent.runs[1]?.opts.prompt).toContain('网络断开');
+    await waitFor(() => h.controls.autoResumer?.get('oc_dm') === undefined);
+  });
+
+  it('treats a CLI that could not reach the API before its session as a network stop too', async () => {
+    const h = await createHarness({
+      agentKind: 'claude',
+      messageReply: 'card',
+      stream: sdkLikeCardStream(async () => {}),
+      events: [[
+        { type: 'error', message: "claude exited with code 1: Claude Code couldn't reach Anthropic to load your organization's settings (could not connect).", terminationReason: 'failed' },
+      ]],
+    });
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_net_start', '帮我看下配置'));
+    await waitFor(() => h.controls.autoResumer?.get('oc_dm') !== undefined);
+    expect(h.controls.autoResumer!.get('oc_dm')).toMatchObject({ kind: 'network' });
+  });
+
+  it('does not resume a plain failure', async () => {
+    const h = await createHarness({
+      agentKind: 'claude',
+      messageReply: 'card',
+      stream: sdkLikeCardStream(async () => {}),
+      events: [[{ type: 'error', message: 'claude exited with code 1: bad config', terminationReason: 'failed' }]],
+    });
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_plain_fail', '帮我看下配置'));
+    await waitFor(() => JSON.stringify(h.channel.sent).includes('bad config') || h.agent.runs.length > 0);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(h.controls.autoResumer?.get('oc_dm')).toBeUndefined();
+  });
+
   // scope-ledgers.ts: a later run of the same task does not repeat the ledger line.
   it('resumes from the ledger an earlier run of the scope announced', async () => {
     const ledger = join(await mkdtemp(join(tmpdir(), 'ledger-')), 'big-task.md');
@@ -1679,6 +1758,7 @@ async function startTestBridge(h: {
   sessions: SessionStore;
   workspaces: WorkspaceStore;
   controls: ReturnType<typeof createControls>;
+  apiReachable?: (provider: string) => Promise<boolean>;
 }, appPaths?: Parameters<typeof startChannel>[0]['appPaths']): Promise<void> {
   const bridge = await startChannel({
     cfg: h.profileConfig,
@@ -1687,6 +1767,8 @@ async function startTestBridge(h: {
     workspaces: h.workspaces,
     controls: h.controls,
     ...(appPaths ? { appPaths } : {}),
+    // Never probe the real network from a test.
+    apiReachable: h.apiReachable ?? (async () => true),
   });
   cleanups.push(() => bridge.disconnect());
 }

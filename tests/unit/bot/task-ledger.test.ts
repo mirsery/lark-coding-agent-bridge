@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { interruptedNoticeText } from '../../../src/bot/interrupted-notice.js';
-import { findLedger, isKilledExit } from '../../../src/bot/task-ledger.js';
+import { findLedger, isKilledExit, isNetworkFailure } from '../../../src/bot/task-ledger.js';
 import type { RunRecord } from '../../../src/runtime/run-registry.js';
 
 describe('task ledger', () => {
@@ -28,6 +28,17 @@ describe('task ledger', () => {
     expect(isKilledExit('killed by SIGTERM')).toBe(true);
     expect(isKilledExit('claude exited with code 1: bad config')).toBe(false);
     expect(isKilledExit(undefined)).toBe(false);
+  });
+
+  it('tells an unreachable API apart from other failures', () => {
+    expect(isNetworkFailure('network', 'anything')).toBe(true);
+    expect(isNetworkFailure(undefined, 'API Error: Connection dropped (ECONNRESET).')).toBe(true);
+    expect(isNetworkFailure(undefined, "claude exited with code 1: Claude Code couldn't reach Anthropic to load your organization's settings")).toBe(true);
+    expect(isNetworkFailure(undefined, 'request to https://x failed: fetch failed')).toBe(true);
+    expect(isNetworkFailure(undefined, 'claude exited with code 1: bad config')).toBe(false);
+    // A login failure is its own case, whatever its text says.
+    expect(isNetworkFailure('auth', 'Connection error')).toBe(false);
+    expect(isNetworkFailure(undefined, undefined)).toBe(false);
   });
 
   it('says in the restart notice that the task resumes on its own', () => {

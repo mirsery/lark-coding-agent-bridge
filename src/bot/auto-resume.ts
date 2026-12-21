@@ -54,6 +54,15 @@ export const INTERRUPT_REASONS: Record<InterruptReason, string> = {
 
 /** What the resumed run is told. */
 export function resumePromptFor(resume: PendingResume): string {
+  if (resume.kind === 'network') {
+    const ledger = resume.ledger
+      ? `请先读任务台账 ${resume.ledger}，再用 git log 核对实际进度，从台账的「下一步」继续；`
+      : '请先看本会话里上一轮做到了哪一步，';
+    return (
+      '[自动续跑] 上一轮任务因网络断开（连不上模型服务）中断，现在网络已恢复。' +
+      `${ledger}从中断的地方继续完成原任务，已经完成的步骤不要重做；如果原任务其实已经完成，简短说明即可。`
+    );
+  }
   if (resume.kind === 'interrupted' && resume.ledger) {
     return (
       `[自动续跑] 上一轮任务意外中断（${INTERRUPT_REASONS[resume.reason ?? 'killed']}）。` +
@@ -88,9 +97,11 @@ export interface PendingResume {
   /**
    * `quota` (default): the plan's quota ran out. `interrupted`: the run was
    * killed or the bridge went down; it resumes from its task ledger.
+   * `network`: the model's API could not be reached; it resumes once a probe
+   * gets through again (checked when due, pushed back while still down).
    */
-  kind?: 'quota' | 'interrupted';
-  /** The task ledger to resume from (`interrupted` only). */
+  kind?: 'quota' | 'interrupted' | 'network';
+  /** The task ledger to resume from (`interrupted`; `network` when the run had one). */
   ledger?: string;
   /** What interrupted it, for the resume prompt. */
   reason?: InterruptReason;

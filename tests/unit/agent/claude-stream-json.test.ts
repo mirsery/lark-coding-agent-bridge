@@ -17,6 +17,11 @@ const AUTH_FAILED_LINES = readFileSync(join(__dirname, '..', '..', 'fixtures', '
   .trim()
   .split('\n');
 const AUTH_FAILED_TEXT = 'Failed to authenticate: OAuth token revoked. Please log in again or contact your administrator.';
+// Real stream with the API unreachable (ANTHROPIC_BASE_URL pointed at a closed port).
+const NETWORK_LINES = readFileSync(join(__dirname, '..', '..', 'fixtures', 'claude-network-error-stream.jsonl'), 'utf8')
+  .trim()
+  .split('\n');
+const NETWORK_TEXT = 'API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)';
 
 describe('Claude stream-json translator', () => {
   it('translates system init metadata', () => {
@@ -150,6 +155,17 @@ describe('Claude stream-json translator', () => {
     ]);
     // The retries before it are the CLI's own business.
     expect([...translateEvent(JSON.parse(AUTH_FAILED_LINES[1]!))]).toEqual([]);
+  });
+
+  it('turns a dropped connection into a failed turn marked network rather than an answer', () => {
+    const assistant = JSON.parse(NETWORK_LINES.find((line) => line.includes('"assistant"'))!);
+    expect([...translateEvent(assistant)]).toEqual([
+      { type: 'error', message: NETWORK_TEXT, terminationReason: 'failed', cause: 'network' },
+    ]);
+    // The same message without the CLI's flags is an ordinary answer.
+    expect([...translateEvent({ type: 'assistant', message: assistant.message })]).toEqual([
+      { type: 'text', delta: NETWORK_TEXT },
+    ]);
   });
 
   it('ignores unknown, empty, and incomplete raw events', () => {
@@ -291,6 +307,16 @@ describe('Claude stream-json reader behavior', () => {
     const events = (await collect(run.events)).filter((e) => e.type !== 'system' && e.type !== 'usage');
 
     expect(events).toEqual([{ type: 'error', message: AUTH_FAILED_TEXT, terminationReason: 'failed', cause: 'auth' }]);
+  });
+
+  it('ends a dropped connection with its error: no done after it, no bare exit code', async () => {
+    const binary = await createFakeBinary(NETWORK_LINES, 1, '');
+    cleanup = binary.cleanup;
+
+    const run = new ClaudeAdapter({ binary: binary.path }).run({ runId: 'run-net', prompt: 'hi', cwd: tmpdir() });
+    const events = (await collect(run.events)).filter((e) => e.type !== 'system' && e.type !== 'usage');
+
+    expect(events).toEqual([{ type: 'error', message: NETWORK_TEXT, terminationReason: 'failed', cause: 'network' }]);
   });
 
   it('still reports done when a no-turn result is the only result before exit', async () => {
