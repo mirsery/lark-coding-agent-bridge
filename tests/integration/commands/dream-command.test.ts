@@ -88,6 +88,15 @@ async function createHarness(opts: { autoOn?: boolean } = {}) {
         ? { item: {}, card: { schema: '2.0', decided: hash }, note: '已提交到 https://github.com/acme/k/pull/7' }
         : { error: '没有找到标记' },
     ),
+    resendHeldCard: vi.fn(async () => false),
+    mergeReviewCard: vi.fn(async (req: { prNumber: number; send: (card: object) => Promise<unknown> }) => {
+      if (req.prNumber === 8) {
+        await req.send({ schema: '2.0', fresh: true });
+        return { error: 'PR 在卡片发出后有了新提交，已重新发卡', card: { schema: '2.0', superseded: true }, resent: true };
+      }
+      return { merged: true, card: { schema: '2.0', merged: req.prNumber }, prUrl: 'https://github.com/acme/k/pull/7', mergeCommit: 'c0ffee0123' };
+    }),
+    holdReviewCard: vi.fn((_messageId: string, prNumber: number) => ({ card: { schema: '2.0', held: prNumber } })),
   };
   const updateCard = vi.fn(async (_messageId: string, _card: object) => {});
   (channel as unknown as { updateCard: typeof updateCard }).updateCard = updateCard;
@@ -242,5 +251,50 @@ describe('/dream', () => {
     await h.run('/dream review a1b2c3 burn', { senderId: 'ou-owner' });
     expect(h.dream.decideReview).toHaveBeenCalledTimes(2);
     expect(texts(h.channel)).toContain('用法');
+  });
+
+  it('merges only on the owner\'s click on the card, never from typed text', async () => {
+    const h = await createHarness();
+    await h.run('/dream merge 7', { senderId: 'ou-owner' });
+    expect(texts(h.channel)).toContain('合并只能在确认卡片上点');
+    await h.run('/dream hold 7', { senderId: 'ou-owner' });
+    expect(texts(h.channel)).toContain('只能在确认卡片上点');
+    await h.run('/dream merge 7', { senderId: 'ou-admin', fromCardAction: true, messageId: 'om_card' });
+    expect(texts(h.channel)).toContain('只有 bot 主人能合并');
+    await h.run('/dream merge 7', { senderId: 'ou-owner', fromCardAction: true, messageId: 'om_card', chatType: 'group' });
+    await h.run('/dream merge 7; rm -rf', { senderId: 'ou-owner', fromCardAction: true, messageId: 'om_card' });
+    expect(texts(h.channel)).toContain('按钮不完整');
+    expect(h.dream.mergeReviewCard).not.toHaveBeenCalled();
+    expect(h.dream.holdReviewCard).not.toHaveBeenCalled();
+    expect(h.updateCard).not.toHaveBeenCalled();
+  });
+
+  it('redraws the card the 合并 / 先不合 click came from', async () => {
+    const h = await createHarness();
+    await h.run('/dream merge 7', { senderId: 'ou-owner', fromCardAction: true, messageId: 'om_card' });
+    expect(h.dream.mergeReviewCard).toHaveBeenCalledWith(
+      expect.objectContaining({ messageId: 'om_card', prNumber: 7, actor: { id: 'ou-owner', name: 'User' }, chatId: 'chat-1' }),
+    );
+    expect(h.updateCard).toHaveBeenLastCalledWith('om_card', { schema: '2.0', merged: 7 });
+
+    // the PR moved on: the old card shows why, a fresh one goes to the same chat
+    const before = h.channel.sent.length;
+    await h.run('/dream merge 8', { senderId: 'ou-owner', fromCardAction: true, messageId: 'om_card' });
+    expect(h.updateCard).toHaveBeenLastCalledWith('om_card', { schema: '2.0', superseded: true });
+    expect(h.channel.sent.slice(before).map((item) => item.content)).toContainEqual({ card: { schema: '2.0', fresh: true } });
+    expect(texts(h.channel)).toContain('已重新发卡');
+
+    await h.run('/dream hold 7', { senderId: 'ou-owner', fromCardAction: true, messageId: 'om_card' });
+    expect(h.dream.holdReviewCard).toHaveBeenCalledWith('om_card', 7);
+    expect(h.updateCard).toHaveBeenLastCalledWith('om_card', { schema: '2.0', held: 7 });
+  });
+
+  it('sends a held card again when /dream review finds nothing pending', async () => {
+    const h = await createHarness();
+    h.dream.sendReviewCard.mockImplementationOnce(async () => 0);
+    h.dream.resendHeldCard.mockImplementationOnce(async () => true);
+    await h.run('/dream review', { senderId: 'ou-owner' });
+    expect(h.dream.resendHeldCard).toHaveBeenCalledTimes(1);
+    expect(texts(h.channel)).not.toContain('没有待确认的标记');
   });
 });

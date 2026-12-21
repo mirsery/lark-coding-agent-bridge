@@ -140,4 +140,37 @@ describe('DreamStateStore', () => {
     expect(broken.reviews()).toEqual([]);
     expect(broken.reviewCard('1')).toBeUndefined();
   });
+
+  it('keeps a card\'s merge step across a reload and drops merge fields that do not read right', async () => {
+    const path = await file();
+    const store = new DreamStateStore(path);
+    await store.load();
+    const pr = { url: 'https://github.com/acme/k/pull/7', number: 7, repo: 'acme/k', branch: 'dream/b1' };
+    store.addReviewCard({ messageId: 'om_1', hashes: ['a1b2c3'], sentAt: 9, pr, headAtSend: 'a'.repeat(40) });
+    store.updateReviewCard('om_1', { ownCommits: ['b'.repeat(40)] });
+    store.updateReviewCard('om_1', { merge: 'merged', mergeCommit: 'c'.repeat(40), mergedBy: 'ou_owner', mergedAt: 10 });
+    // a patch field set to undefined is removed
+    store.updateReviewCard('om_1', { mergedAt: undefined });
+    expect(store.updateReviewCard('om_missing', { merge: 'held' })).toBeUndefined();
+    await store.flush();
+
+    const again = new DreamStateStore(path);
+    await again.load();
+    const card = again.reviewCard('om_1')!;
+    expect(card).toMatchObject({ pr, headAtSend: 'a'.repeat(40), ownCommits: ['b'.repeat(40)], merge: 'merged', mergeCommit: 'c'.repeat(40) });
+    expect(card).not.toHaveProperty('mergedAt');
+    expect(again.reviewCards().map((item) => item.messageId)).toEqual(['om_1']);
+
+    await writeFile(
+      path,
+      JSON.stringify({
+        reviewCards: [
+          { messageId: 'om_2', hashes: [], sentAt: 1, pr: { url: 'x', number: -1, repo: 'r' }, headAtSend: 'a'.repeat(40), ownCommits: ['zz'], merge: 'weird' },
+        ],
+      }),
+    );
+    const broken = new DreamStateStore(path);
+    await broken.load();
+    expect(broken.reviewCard('om_2')).toEqual({ messageId: 'om_2', hashes: [], sentAt: 1 });
+  });
 });

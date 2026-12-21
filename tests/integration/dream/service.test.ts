@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -8,13 +8,14 @@ import type { TranscriptExchange } from '../../../src/agent/session-transcript.j
 import { createDefaultProfileConfig, type ProfileConfig } from '../../../src/config/profile-schema.js';
 import type { AppConfig } from '../../../src/config/schema.js';
 import { acquireDreamLocks } from '../../../src/dream/lock.js';
-import { DreamService } from '../../../src/dream/service.js';
+import { HELD_LINE, SUPERSEDED_LINE } from '../../../src/dream/review-card.js';
+import { DreamService, type DreamMergeInfo } from '../../../src/dream/service.js';
 import { git } from '../../../src/git/exec.js';
 import { KnowledgeStore } from '../../../src/knowledge/store.js';
 import { bindKnowledgeRemote } from '../../../src/knowledge/sync.js';
 import type { RunExecution, SubmitRunInput } from '../../../src/runtime/run-executor.js';
 import { SessionCatalog } from '../../../src/session/catalog.js';
-import { installFakeGh } from './fake-gh.js';
+import { FAKE_MERGE_COMMIT, installFakeGh } from './fake-gh.js';
 
 const TIMEOUT = 60_000;
 const HOUR = 3_600_000;
@@ -87,6 +88,7 @@ interface HarnessOptions {
   /** Extra `dreamTuning` fields. */
   tuning?: Record<string, unknown>;
   notifyOwner?: (card: object) => Promise<{ messageId?: string } | void>;
+  afterMerge?: (info: DreamMergeInfo) => Promise<void>;
 }
 
 async function harness(opts: HarnessOptions = {}) {
@@ -167,6 +169,8 @@ async function harness(opts: HarnessOptions = {}) {
     isScopeBusy: () => false,
     ...(opts.memoryScopeOf ? { memoryScopeOf: opts.memoryScopeOf } : {}),
     ...(opts.notifyOwner ? { notifyOwner: opts.notifyOwner } : {}),
+    ...(opts.afterMerge ? { afterMerge: opts.afterMerge } : {}),
+    mergeLogFile: join(root, 'pr-merge', 'merged.jsonl'),
     readTranscript: async (record) => {
       const exchanges = transcripts.get(record.handle);
       return exchanges ? { exchanges, lastActivityAt: NOW - HOUR } : undefined;
@@ -724,5 +728,213 @@ describe('DreamService', { timeout: TIMEOUT }, () => {
     const created = (await gh.calls()).filter((call) => call.args?.[0] === 'pr' && call.args[1] === 'create').at(-1);
     expect(created?.args).toContain('梦境整理：确认卡片上的处理');
     expect(h.service.pendingReviews()).toEqual([]);
+    // the card's decisions now go into the review-decisions PR: that is what its 「合并」 merges
+    expect(JSON.stringify(rewritten.card)).toContain('"cmd":"dream.merge","arg":"12"');
+  });
+
+  describe('merging from the confirmation card', () => {
+    const PR_URL = 'https://github.com/acme/repo/pull/7';
+
+    async function cardBatch() {
+      const sent: Array<{ card: object; messageId: string }> = [];
+      const send = async (card: object) => {
+        const messageId = `om_card${sent.length + 1}`;
+        sent.push({ card, messageId });
+        return { messageId };
+      };
+      const after: DreamMergeInfo[] = [];
+      const h = await harness({
+        tuning: { layout: 'brain' },
+        notifyOwner: send,
+        afterMerge: async (info) => {
+          after.push(info);
+        },
+        answer: () =>
+          JSON.stringify({
+            memory: [{ action: 'stale', ids: [h.memoryIds.a], reason: '已经不这么做', sources: ['S1#2'] }],
+            skills: [],
+          }),
+      });
+      await git(h.store.dir, ['add', 'chats']);
+      await git(h.store.dir, ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'memory']);
+      expect((await git(h.store.dir, ['push', '-q', 'origin', 'HEAD:main'])).ok).toBe(true);
+      talk(h, 's-merge');
+      const started = await h.service.start({ id: 'ou-admin' });
+      if ('error' in started) throw new Error(started.error);
+      await h.service.idle();
+      const run = h.service.runs()[0]!;
+      const branch = `dream/${run.id}`;
+      const head = async () => (await git(h.knowledgeRemote, ['rev-parse', branch])).stdout.trim();
+      /** What `gh pr view` reports from now on. */
+      const view = async (patch: Record<string, unknown> = {}) => {
+        process.env.FAKE_GH_PR_VIEW = JSON.stringify({
+          state: 'OPEN',
+          isDraft: true,
+          headRefOid: await head(),
+          mergeable: 'MERGEABLE',
+          mergeStateStatus: 'CLEAN',
+          statusCheckRollup: [],
+          title: '梦境整理 1 条',
+          url: PR_URL,
+          baseRefName: 'main',
+          ...patch,
+        });
+      };
+      const merge = (messageId = 'om_card1') =>
+        h.service.mergeReviewCard({ messageId, prNumber: 7, actor: { id: 'ou-owner' }, chatId: 'oc_owner_dm', send });
+      const ghCalls = async (sub: string) => (await gh.calls()).filter((call) => call.args?.[0] === 'pr' && call.args[1] === sub);
+      const settle = async () => {
+        const [item] = h.service.pendingReviews();
+        const decided = await h.service.decideReview(item!.hash, 'drop', { id: 'ou-owner' }, 'om_card1');
+        if ('error' in decided) throw new Error(decided.error);
+        return decided;
+      };
+      const records = async () =>
+        (await readFile(join(root, 'pr-merge', 'merged.jsonl'), 'utf8').catch(() => ''))
+          .split('\n')
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+      return { h, run, branch, head, view, merge, sent, send, after, ghCalls, settle, records };
+    }
+
+    it('merges once every mark is settled: draft → ready → squash at the head the card vouches for, recorded as a card merge', async () => {
+      const b = await cardBatch();
+      expect(b.sent).toHaveLength(1);
+      const first = JSON.stringify(b.sent[0]!.card);
+      expect(first).toContain('"cmd":"dream.merge","arg":"7"');
+      expect(first).toContain('"disabled":true');
+      expect(first).toContain('先处理完上面的标记');
+
+      await b.view();
+      expect(await b.merge()).toMatchObject({ error: expect.stringContaining('先处理完上面的标记') });
+      expect(await b.ghCalls('merge')).toHaveLength(0);
+
+      // the decision is a commit the bridge pushes from the card: its own, so the new head is vouched for
+      const decided = await b.settle();
+      expect(JSON.stringify(decided.card)).not.toContain('"disabled":true');
+      const own = await b.head();
+      await b.view({ headRefOid: own });
+      const merged = await b.merge();
+      if ('error' in merged) throw new Error(merged.error);
+      expect(merged).toMatchObject({ merged: true, prUrl: PR_URL, mergeCommit: FAKE_MERGE_COMMIT });
+
+      expect((await b.ghCalls('ready')).map((call) => call.args)).toEqual([['pr', 'ready', '7', '-R', 'acme/repo']]);
+      expect((await b.ghCalls('merge')).map((call) => call.args)).toEqual([
+        ['pr', 'merge', '7', '-R', 'acme/repo', '--squash', '--match-head-commit', own],
+      ]);
+      const [record] = await b.records();
+      expect(record).toMatchObject({
+        repo: 'acme/repo',
+        pr: 7,
+        title: '梦境整理 1 条',
+        url: PR_URL,
+        base: 'main',
+        head: own,
+        method: 'squash',
+        mode: 'card',
+        approver: 'ou-owner',
+        chat_id: 'oc_owner_dm',
+        approval: 'om_card1',
+        result: 'merged',
+        merge_commit: FAKE_MERGE_COMMIT,
+      });
+      expect(String(record!.at)).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$/);
+
+      const card = merged.card as { header: { template: string } };
+      expect(card.header.template).toBe('green');
+      expect(JSON.stringify(card)).toContain(`已合并 · \`${FAKE_MERGE_COMMIT.slice(0, 7)}\``);
+      expect(JSON.stringify(card)).not.toContain('dream.merge');
+      expect(JSON.stringify(card)).not.toContain('dream.hold');
+      expect(b.after).toEqual([
+        expect.objectContaining({ repo: 'acme/repo', prNumber: 7, head: own, mergeCommit: FAKE_MERGE_COMMIT, messageId: 'om_card1' }),
+      ]);
+
+      expect(await b.merge()).toMatchObject({ error: expect.stringContaining('已经合并过') });
+      expect(await b.ghCalls('merge')).toHaveLength(1);
+    });
+
+    it('merges nothing when the PR is not open, conflicts, has failing or unfinished checks, or gh refuses', async () => {
+      const b = await cardBatch();
+      await b.settle();
+      const refusals: Array<[Record<string, unknown>, string]> = [
+        [{ state: 'CLOSED' }, '已关闭'],
+        [{ mergeable: 'CONFLICTING' }, '有冲突'],
+        [{ statusCheckRollup: [{ name: 'ci', status: 'COMPLETED', conclusion: 'FAILURE' }] }, '没通过（ci）'],
+        [{ statusCheckRollup: [{ name: 'ci', status: 'IN_PROGRESS', conclusion: '' }] }, '没跑完'],
+      ];
+      for (const [patch, reason] of refusals) {
+        await b.view(patch);
+        const result = await b.merge();
+        expect(result).toMatchObject({ error: expect.stringContaining(reason) });
+        if (!('error' in result)) throw new Error('merged');
+        expect(JSON.stringify(result.card)).toContain(reason);
+        expect(JSON.stringify(result.card)).toContain('dream.merge');
+      }
+      expect(await b.ghCalls('ready')).toHaveLength(0);
+      expect(await b.ghCalls('merge')).toHaveLength(0);
+      expect(await b.records()).toEqual([]);
+
+      // gh itself refuses: recorded as failed, the card stays mergeable
+      await b.view({ isDraft: false });
+      process.env.FAKE_GH_MERGE_FAIL = '1';
+      const failed = await b.merge();
+      expect(failed).toMatchObject({ error: expect.stringContaining('合并失败') });
+      expect(await b.records()).toEqual([
+        expect.objectContaining({ result: 'failed', mode: 'card', merge_commit: null, out: expect.stringContaining('Head branch was modified') }),
+      ]);
+      expect(JSON.stringify((failed as { card: object }).card)).toContain('dream.merge');
+      expect(b.after).toEqual([]);
+    });
+
+    it('sends a fresh card when someone else pushed after the card went out, and merges only from that one', async () => {
+      const b = await cardBatch();
+      await b.settle();
+      // a reviewer pushes onto the PR branch
+      const clone = join(root, 'reviewer');
+      await git(root, ['clone', '-q', '--branch', b.branch, b.h.knowledgeRemote, clone]);
+      await writeFile(join(clone, 'extra.md'), 'x\n');
+      await git(clone, ['add', '-A']);
+      await git(clone, ['-c', 'user.name=r', '-c', 'user.email=r@example.com', 'commit', '-q', '-m', 'extra']);
+      expect((await git(clone, ['push', '-q', 'origin', `HEAD:${b.branch}`])).ok).toBe(true);
+      const foreign = await b.head();
+      await b.view({ headRefOid: foreign });
+
+      const result = await b.merge();
+      expect(result).toMatchObject({ error: SUPERSEDED_LINE, resent: true });
+      expect(await b.ghCalls('merge')).toHaveLength(0);
+      expect(JSON.stringify((result as { card: object }).card)).toContain(SUPERSEDED_LINE);
+      expect(JSON.stringify((result as { card: object }).card)).not.toContain('dream.merge');
+      expect(b.sent).toHaveLength(2);
+      const fresh = JSON.stringify(b.sent[1]!.card);
+      expect(fresh).toContain('"cmd":"dream.merge","arg":"7"');
+      expect(fresh).not.toContain('"disabled":true');
+      expect(await b.merge('om_card1')).toMatchObject({ error: expect.stringContaining('新卡片') });
+
+      // the fresh card vouches for the new head
+      const merged = await b.merge('om_card2');
+      if ('error' in merged) throw new Error(merged.error);
+      expect((await b.ghCalls('merge')).map((call) => call.args?.at(-1))).toEqual([foreign]);
+    });
+
+    it('先不合 takes the merge buttons away; /dream review sends the held card again', async () => {
+      const b = await cardBatch();
+      await b.settle();
+      const held = b.h.service.holdReviewCard('om_card1', 7);
+      if ('error' in held) throw new Error(held.error);
+      const text = JSON.stringify(held.card);
+      expect(text).toContain(HELD_LINE);
+      expect(text).not.toContain('dream.merge');
+      expect(text).not.toContain('dream.hold');
+      await b.view();
+      expect(await b.merge()).toMatchObject({ error: expect.stringContaining('先不合') });
+      expect(await b.ghCalls('merge')).toHaveLength(0);
+
+      expect(await b.h.service.sendReviewCard(b.send)).toBe(0);
+      expect(await b.h.service.resendHeldCard(b.send)).toBe(true);
+      expect(b.sent).toHaveLength(2);
+      expect(JSON.stringify(b.sent[1]!.card)).toContain('"cmd":"dream.merge","arg":"7"');
+      const merged = await b.merge('om_card2');
+      expect(merged).toMatchObject({ merged: true });
+    });
   });
 });

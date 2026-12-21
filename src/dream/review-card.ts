@@ -1,5 +1,5 @@
 import { REVIEW_ACTION_LABEL, reviewActions } from './review-actions';
-import type { DreamReviewAction, DreamReviewItem, DreamReviewKind, DreamReviewStatus } from './state';
+import type { DreamCardMergeState, DreamReviewAction, DreamReviewItem, DreamReviewKind, DreamReviewStatus } from './state';
 
 /**
  * The confirmation card of 梦境整理: one row per review mark, with the
@@ -7,7 +7,15 @@ import type { DreamReviewAction, DreamReviewItem, DreamReviewKind, DreamReviewSt
  * which items go on it and who gets it. Every click runs `/dream review
  * <hash> <action>` (the dispatcher turns `cmd: 'dream.review'` + `arg` into
  * that), and the card is redrawn with the outcome.
+ *
+ * At the bottom, for the PR the card's decisions go into: 「合并」 (disabled
+ * while a row is still pending) and 「先不合」, which arrive as
+ * `/dream merge <PR number>` / `/dream hold <PR number>` from the card only.
  */
+
+export const MERGE_PENDING_HINT = '先处理完上面的标记';
+export const HELD_LINE = '先不合（可以用 /dream review 重新发卡）';
+export const SUPERSEDED_LINE = 'PR 在卡片发出后有了新提交，已重新发卡';
 
 export const REVIEW_CARD_MAX_ROWS = 10;
 const MAX_TEXT = 160;
@@ -22,16 +30,31 @@ const STATUS_LINE: Record<Exclude<DreamReviewStatus, 'pending'>, string> = {
   rewritten: '✅ 已按新说法改',
 };
 
+/** The merge step at the bottom of the card. */
+export interface ReviewCardMerge {
+  prNumber: number;
+  state?: DreamCardMergeState;
+  mergeCommit?: string;
+  /** Why the last 「合并」 click did not merge; shown once, above the buttons. */
+  error?: string;
+}
+
 export interface ReviewCardInput {
   batchId?: string;
   prUrl?: string;
   summary?: string;
   items: readonly DreamReviewItem[];
+  merge?: ReviewCardMerge;
 }
 
 export function buildReviewCard(input: ReviewCardInput): object {
   const pending = input.items.filter((item) => item.status === 'pending').length;
-  const title = input.items.length === 0 || pending === 0 ? '梦境整理：已全部处理' : `梦境整理：${pending} 条待确认`;
+  const merged = input.merge?.state === 'merged';
+  const title = merged
+    ? '梦境整理：已合并'
+    : input.items.length === 0 || pending === 0
+      ? '梦境整理：已全部处理'
+      : `梦境整理：${pending} 条待确认`;
   const elements: object[] = [];
   if (input.summary) elements.push(markdown(escapeMd(input.summary)));
   if (input.prUrl) {
@@ -55,10 +78,11 @@ export function buildReviewCard(input: ReviewCardInput): object {
   elements.push(
     markdown('每个按钮都会往对应的 PR 分支提交一次改动，合并 PR 后才生效。「保留」只是去掉这条标记。', 'notation'),
   );
+  if (input.merge) elements.push({ tag: 'hr' }, ...mergeSection(input.merge, pending));
   return {
     schema: '2.0',
     config: { update_multi: true, summary: { content: title } },
-    header: { title: plain(title), template: pending > 0 ? 'blue' : 'green' },
+    header: { title: plain(title), template: headerTemplate(input.merge, pending) },
     body: { direction: 'vertical', padding: '12px 12px 16px 12px', vertical_spacing: '8px', elements },
   };
 }
@@ -88,6 +112,53 @@ function reviewRow(item: DreamReviewItem, ordinal: number): object[] {
       width: 'auto',
       elements: [reviewButton(item, action)],
     })),
+  });
+  return out;
+}
+
+/** Green only once the work is done: merged, or (without a merge step) every row settled. */
+function headerTemplate(merge: ReviewCardMerge | undefined, pending: number): string {
+  if (!merge) return pending > 0 ? 'blue' : 'green';
+  if (merge.state === 'merged') return 'green';
+  if (merge.state === 'held' || merge.state === 'superseded') return 'grey';
+  return 'blue';
+}
+
+function mergeSection(merge: ReviewCardMerge, pending: number): object[] {
+  switch (merge.state) {
+    case 'merged':
+      return [markdown(`✅ 已合并 · ${merge.mergeCommit ? `\`${merge.mergeCommit.slice(0, 7)}\`` : '合并提交未知'}`)];
+    case 'held':
+      return [markdown(HELD_LINE)];
+    case 'superseded':
+      return [markdown(SUPERSEDED_LINE)];
+    default:
+      break;
+  }
+  const out: object[] = [];
+  if (merge.error) out.push(markdown(`❌ ${escapeMd(merge.error)}`));
+  if (pending > 0) out.push(markdown(MERGE_PENDING_HINT, 'notation'));
+  const arg = String(merge.prNumber);
+  const mergeButton = {
+    tag: 'button',
+    text: plain('合并'),
+    type: 'primary',
+    behaviors: [{ type: 'callback', value: { cmd: 'dream.merge', arg } }],
+    ...(pending > 0
+      ? { disabled: true, disabled_tips: plain(MERGE_PENDING_HINT) }
+      : { confirm: { title: plain(`合并 PR #${arg}？`), text: plain('squash 合并这个 PR，合并后改动生效。') } }),
+  };
+  const holdButton = {
+    tag: 'button',
+    text: plain('先不合'),
+    type: 'default',
+    behaviors: [{ type: 'callback', value: { cmd: 'dream.hold', arg } }],
+  };
+  out.push({
+    tag: 'column_set',
+    flex_mode: 'flow',
+    horizontal_spacing: '8px',
+    columns: [mergeButton, holdButton].map((button) => ({ tag: 'column', width: 'auto', elements: [button] })),
   });
   return out;
 }

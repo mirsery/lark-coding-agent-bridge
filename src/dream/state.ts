@@ -117,6 +117,21 @@ export interface DreamReviewItem {
   decidedBy?: string;
 }
 
+/** The PR a confirmation card's 「合并」 button merges. */
+export interface DreamCardPr {
+  url: string;
+  number: number;
+  /** `gh -R` form: `owner/repo`, or `host/owner/repo` off github.com. */
+  repo: string;
+  branch?: string;
+}
+
+/**
+ * Where a card's merge step stands: `held` 先不合; `merged` done;
+ * `superseded` someone else pushed after it was sent and a fresh card replaced it.
+ */
+export type DreamCardMergeState = 'held' | 'merged' | 'superseded';
+
 /** A confirmation card that was sent, so a click can redraw the same rows. */
 export interface DreamReviewCard {
   messageId: string;
@@ -124,6 +139,16 @@ export interface DreamReviewCard {
   batchId?: string;
   prUrl?: string;
   sentAt: number;
+  /** The PR this card's decisions commit into, which 「合并」 merges. */
+  pr?: DreamCardPr;
+  /** That PR's head commit when the card was sent (or took the PR on). */
+  headAtSend?: string;
+  /** Commits the bridge itself pushed onto that PR from clicks on this card, oldest first. */
+  ownCommits?: string[];
+  merge?: DreamCardMergeState;
+  mergeCommit?: string;
+  mergedAt?: number;
+  mergedBy?: string;
 }
 
 interface DreamStateData {
@@ -223,7 +248,7 @@ export class DreamStateStore {
       const item = normalizeReview(raw);
       if (item) reviews[item.hash] = item;
     }
-    const reviewCards = (Array.isArray(parsed.reviewCards) ? parsed.reviewCards : []).filter(isReviewCard);
+    const reviewCards = (Array.isArray(parsed.reviewCards) ? parsed.reviewCards : []).filter(isReviewCard).map(normalizeReviewCard);
     this.data = { version: 1, sessions, runs, published, ...(auto ? { auto } : {}), reviews, reviewCards };
     if (interrupted) this.schedulePersist();
   }
@@ -389,16 +414,32 @@ export class DreamStateStore {
 
   reviewCard(messageId: string): DreamReviewCard | undefined {
     const card = this.data.reviewCards.find((item) => item.messageId === messageId);
-    return card ? { ...card, hashes: [...card.hashes] } : undefined;
+    return card ? cloneReviewCard(card) : undefined;
+  }
+
+  /** Every remembered card, oldest first. */
+  reviewCards(): DreamReviewCard[] {
+    return this.data.reviewCards.map(cloneReviewCard);
   }
 
   addReviewCard(card: DreamReviewCard): void {
     this.data.reviewCards = this.data.reviewCards.filter((item) => item.messageId !== card.messageId);
-    this.data.reviewCards.push({ ...card, hashes: [...card.hashes] });
+    this.data.reviewCards.push(cloneReviewCard(card));
     if (this.data.reviewCards.length > MAX_REVIEW_CARDS) {
       this.data.reviewCards.splice(0, this.data.reviewCards.length - MAX_REVIEW_CARDS);
     }
     this.schedulePersist();
+  }
+
+  /** Change a remembered card; fields set to undefined in `patch` are removed. */
+  updateReviewCard(messageId: string, patch: Partial<Omit<DreamReviewCard, 'messageId'>>): DreamReviewCard | undefined {
+    const index = this.data.reviewCards.findIndex((item) => item.messageId === messageId);
+    if (index < 0) return undefined;
+    const next: DreamReviewCard = { ...this.data.reviewCards[index]!, ...patch, messageId };
+    for (const key of Object.keys(next) as Array<keyof DreamReviewCard>) if (next[key] === undefined) delete next[key];
+    this.data.reviewCards[index] = cloneReviewCard(next);
+    this.schedulePersist();
+    return cloneReviewCard(next);
   }
 
   async flush(): Promise<void> {
@@ -519,6 +560,49 @@ function isReviewCard(raw: unknown): raw is DreamReviewCard {
     card.hashes.every((hash) => typeof hash === 'string') &&
     typeof card.sentAt === 'number'
   );
+}
+
+const OID_RE = /^[0-9a-f]{7,64}$/i;
+const CARD_MERGE_STATES: readonly string[] = ['held', 'merged', 'superseded'];
+
+/** Keep what a card was sent with; drop merge fields that do not read right. */
+function normalizeReviewCard(card: DreamReviewCard): DreamReviewCard {
+  const pr = card.pr as Partial<DreamCardPr> | undefined;
+  const validPr =
+    pr &&
+    typeof pr.url === 'string' &&
+    typeof pr.repo === 'string' &&
+    typeof pr.number === 'number' &&
+    Number.isSafeInteger(pr.number) &&
+    pr.number > 0
+      ? { url: pr.url, number: pr.number, repo: pr.repo, ...(typeof pr.branch === 'string' ? { branch: pr.branch } : {}) }
+      : undefined;
+  const ownCommits = Array.isArray(card.ownCommits)
+    ? card.ownCommits.filter((oid): oid is string => typeof oid === 'string' && OID_RE.test(oid))
+    : [];
+  return {
+    messageId: card.messageId,
+    hashes: [...card.hashes],
+    ...(typeof card.batchId === 'string' ? { batchId: card.batchId } : {}),
+    ...(typeof card.prUrl === 'string' ? { prUrl: card.prUrl } : {}),
+    sentAt: card.sentAt,
+    ...(validPr ? { pr: validPr } : {}),
+    ...(validPr && typeof card.headAtSend === 'string' && OID_RE.test(card.headAtSend) ? { headAtSend: card.headAtSend } : {}),
+    ...(validPr && ownCommits.length > 0 ? { ownCommits } : {}),
+    ...(typeof card.merge === 'string' && CARD_MERGE_STATES.includes(card.merge) ? { merge: card.merge } : {}),
+    ...(typeof card.mergeCommit === 'string' && OID_RE.test(card.mergeCommit) ? { mergeCommit: card.mergeCommit } : {}),
+    ...(typeof card.mergedAt === 'number' ? { mergedAt: card.mergedAt } : {}),
+    ...(typeof card.mergedBy === 'string' ? { mergedBy: card.mergedBy } : {}),
+  };
+}
+
+function cloneReviewCard(card: DreamReviewCard): DreamReviewCard {
+  return {
+    ...card,
+    hashes: [...card.hashes],
+    ...(card.pr ? { pr: { ...card.pr } } : {}),
+    ...(card.ownCommits ? { ownCommits: [...card.ownCommits] } : {}),
+  };
 }
 
 function cloneRun(run: DreamRun): DreamRun {
