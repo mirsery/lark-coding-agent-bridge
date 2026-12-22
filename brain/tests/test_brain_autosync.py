@@ -11,8 +11,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fixture import BLANK, Machine, make_brain
 
@@ -31,17 +32,30 @@ with log.open('a') as f:
     f.write(json.dumps(sys.argv[1:]) + '\n')
 cmd = sys.argv[1]
 if cmd == 'print':
-    sys.exit(0 if mark.exists() else 113)
+    if not mark.exists():
+        sys.exit(113)
+    p = plistlib.loads(mark.read_bytes())
+    print(sys.argv[2] + ' = {\n\tstate = not running\n\tminimum runtime = 10')
+    for t in p.get('StartCalendarInterval', []):
+        print('\t\tstream = com.apple.launchd.calendarinterval\n\t\tdescriptor = {\n\t\t\t"Minute" => %d\n\t\t}' % t['Minute'])
+    if 'StartInterval' in p:
+        print('\trun interval = %d seconds' % p['StartInterval'])
+    print('}')
 if cmd == 'bootout':
     if not mark.exists():
         sys.exit(3)
     mark.unlink()
 if cmd == 'bootstrap':
-    if mark.exists() or (home / 'launchctl.broken').exists():
+    broken = home / 'launchctl.broken'   # 内容是还要失败几次，空的一直失败
+    if broken.exists() and broken.read_text():
+        left = int(broken.read_text()) - 1
+        broken.write_text(str(left)) if left else broken.unlink()
+        sys.exit('Bootstrap failed: 5: Input/output error')
+    if mark.exists() or broken.exists():
         print('Bootstrap failed: 5: Input/output error', file=sys.stderr)
         sys.exit(5)
-    mark.touch()
-    p = plistlib.loads(pathlib.Path(sys.argv[3]).read_bytes())
+    mark.write_bytes(pathlib.Path(sys.argv[3]).read_bytes())
+    p = plistlib.loads(mark.read_bytes())
     if p['RunAtLoad']:
         with open(p['StandardErrorPath'], 'a') as err:
             subprocess.run(p['ProgramArguments'], env={'HOME': str(home), **p['EnvironmentVariables']},
@@ -58,6 +72,7 @@ class AutosyncTest(unittest.TestCase):
         self.home = self.machine.home
         (self.home / '.gitconfig').write_text('[user]\n\tname = t\n\temail = t@example.com\n')
         self.script('launchctl', LAUNCHCTL)
+        self.script('ioreg', 'print(\'  "IOPlatformUUID" = "11111111-2222-3333-4444-555555555555"\')\n')
         self.script('osascript', 'import json, os, sys\n'
                     'with open(os.path.join(os.environ["HOME"], "osascript.log"), "a") as f:\n'
                     '    f.write(json.dumps(sys.argv[1:], ensure_ascii=False) + "\\n")\n')
@@ -138,7 +153,9 @@ class AutosyncTest(unittest.TestCase):
 
     def round(self, g):
         with contextlib.redirect_stdout(io.StringIO()):
-            return g['autosync_run']()
+            ok = g['autosync_run']()
+        self.assert_settled()
+        return ok
 
 
 class PushOnlyMemoryTest(AutosyncTest):
@@ -338,10 +355,11 @@ class FailureTest(AutosyncTest):
     def test_offline_changes_nothing_is_told_once_and_retries(self):
         self.put('notes/memory/m.md', 'm')
         self.git('remote', 'set-url', 'origin', 'https://user:secret@127.0.0.1:1/x.git')
-        self.sync(ok=False)
-        self.assertEqual(self.popups(), [])
+        g = self.module(RETRY_WAITS=(0, 0))
+        self.assertFalse(self.round(g))
+        self.assertEqual((self.popups(), self.state()['streak']), ([], 1))   # 一轮里试几次都只算一轮
         for _ in range(3):
-            self.sync(ok=False)
+            self.assertFalse(self.round(g))
         self.assertEqual(len(self.popups()), 1)
         self.assertEqual(self.git('status', '--porcelain'), '?? notes/memory/m.md')
         self.assertEqual(self.state()['key'], 'network')
@@ -364,11 +382,112 @@ class FailureTest(AutosyncTest):
 
     def test_hung_network_times_out(self):
         self.ssh('exec /bin/sleep 60')
-        g = self.module(NET_TIMEOUT=1)
+        g = self.module(NET_TIMEOUT=1, RETRY_WAITS=())
         start = time.monotonic()
         self.assertFalse(self.round(g))
         self.assertLess(time.monotonic() - start, 20)
         self.assertEqual(self.state()['key'], 'network')
+
+    @contextlib.contextmanager
+    def sleeping(self, g, sleep):
+        """只换脚本里的 time.sleep；subprocess 等子进程时也用 time.sleep，不能全局换。"""
+        with patch.dict(g, time=SimpleNamespace(**{**vars(time), 'sleep': sleep})):
+            yield
+
+    def flaky(self, failures, message='ssh: Could not resolve hostname example.com'):
+        """前几次连接失败，之后通的 ssh。返回已经连了几次。"""
+        self.ssh(f'n=$(/usr/bin/wc -l < "{self.root}/ssh.log")\n'
+                 f'[ "$n" -le {failures} ] && {{ echo "{message}" >&2; exit 255; }}\n'
+                 f'for last; do :; done\nexec sh -c "$(echo "$last" | /usr/bin/sed "s#x.git#{self.remote}#")"')
+        return lambda: len((self.root / 'ssh.log').read_text().splitlines())
+
+    def test_offline_after_waking_is_retried_within_the_round(self):
+        calls = self.flaky(2)
+        self.put('notes/memory/m.md', 'm')
+        waits = []
+        g = self.module()
+        with self.sleeping(g, waits.append):
+            self.assertTrue(self.round(g))
+        self.assertEqual(waits, list(g['RETRY_WAITS'][:2]))
+        self.assertEqual(calls(), 4)   # 两次失败，加上成功那次的拉取和推送
+        self.assertEqual(self.on_remote('notes/memory/m.md'), 'm')
+        self.assertEqual((self.state()['result'], self.state()['streak'], self.popups()), ('ok', 0, []))
+        self.assertEqual(len(self.machine.read(LOG).splitlines()), 1)
+
+    def test_retries_run_out(self):
+        calls = self.flaky(99)
+        g = self.module(RETRY_WAITS=(0, 0, 0))
+        self.assertFalse(self.round(g))
+        self.assertEqual((calls(), self.state()['key'], self.state()['streak']), (4, 'network', 1))
+        self.assertIn('试了 4 次', self.state()['text'])
+        self.assertEqual(len(self.machine.read(LOG).splitlines()), 1)
+
+    def test_problems_that_need_a_person_are_not_retried(self):
+        no_wait = Mock(side_effect=AssertionError('不该等'))
+        self.put('notes/memory/m.md', 'mine')
+        self.push_other('notes/memory/m.md', 'theirs')
+        g = self.module()
+        with self.sleeping(g, no_wait):
+            self.assertFalse(self.round(g))
+        self.assertTrue(self.state()['key'].startswith('conflict'))
+        self.git('reset', '-q', '--hard', 'origin/main')
+        self.put('core/rules/example.md', '新规则')
+        self.git('commit', '-qam', 'rule')
+        with self.sleeping(g, no_wait):
+            self.assertFalse(self.round(g))
+        self.assertEqual(self.state()['key'], 'rules')
+        calls = self.flaky(99, 'git@example.com: Permission denied (publickey).')
+        with self.sleeping(g, no_wait):
+            self.assertFalse(self.round(g))
+        self.assertEqual((self.state()['key'], calls()), ('auth', 1))
+
+    def test_a_round_has_a_total_time_limit(self):
+        self.ssh('exec /bin/sleep 60')
+        g = self.module(ROUND_LIMIT=4, NET_TIMEOUT=3, RETRY_WAITS=(0,) * 50)
+        start = time.monotonic()
+        self.assertFalse(self.round(g))
+        self.assertLess(time.monotonic() - start, 15)
+        self.assertEqual(self.state()['key'], 'network')
+        # 剩下的时间不够等到下一次，就不等了
+        g.update(ROUND_LIMIT=20, NET_TIMEOUT=1, RETRY_WAITS=(1000,))
+        start = time.monotonic()
+        self.assertFalse(self.round(g))
+        self.assertLess(time.monotonic() - start, 15)
+
+    def test_default_limits_leave_room_before_the_next_round(self):
+        g = self.module()
+        self.assertLessEqual(g['ROUND_LIMIT'] + 5 * (g['LOCAL_TIMEOUT'] + 10), g['AUTOSYNC_MINUTES'] * 60 / 2 + 60)
+        self.assertLess(sum(g['RETRY_WAITS']) + (len(g['RETRY_WAITS']) + 1) * g['NET_TIMEOUT'], g['ROUND_LIMIT'])
+
+    def test_running_out_of_time_never_leaves_the_checkout_half_moved(self):
+        self.push_other('notes/memory/theirs.md', 't')
+        g = self.module()
+        move = g['move_checkout']
+
+        def late(*a):
+            g['ROUND_END'] = time.monotonic() - 1
+            return move(*a)
+        g['move_checkout'] = late
+        head = self.git('rev-parse', 'HEAD')
+        self.assertFalse(self.round(g))
+        self.assertEqual((self.git('rev-parse', 'HEAD'), self.git('status', '--porcelain')), (head, ''))
+
+    def test_manual_sync_is_not_held_up_while_waiting_to_retry(self):
+        self.flaky(1)
+        self.put('notes/memory/m.md', 'm')
+        manual = []
+
+        def sleeping(_):
+            r = subprocess.run([str(self.machine.path / 'python3'), str(self.repo / 'bin/brain'), 'sync'],
+                               env=self.machine.env(), capture_output=True, text=True, timeout=30)
+            manual.append((r.returncode, r.stdout))
+        g = self.module()
+        with self.sleeping(g, sleeping):
+            self.assertTrue(self.round(g))
+        self.assertEqual(len(manual), 1)
+        self.assertEqual(manual[0][0], 0)
+        self.assertNotIn('等它结束', manual[0][1])
+        self.assertEqual(self.on_remote('notes/memory/m.md'), 'm')
 
     def test_same_problem_is_told_again_after_a_day(self):
         self.git('switch', '-q', '-c', 'topic')
@@ -522,7 +641,11 @@ class InstallTest(AutosyncTest):
         self.assertIn('已开启', out)
         self.assertEqual(self.on_remote('notes/memory/m.md'), 'm')
         job = plistlib.loads((self.home / PLIST).read_bytes())
-        self.assertEqual((job['Label'], job['StartInterval'], job['RunAtLoad']), (LABEL, 1800, True))
+        self.assertEqual((job['Label'], job['RunAtLoad']), (LABEL, True))
+        self.assertNotIn('StartInterval', job)   # 睡眠时错过的不补跑
+        first, second = (t.pop('Minute') for t in job['StartCalendarInterval'])
+        self.assertEqual((second - first, job['StartCalendarInterval']), (30, [{}, {}]))
+        self.assertIn(first, range(30))
         self.assertEqual(self.git('status', '--porcelain'), '')
         status = self.brain('autosync', 'status')
         for word in ('已开启', '上次成功', '上次结果：成功', '没推的内容：没有', LOG):
@@ -540,6 +663,87 @@ class InstallTest(AutosyncTest):
         self.brain('autosync', 'install')
         self.assertEqual(len(self.calls('bootstrap')), 2)
         self.assertTrue((self.home / 'launchctl.loaded').exists())
+
+    def minutes(self):
+        return [t['Minute'] for t in plistlib.loads((self.home / PLIST).read_bytes())['StartCalendarInterval']]
+
+    def test_minutes_stay_the_same_on_one_machine_and_differ_between_machines(self):
+        self.brain('autosync', 'install')
+        first = self.minutes()
+        self.brain('autosync', 'uninstall')
+        self.brain('autosync', 'install')
+        self.assertEqual(self.minutes(), first)
+        self.brain('autosync', 'uninstall')
+        g = self.module()
+        seen = set()
+        for n in range(20):
+            self.script('ioreg', f'print(\'"IOPlatformUUID" = "machine-{n}"\')\n')
+            seen.add(g['machine_minute']())
+        self.assertGreater(len(seen), 5)
+        self.assertLessEqual(seen, set(range(30)))
+        # 装着的时候以记下的为准，认机器的办法变了也不换时刻
+        self.brain('autosync', 'install')
+        kept = self.minutes()
+        (self.machine.path / 'ioreg').unlink()
+        self.assertIn('没有改动', self.brain('autosync', 'install'))
+        self.assertEqual(self.minutes(), kept)
+
+    def old_install(self):
+        """1.1.0 装出来的样子：StartInterval，设置里没有 minute。"""
+        self.brain('autosync', 'install')
+        job = plistlib.loads((self.home / PLIST).read_bytes())
+        del job['StartCalendarInterval']
+        old = plistlib.dumps({**job, 'StartInterval': 1800})
+        (self.home / PLIST).write_bytes(old)
+        (self.home / 'launchctl.loaded').write_bytes(old)
+        (self.home / SETTING).write_text(json.dumps({'repo': str(self.repo), 'mine': 1}))
+        return old
+
+    def assert_told_to_reinstall(self):
+        for out in (self.brain('autosync', 'status'), self.machine.run(self.repo, 'doctor').stdout):
+            self.assertRegex(out, '旧的定时.*brain autosync install')
+
+    def test_reinstall_replaces_the_old_schedule(self):
+        self.old_install()
+        self.assert_told_to_reinstall()
+        state = self.state()
+        (self.home / STATE).write_text(json.dumps({**state, 'last_ok': 1000}))
+        self.git('switch', '-q', '-c', 'topic')   # 换完那一轮不成功，上次成功的时间也要还在
+        self.assertNotIn('没有改动', self.brain('autosync', 'install'))
+        for f in (PLIST, 'launchctl.loaded'):
+            job = plistlib.loads((self.home / f).read_bytes())
+            self.assertNotIn('StartInterval', job)
+            self.assertEqual((job['Label'], len(job['StartCalendarInterval'])), (LABEL, 2))
+        self.assertEqual(len(list((self.home / 'Library/LaunchAgents').iterdir())), 1)
+        self.assertEqual({c[1] for c in self.calls('bootout')}, {f'gui/{os.getuid()}/{LABEL}'})
+        self.assertEqual(self.state()['last_ok'], 1000)
+        self.assertEqual(self.machine.read_json(SETTING)['mine'], 1)
+        self.assertNotIn('旧的定时', self.brain('autosync', 'status'))
+        self.assertIn('没有改动', self.brain('autosync', 'install'))
+
+    def test_new_file_with_the_old_job_still_loaded_is_not_done(self):
+        old = self.old_install()
+        self.brain('autosync', 'install')
+        (self.home / 'launchctl.loaded').write_bytes(old)
+        self.assert_told_to_reinstall()
+        self.assertNotIn('没有改动', self.brain('autosync', 'install'))
+        self.assertNotIn(b'<key>StartInterval', (self.home / 'launchctl.loaded').read_bytes())
+
+    def test_failed_switch_goes_back_to_what_was_running(self):
+        old = self.old_install()
+        (self.home / 'launchctl.broken').write_text('1')
+        self.assertIn('Input/output error', self.brain('autosync', 'install', code=1))
+        self.assertEqual((self.home / PLIST).read_bytes(), old)
+        self.assertEqual((self.home / 'launchctl.loaded').read_bytes(), old)
+        self.assertTrue(self.state()['last_ok'])
+        self.assertEqual(self.machine.read_json(SETTING)['mine'], 1)
+
+    def test_failed_switch_that_cannot_go_back_restores_the_popup(self):
+        self.old_install()
+        (self.home / 'launchctl.broken').touch()
+        self.assertIn('弹窗', self.brain('autosync', 'install', code=1))
+        self.assertFalse((self.home / PLIST).exists())
+        self.assertTrue(self.state()['last_ok'])
 
     def test_uninstall_removes_everything_it_added(self):
         before = self.files()

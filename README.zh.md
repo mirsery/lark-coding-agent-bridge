@@ -653,6 +653,8 @@ commands = ["git", "python3", "gh"]       # doctor 要求本机有的命令
 - **只推记忆**：只提交、推送 `brain.toml` 里 `[memory]` 的 `dir` 和 `lessons`。其他没提交的改动、暂存区里的内容都原样留着。
 - **这些情况不推**：没推的提交里有碰到别的文件的（规则、脚本要开 PR），或者有合并提交；当前不在主分支；有没做完的 rebase / merge。原因写在 `status` 里，处理好后自动继续。
 - **出问题时**：冲突、断网、认证失败、推送被拒都不会丢本地内容，也不强推，下一轮重试。要人处理的问题发一次系统通知，断网这类连续两轮才发，同一个问题一天最多提醒一次。`brain doctor` 也会报。通知没弹出来时，看「系统设置 → 通知」里「脚本编辑器」有没有打开。
+- **睡眠和断网**：每小时固定两个时刻同步，隔 30 分钟，各机器自动错开。睡眠时错过的，醒来补一轮；醒来时网络还没连上，会在这一轮里等一会儿再试，最多 3 次。
+- **从 1.1.0 升级**：1.1.0 装的定时在睡眠时错过就不补了。`brain sync` 拿到新版后，在那台机器上重跑一次 `brain autosync install`，设置和记录都保留；没换的话 `status` 和 `brain doctor` 会提示。
 - **本机文件**：设置 `~/.config/brain/autosync.json`，后台任务 `~/Library/LaunchAgents/ai.lark-channel-bridge.brain-autosync.plist`，状态和日志 `~/.local/state/brain/autosync*`。都不进大脑仓库，不影响别的机器。
 - **重装**：重复运行 `install` 没有影响。换了 Python 或 git 的安装位置后，在新终端里重跑一次 `install`，后台任务会改用新的 PATH。
 - **回退**：运行 `uninstall`。命令用不了时手动停掉，再删上面列的本机文件：

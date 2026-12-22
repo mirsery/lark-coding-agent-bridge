@@ -26,7 +26,7 @@
 """
 import argparse, concurrent.futures as cf, csv, datetime as dt, json, os, re, subprocess, sys, tempfile, time
 
-TOOL_VERSION = '1.1.0'   # 改了随 bridge 分发的文件（bin/brain、hooks/brain-sync-ask.sh）就加
+TOOL_VERSION = '1.1.1'   # 改了随 bridge 分发的文件（bin/brain、hooks/brain-sync-ask.sh）就加
 
 if sys.version_info < (3, 11):   # tomllib 从 3.11 起自带
     sys.exit(f'brain 需要 Python 3.11 或更新的版本，现在用的是 {".".join(map(str, sys.version_info[:3]))}（{sys.executable}）。'
@@ -330,7 +330,7 @@ def cmd_compare(a, b):
 
 # ---------------------------------------------------------------- install / sync / doctor
 
-import contextlib, glob, plistlib, shutil, signal, tomllib
+import contextlib, glob, hashlib, plistlib, shutil, signal, tomllib, xml.parsers.expat
 
 HOME = os.path.expanduser('~')
 LINK = os.environ.get('BRAIN_LINK', os.path.join(HOME, '.brain'))          # 规则里统一写 ~/.brain/...
@@ -1151,7 +1151,10 @@ AUTOSYNC_MINUTES = 30
 NET_TIMEOUT = 120      # 每条网络命令最多等多久（秒）
 LOCAL_TIMEOUT = 60
 LOCK_WAIT = 60         # 别的同步在跑时等多久，等不到就下一轮再来
-FIRST_ROUND_WAIT = 90  # 安装后等第一轮结果多久
+FIRST_ROUND_WAIT = 150 # 安装后等第一轮结果多久
+RETRY_WAITS = (15, 30, 60)   # 断网时在同一轮里再试，每次试之前等多久（秒）；刚醒来网络常常还没连上
+ROUND_LIMIT = 600      # 一轮的总期限（秒），等锁、重试都算在内；到点不再开始新的一步
+ROUND_END = None       # 这一轮的截止时刻。用 monotonic：macOS 睡眠时它不走，睡一觉醒来剩下的时间和重试都还在
 REMIND_AFTER = 86400   # 同一个问题隔多久再提醒一次
 SETTLES_ITSELF = ('network', 'busy', 'overlap', 'rejected', 'local')   # 常常自己会好，连续两轮才提醒
 
@@ -1221,8 +1224,15 @@ def sync_lock(wait=None):
         yield
 
 
-def bg_git(*a, cwd=None, timeout=None):
-    """后台跑 git：不等人输入，超时连同它起的 ssh 一起停掉（先 SIGTERM，让 git 自己删锁文件）。"""
+def bg_git(*a, cwd=None, timeout=None, must_finish=False):
+    """后台跑 git：不等人输入，超时连同它起的 ssh 一起停掉（先 SIGTERM，让 git 自己删锁文件）。
+    must_finish：收尾的步骤，这一轮到期了也要做完，免得停在半路。"""
+    timeout = timeout or LOCAL_TIMEOUT
+    if ROUND_END is not None and not must_finish:
+        left = ROUND_END - time.monotonic()
+        if left <= 0:
+            raise SyncProblem('local', f'这一轮超过 {ROUND_LIMIT // 60} 分钟，先停下，下一轮再试')
+        timeout = min(timeout, left)
     ssh = os.environ.get('GIT_SSH_COMMAND') or git('config', 'core.sshCommand').stdout.strip() or 'ssh'
     env = {**os.environ, 'LC_ALL': 'C', 'GIT_TERMINAL_PROMPT': '0', 'GIT_ASKPASS': 'true', 'GCM_INTERACTIVE': 'never',
            'GIT_LITERAL_PATHSPECS': '1',
@@ -1239,13 +1249,12 @@ def bg_git(*a, cwd=None, timeout=None):
                 p.communicate(timeout=5)
                 return
 
-    timeout = timeout or LOCAL_TIMEOUT
     try:
         out, err = p.communicate(timeout=timeout)
         return subprocess.CompletedProcess(a, p.returncode, out, err)
     except subprocess.TimeoutExpired:
         stop()
-        return subprocess.CompletedProcess(a, 124, '', f'git {a[0]} timed out（{timeout} 秒没完成）')
+        return subprocess.CompletedProcess(a, 124, '', f'git {a[0]} timed out（{timeout:.0f} 秒没完成）')
     except BaseException:   # 任务被停掉
         stop()
         raise
@@ -1340,7 +1349,7 @@ def commit_memory(allowed):
 
 def clean_work():
     if os.path.lexists(AUTOSYNC_WORK):
-        bg_git('worktree', 'remove', '--force', AUTOSYNC_WORK)
+        bg_git('worktree', 'remove', '--force', AUTOSYNC_WORK, must_finish=True)
         shutil.rmtree(AUTOSYNC_WORK, ignore_errors=True)
 
 
@@ -1381,12 +1390,12 @@ def move_checkout(branch, old, new):
     hit = [p for p in added if p.casefold() not in tracked and os.path.lexists(at(p)) and (os.path.islink(at(p)) or not os.path.isdir(at(p)))]
     if not hit:
         bg_git('update-index', '-q', '--refresh')
-        r = bg_git('read-tree', '-m', '-u', old, new)
+        r = bg_git('read-tree', '-m', '-u', old, new, must_finish=True)
         if r.returncode == 0:
             # 先动文件再动分支：中途被杀只会多出「和远程一样的改动」，不会把远程的内容改回去
-            if bg_git('update-ref', '-m', 'brain autosync', f'refs/heads/{branch}', new, old).returncode == 0:
+            if bg_git('update-ref', '-m', 'brain autosync', f'refs/heads/{branch}', new, old, must_finish=True).returncode == 0:
                 return
-            git_ok('read-tree', '-m', '-u', new, old)
+            git_ok('read-tree', '-m', '-u', new, old, must_finish=True)
             raise SyncProblem('busy', '同步时有人在这个目录里提交，下一轮再拉')
         incoming = set(names(git_ok('diff', '--name-only', '--no-renames', '-z', old, new)))
         hit = [p for p in changed_files() if p in incoming]
@@ -1487,11 +1496,31 @@ def autosync_log(line):
     print(line)
 
 
-def autosync_run():
-    """跑一轮并记下结果；返回是否成功。"""
+def autosync_attempts():
+    """跑一轮，断网时等一会儿再试；其他问题不重试。等的时候不占锁，手动 brain sync 可以插进来。"""
+    global ROUND_END
+    ROUND_END = time.monotonic() + ROUND_LIMIT
+    offline = None
     try:
-        with sync_lock(LOCK_WAIT):
-            key, text = None, autosync_round()
+        for tried, wait in enumerate((*RETRY_WAITS, None), 1):
+            try:
+                with sync_lock(min(LOCK_WAIT, max(0, ROUND_END - time.monotonic()))):
+                    return autosync_round()
+            except SyncProblem as e:
+                if e.key != 'network':   # 重试时被别的同步占着锁或到了期限：这一轮的问题仍是断网
+                    raise offline if offline and e.key in ('busy', 'local') else e
+                offline = SyncProblem('network', e.text + (f'（这一轮试了 {tried} 次）' if tried > 1 else ''))
+            if wait is None or time.monotonic() + wait >= ROUND_END:
+                raise offline
+            time.sleep(wait)
+    finally:
+        ROUND_END = None
+
+
+def autosync_run():
+    """跑一轮并记下结果；返回是否成功。一轮里试几次都只记最后的结果。"""
+    try:
+        key, text = None, autosync_attempts()
     except SyncProblem as e:
         key, text = e.key, e.text
     except Exception as e:   # 没料到的错也要能在 status 里看到
@@ -1538,7 +1567,34 @@ def unload_job():
     raise SystemExit(f'卸不掉后台任务 {AUTOSYNC_LABEL}：{r.stderr.strip()}')
 
 
-def job_plist():
+def machine_minute():
+    """这台机器每小时第几分钟同步（0–29，另一次隔 30 分钟）。按硬件编号算，各机器错开、重装不变；装过的以记下的为准。"""
+    saved = read_json(AUTOSYNC).get('minute')
+    if type(saved) is int and 0 <= saved < 30:
+        return saved
+    try:
+        out = subprocess.run(['ioreg', '-rd1', '-c', 'IOPlatformExpertDevice'], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        out = ''
+    found = re.search(r'"IOPlatformUUID" = "([^"]+)"', out)
+    return int(hashlib.sha256((found.group(1) if found else os.uname().nodename).encode()).hexdigest(), 16) % 30
+
+
+def old_schedule():
+    """还在用 1.1.0 的 StartInterval（睡眠时错过的不补跑），或加载着的任务和文件对不上。
+    launchctl print 的格式没有承诺，只在明确看到不对时才算；认不出就看文件。"""
+    try:
+        with open(AUTOSYNC_PLIST, 'rb') as f:
+            job = plistlib.load(f)
+        want = sorted(t['Minute'] for t in job.get('StartCalendarInterval', []))
+    except (OSError, ValueError, KeyError, TypeError, xml.parsers.expat.ExpatError):
+        return True
+    loaded = launchctl('print', job_target()).stdout
+    minutes = sorted(int(x) for x in re.findall(r'"Minute" => (\d+)', loaded))
+    return 'StartInterval' in job or not want or bool(re.search(r'^\s*run interval = ', loaded, re.M)) or bool(minutes and minutes != want)
+
+
+def job_plist(minute):
     """launchd 只给很短的 PATH，把现在能用的带进去；SSH_AUTH_SOCK 由 launchd 自己提供，不写死。"""
     keep = ('XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'BRAIN_LINK', 'LARK_CHANNEL_HOME')
     env = {'PATH': os.environ.get('PATH', os.defpath), 'PYTHONUTF8': '1', **{k: os.environ[k] for k in keep if k in os.environ}}
@@ -1547,10 +1603,18 @@ def job_plist():
         'ProgramArguments': ['/usr/bin/env', 'python3', os.path.join(LINK, 'bin', 'brain'), 'autosync', 'run'],
         'EnvironmentVariables': env,
         'RunAtLoad': True,
-        'StartInterval': AUTOSYNC_MINUTES * 60,   # 睡眠时错过的，醒来补跑一次
+        # 睡眠时错过的，醒来补跑一次（错过几次也只补一次）。不能用 StartInterval：它错过就错过了，见 man launchd.plist
+        'StartCalendarInterval': [{'Minute': minute}, {'Minute': minute + AUTOSYNC_MINUTES}],
         'ProcessType': 'Background',
         'StandardErrorPath': AUTOSYNC_LOG,        # 脚本自己起不来（比如 Python 太旧）时的报错
     })
+
+
+def load_job(plist):
+    with open(AUTOSYNC_PLIST, 'wb') as f:
+        f.write(plist)
+    launchctl('enable', job_target())   # 以前 disable 过的话，不先 enable 装上也不跑
+    return launchctl('bootstrap', f'gui/{os.getuid()}', AUTOSYNC_PLIST)
 
 
 def autosync_install(dry):
@@ -1562,35 +1626,41 @@ def autosync_install(dry):
         raise SystemExit(BRIDGE_SYNCS)
     if git('remote', 'get-url', 'origin').returncode:
         raise SystemExit('仓库没有配置远端 origin，没法同步')
-    plan, plist = Plan(dry, ''), job_plist()
+    minute = machine_minute()
+    plan, plist = Plan(dry, ''), job_plist(minute)
     try:
         with open(AUTOSYNC_PLIST, 'rb') as f:
-            same = f.read() == plist
+            before = f.read()
     except OSError:
-        same = False
-    if same and autosync_on() and job_loaded():
+        before = None
+    if before == plist and autosync_on() and job_loaded() and not old_schedule():
         print('已经开着，没有改动')
         return autosync_status()
     plan.log(f'写入 {AUTOSYNC}（只在本机，不进仓库）')
     plan.log(f'写入 {AUTOSYNC_PLIST}')
-    plan.log(f'启动后台任务 {AUTOSYNC_LABEL}：每 {AUTOSYNC_MINUTES} 分钟同步一次，不再弹窗')
+    plan.log(f'启动后台任务 {AUTOSYNC_LABEL}：每小时 {minute:02d} 分和 {minute + AUTOSYNC_MINUTES} 分同步，不再弹窗')
     if dry:
         return
     began = time.time()
+    was_loaded = job_loaded()
     unload_job()
     for d in (STATE, os.path.dirname(AUTOSYNC_PLIST)):
         os.makedirs(d, exist_ok=True)
-    write_json(AUTOSYNC, {'repo': os.path.realpath(ROOT)})
-    with open(AUTOSYNC_PLIST, 'wb') as f:
-        f.write(plist)
-    launchctl('enable', job_target())   # 以前 disable 过的话，不先 enable 装上也不跑
-    r = launchctl('bootstrap', f'gui/{os.getuid()}', AUTOSYNC_PLIST)
-    if r.returncode:
+    write_json(AUTOSYNC, {**read_json(AUTOSYNC), 'repo': os.path.realpath(ROOT), 'minute': minute})
+    r = load_job(plist)
+    if r.returncode and before is None:
         remove_autosync_files()
         raise SystemExit(f'后台任务启动失败，已撤回，仍按弹窗方式：{r.stderr.strip()}')
+    if r.returncode:   # 原来就装着：设置和上次成功的记录都留着，换回原来那份任务
+        if was_loaded and load_job(before).returncode == 0:
+            raise SystemExit(f'新的后台任务启动失败，已换回原来的：{r.stderr.strip()}')
+        os.remove(AUTOSYNC_PLIST)
+        raise SystemExit(f'后台任务启动失败，先按弹窗方式；处理后重新运行 brain autosync install：{r.stderr.strip()}')
     print('等第一轮同步的结果…', flush=True)
     while read_json(AUTOSYNC_STATE).get('at', 0) < began and time.time() < began + FIRST_ROUND_WAIT:
         time.sleep(0.5)
+    if read_json(AUTOSYNC_STATE).get('at', 0) < began:
+        print('第一轮还没跑完（网络不通时会多试几次），过几分钟再看 brain autosync status；下面是之前的状态')
     autosync_status()
 
 
@@ -1655,6 +1725,8 @@ def autosync_health():
         return False, BRIDGE_SYNCS + '；运行 brain autosync uninstall'
     if not autosync_on() or not job_loaded():
         return False, '后台任务没在跑，重新运行 brain autosync install'
+    if old_schedule():
+        return False, '后台任务还是旧的定时，睡眠时错过的不会补跑；重新运行 brain autosync install'
     if not st.get('at'):
         return False, f'还没有跑出过结果，看日志 {AUTOSYNC_LOG}'
     if time.time() - st['at'] > 3 * AUTOSYNC_MINUTES * 60:
