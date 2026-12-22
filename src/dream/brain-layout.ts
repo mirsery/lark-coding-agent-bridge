@@ -118,6 +118,8 @@ export interface BrainLesson {
   story: string;
   rule: string;
   point: string;
+  /** When the rule does not hold. */
+  boundary?: string;
   batchId: string;
   sources: string;
 }
@@ -143,6 +145,14 @@ export function renderLesson(lesson: BrainLesson): string {
     '## 以后怎么做',
     '',
     lesson.rule,
+    '',
+    '## 什么时候不适用',
+    '',
+    lesson.boundary ?? '（整理时没写，合并前补上）',
+    '',
+    '## 防法',
+    '',
+    '- 待定：靠文字还是改程序、配哪道回归题，方法论复盘时定',
     '',
   ].join('\n');
 }
