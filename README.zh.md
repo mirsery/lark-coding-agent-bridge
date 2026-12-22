@@ -637,6 +637,30 @@ commands = ["git", "python3", "gh"]       # doctor 要求本机有的命令
 
 目前没有新建大脑仓库的命令，已有大脑仓库才用得上这一节。
 
+### 自动同步记忆
+
+跑 bridge 的机器由 bridge 定时同步大脑仓库，不用管这一节。只用终端的 Mac 默认在会话写了记忆后弹窗问要不要推，10 秒不选就不推；想让它自己同步，在那台机器上开启：
+
+```bash
+~/.brain/bin/brain autosync install -n   # 只预览
+~/.brain/bin/brain autosync install      # 开启：马上同步一次，之后每 30 分钟一次，不再弹窗
+~/.brain/bin/brain autosync status       # 是否开启、上次成功、上次结果和原因、没推的内容、日志位置
+~/.brain/bin/brain autosync run          # 不等定时，马上跑一轮
+~/.brain/bin/brain autosync uninstall    # 停用：删掉它装的全部内容，恢复弹窗；没推的内容留在本机
+```
+
+- **前提**：macOS；`~/.brain` 已由 `brain install` 链好；本机的 git 不用输密码就能推（SSH 密钥在钥匙串里，或 git 凭证已保存）。仓库由本机 bridge 同步时会拒绝安装。
+- **只推记忆**：只提交、推送 `brain.toml` 里 `[memory]` 的 `dir` 和 `lessons`。其他没提交的改动、暂存区里的内容都原样留着。
+- **这些情况不推**：没推的提交里有碰到别的文件的（规则、脚本要开 PR），或者有合并提交；当前不在主分支；有没做完的 rebase / merge。原因写在 `status` 里，处理好后自动继续。
+- **出问题时**：冲突、断网、认证失败、推送被拒都不会丢本地内容，也不强推，下一轮重试。要人处理的问题发一次系统通知，断网这类连续两轮才发，同一个问题一天最多提醒一次。`brain doctor` 也会报。通知没弹出来时，看「系统设置 → 通知」里「脚本编辑器」有没有打开。
+- **本机文件**：设置 `~/.config/brain/autosync.json`，后台任务 `~/Library/LaunchAgents/ai.lark-channel-bridge.brain-autosync.plist`，状态和日志 `~/.local/state/brain/autosync*`。都不进大脑仓库，不影响别的机器。
+- **重装**：重复运行 `install` 没有影响。换了 Python 或 git 的安装位置后，在新终端里重跑一次 `install`，后台任务会改用新的 PATH。
+- **回退**：运行 `uninstall`。命令用不了时手动停掉，再删上面列的本机文件：
+
+  ```bash
+  launchctl bootout gui/$(id -u)/ai.lark-channel-bridge.brain-autosync
+  ```
+
 ### 梦境整理（默认关闭）
 
 会话里定下的约定、验证过的结论、做成功的流程，过后常常没人记得 `/memory add`。打开梦境整理后，管理员可以让 bot 回头把已经结束的会话整理一遍，把值得长期保留的内容做成**待审核的 Draft PR**：记忆和笔记进知识库仓库，skill 进共享 skill 库。合并之前什么都不生效，bridge 不会自己合并——只有 bot 主人在确认卡片上点「合并」时才代为合并（见下）。
