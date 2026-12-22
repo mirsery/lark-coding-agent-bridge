@@ -20,6 +20,13 @@ export interface SessionLegend {
   restarted: boolean;
 }
 
+/** A listed task of no conversation, as the 来源 section names it. */
+export interface TaskLegend {
+  ref: string;
+  taskId: string;
+  title: string;
+}
+
 export function sessionLegend(input: DreamSessionInput): SessionLegend {
   return {
     ref: input.ref,
@@ -62,7 +69,7 @@ export function knowledgePrBody(input: {
   skippedReasons?: ReadonlyMap<string, string>;
   duplicates: number;
   rejected: readonly DreamRejection[];
-  legend: readonly SessionLegend[];
+  legend: ReadonlyArray<SessionLegend | TaskLegend>;
   related?: string;
   /** Brain layout: review marks go to one file, and new items name their kind. */
   brain?: boolean;
@@ -125,7 +132,7 @@ export function skillsPrBody(input: {
   library: string;
   written: readonly SkillProposal[];
   rejected: readonly DreamRejection[];
-  legend: readonly SessionLegend[];
+  legend: ReadonlyArray<SessionLegend | TaskLegend>;
   related?: string;
 }): string {
   const lines: string[] = [INTRO(input.batchId, input.profile), ''];
@@ -177,7 +184,7 @@ export function flagLine(flag: MemoryFlag): string {
 function tail(input: {
   duplicates: number;
   rejected: readonly DreamRejection[];
-  legend: readonly SessionLegend[];
+  legend: ReadonlyArray<SessionLegend | TaskLegend>;
   related?: string;
 }): string[] {
   const lines: string[] = [];
@@ -191,6 +198,10 @@ function tail(input: {
   }
   lines.push('## 来源', '');
   for (const item of input.legend) {
+    if ('taskId' in item) {
+      lines.push(`- ${item.ref}：任务「${item.title}」（\`${item.taskId}\`），不属于任何会话`);
+      continue;
+    }
     lines.push(
       `- ${item.ref}：${item.agentId} 会话 \`${item.handle}\`，范围 \`${item.scopeId}\`，第 ${item.from}–${item.to} 轮${item.restarted ? '（转录与上次游标不一致，已从头重读）' : ''}`,
     );

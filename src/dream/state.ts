@@ -195,6 +195,8 @@ interface DreamStateData {
   runs: DreamRun[];
   /** Hashes of proposals already put into a PR: a rejected one is not proposed again. */
   published: string[];
+  /** Listed tasks of no conversation a batch already read, by id: when. Absent until there is one. */
+  readTasks?: Record<string, number>;
   /** 自动整理 bookkeeping. */
   auto?: DreamAutoLedger;
   /** Review marks for the confirmation card, by line id. */
@@ -207,6 +209,8 @@ const MAX_RUNS = 30;
 const MAX_PUBLISHED = 5000;
 const MAX_REVIEWS = 500;
 const MAX_REVIEW_CARDS = 20;
+/** How long a read task stays remembered after it left the task list, in case it is listed again. */
+const READ_TASK_GRACE_MS = 180 * 86_400_000;
 
 export class DreamStateStore {
   private data: DreamStateData = { version: 1, sessions: {}, runs: [], published: [], reviews: {}, reviewCards: [] };
@@ -295,7 +299,10 @@ export class DreamStateStore {
       }
       return card;
     });
-    this.data = { version: 1, sessions, runs, published, ...(auto ? { auto } : {}), reviews, reviewCards };
+    const readTasks = Object.fromEntries(
+      Object.entries(parsed.readTasks ?? {}).filter((entry): entry is [string, number] => typeof entry[1] === 'number'),
+    );
+    this.data = { version: 1, sessions, runs, published, ...(Object.keys(readTasks).length > 0 ? { readTasks } : {}), ...(auto ? { auto } : {}), reviews, reviewCards };
     if ((interrupted || refreshCut) && !options.readOnly) this.schedulePersist();
   }
 
@@ -313,13 +320,15 @@ export class DreamStateStore {
 
   /**
    * The batch's commit point, in one write: its drafts are committed, these
-   * cursors move and these proposal hashes count as proposed.
+   * cursors move, these proposal hashes count as proposed and these listed
+   * tasks as read.
    */
   checkpoint(
     id: string,
     at: number,
     advances: ReadonlyArray<{ key: string; consumed: number; hash: string }>,
     published: readonly string[],
+    readTasks: readonly string[] = [],
   ): void {
     const run = this.data.runs.find((item) => item.id === id);
     if (!run) return;
@@ -329,6 +338,9 @@ export class DreamStateStore {
       if (!record) continue;
       const { consumedHash: _previous, ...rest } = record;
       this.data.sessions[item.key] = { ...rest, consumed: item.consumed, consumedHash: item.hash, consumedAt: at };
+    }
+    if (readTasks.length > 0) {
+      this.data.readTasks = { ...this.data.readTasks, ...Object.fromEntries(readTasks.map((task) => [task, at])) };
     }
     const fresh = published.filter((hash) => !this.data.published.includes(hash));
     this.data.published.push(...fresh);
@@ -415,6 +427,24 @@ export class DreamStateStore {
     const index = run.targets.findIndex((item) => item.repo === target.repo);
     if (index < 0) run.targets.push({ ...target });
     else run.targets[index] = { ...target };
+    this.schedulePersist();
+  }
+
+  isTaskRead(id: string): boolean {
+    return this.data.readTasks !== undefined && Object.hasOwn(this.data.readTasks, id);
+  }
+
+  /**
+   * Forget read tasks the list no longer names, long after they were read. A
+   * listed id is never dropped, however old. Only call with a list that was
+   * actually read: an unreadable one names nothing.
+   */
+  pruneReadTasks(listed: ReadonlySet<string>, now: number): void {
+    const all = Object.entries(this.data.readTasks ?? {});
+    const kept = all.filter(([id, at]) => listed.has(id) || now - at < READ_TASK_GRACE_MS);
+    if (kept.length === all.length) return;
+    if (kept.length > 0) this.data.readTasks = Object.fromEntries(kept);
+    else delete this.data.readTasks;
     this.schedulePersist();
   }
 

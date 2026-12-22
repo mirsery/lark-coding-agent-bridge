@@ -44,6 +44,8 @@ export interface DreamMaterial {
   sessions: number;
   /** Characters of the new exchanges, as the run would count them. */
   chars: number;
+  /** Listed tasks of no conversation waiting to be read; together they count as one of {@link scopes}. */
+  tasks?: number;
   /** The fallback (max interval) made a small amount enough. */
   fallback?: boolean;
 }
@@ -135,7 +137,7 @@ export function materialGate(input: {
   since: number | undefined;
 }): { ok: true; material: DreamMaterial } | { ok: false; reason: string } {
   const { auto, material } = input;
-  if (material.sessions === 0) return { ok: false, reason: '没有新的已结束会话' };
+  if (material.sessions === 0 && !material.tasks) return { ok: false, reason: '没有新的已结束会话' };
   if (material.scopes >= auto.minScopes || material.chars >= auto.minInputChars) return { ok: true, material };
   if (auto.maxIntervalDays > 0 && input.since !== undefined && input.now - input.since >= auto.maxIntervalDays * DAY_MS) {
     return { ok: true, material: { ...material, fallback: true } };
