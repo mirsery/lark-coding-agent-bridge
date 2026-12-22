@@ -348,6 +348,7 @@ lark-channel-bridge migrate [--profile <name>] [--agent claude|codex|agy]
 lark-channel-bridge ps
 lark-channel-bridge kill <id|#>
 lark-channel-bridge worklist show|add|update|done|clear   # per-chat in-progress list, see below
+lark-channel-bridge brain version|check|upgrade          # the brain repo's copy of the brain tool, see below
 lark-channel-bridge --help
 ```
 
@@ -569,6 +570,16 @@ Besides its own knowledge directory, a profile can subscribe to knowledge reposi
 ```
 
 Dream consolidation never writes to these libraries.
+
+### The brain repo's `brain` tool
+
+A "brain repo" is a knowledge repository with a `brain.toml`, linked at `~/.brain`, that holds rules, memory and hooks for both the terminal CLIs and the bots. Its `bin/brain` (Python 3.11+) installs it (`brain install`) and checks it (`brain doctor`). The source of that script lives in this package under `brain/`; the repo holds a copy.
+
+- `lark-channel-bridge brain check` says whether the copy is current, outdated, newer or hand-edited (exit 1 unless current).
+- `lark-channel-bridge brain upgrade` opens a draft PR that updates the copy, from a temporary clone; your local clone is left alone. `-n` previews, `--force` overwrites hand edits. Needs a logged-in `gh` with write access.
+- `--brain <path>` points at a repo that is not at `~/.brain`.
+
+Your own wording and settings go in `brain.toml`, all optional: `[entry]` (`memory_rule`, `review_note`, `knowledge_note`), `[sync] protected`, `[doctor] commands`. There is no command to create a brain repo yet.
 
 ### Dream consolidation (梦境整理, off by default)
 
@@ -1092,11 +1103,12 @@ Local checks:
 
 ```bash
 pnpm test
+pnpm test:brain   # Python tests of the brain tool, needs Python 3.11+
 pnpm typecheck
 pnpm build
 ```
 
-`pnpm test` includes unit, integration, and process-level adapter tests. CI runs on macOS and Ubuntu with `pnpm install --frozen-lockfile`, `pnpm test`, `pnpm typecheck`, and `pnpm build`.
+`pnpm test` includes unit, integration, and process-level adapter tests. CI runs on macOS and Ubuntu with `pnpm install --frozen-lockfile`, `pnpm test`, `pnpm test:brain`, `pnpm typecheck`, and `pnpm build`.
 
 Contributor conventions — worktree iteration loop, the `pnpm ci:local` gate, architecture map, and how to add an agent — live in `AGENTS.md` at the repository root, shared by Claude Code (imported via `CLAUDE.md`) and Codex; step-by-step runbooks are under `docs/dev/`.
 
