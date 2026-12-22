@@ -53,6 +53,11 @@ export interface RunGuard {
    */
   memberLookup?: string;
   /**
+   * The task ledger directory (admin runs, AUTH-04): its top-level `.md` files
+   * are open for reading, the directory itself only to a plain `ls`.
+   */
+  ledgers?: string;
+  /**
    * Absolute path globs the run may not read (Claude `Read(...)` rules; on
    * Codex the hook's own fences cover them: they sit under `bash: 'any'` rules).
    */
@@ -157,7 +162,7 @@ export function ownerOnlyGuard(opts: {
   brainMemory?: readonly string[];
   /**
    * The installed brain's member lookup (`brainMemberLookup`): admin runs may
-   * run it, reading only. They also read the task ledgers (`<lc>/tasks`).
+   * run it, reading only. They also read the task ledgers (`<lc>/tasks/*.md`).
    */
   memberLookup?: { command: string; reads: readonly string[] };
   /** The run's working directory. */
@@ -188,9 +193,14 @@ export function ownerOnlyGuard(opts: {
   // Knowledge library mirrors are read like skill libraries. The writable
   // clones next to them (`<name>.work/`) and the window files are not.
   const knowledgeLibraries = `${escapeRe(lc)}/profiles/[^/]+/knowledge-libraries/(?![^/\\s'"]*\\.(?:work|window\\.json)(?:[/\\s'"]|$))[^/\\s'"]+(?:/|(?=[\\s'"])|$)`;
-  // The task ledgers, for admin runs: read like a read-only project.
+  // The task ledgers, for admin runs: the `.md` files right in the directory.
+  // What tasks keep next to them (sub-directories, other files) stays closed; a
+  // name the shell still expands (`$x`, `{a,b}`, a backslash) could lead there.
   const tasks = join(lc, 'tasks');
-  const ledgers = opts.memoryWritable === true ? [`${escapeRe(tasks)}(?:/|(?=[\\s'")])|$)`] : [];
+  const ledgerFiles = `${escapeRe(tasks)}/[^/\\s'"\`$(){}\\\\]+\\.md(?=[\\s'"\`)]|$)`;
+  // The rules let the bare directory pass; the hook checks it is only listed.
+  const ledgerDir = `${escapeRe(tasks)}/?(?=[\\s'"\`)]|$)`;
+  const ledgers = opts.memoryWritable === true ? [ledgerFiles, ledgerDir] : [];
   const projects = join(claude, 'projects');
   // The agent's memory dir of any project (Claude keys projects by cwd).
   const memory = `${escapeRe(projects)}/(?!\\.\\.?/)[^/\\s'"]+/memory(?:/|(?=[\\s'"])|$)`;
@@ -221,7 +231,7 @@ export function ownerOnlyGuard(opts: {
           ...(memoryWritable ? [tasks, ...(opts.memberLookup?.reads ?? [])] : []),
           ...(opts.sandbox.allowRead ?? []).map(expand),
         ],
-        deniedReads: [...(opts.sandbox.deniedReads ?? [])],
+        deniedReads: [...(memoryWritable ? besideLedgers(tasks) : []), ...(opts.sandbox.deniedReads ?? [])],
         nodeBinary: opts.sandbox.nodeBinary ?? process.execPath,
         ...(opts.sandbox.broker ? { broker: opts.sandbox.broker } : {}),
       })
@@ -246,8 +256,9 @@ export function ownerOnlyGuard(opts: {
     ],
     // Memory is read by every guest run (the owner's rules point into it);
     // only admin runs may write it (the `projects` rule below).
-    allowPatterns: [media, libraries, knowledgeLibraries, memory, toolResults, ...ledgers],
+    allowPatterns: [media, libraries, knowledgeLibraries, memory, toolResults, ...(memoryWritable ? [ledgerFiles] : [])],
     ...(memoryWritable && opts.memberLookup ? { memberLookup: opts.memberLookup.command } : {}),
+    ...(memoryWritable ? { ledgers: tasks } : {}),
     rules: [
       { path: root, bash: 'any' },
       // Before the `lc` rules, so a refused write names the read-only directory.
@@ -381,6 +392,17 @@ function guestSandbox(o: {
     denyWrite: unique(denyWrite),
     ...(o.broker ? { broker: o.broker } : {}),
   };
+}
+
+/** What sits next to the task ledgers and is none: anything but a plain `.md` file. */
+function besideLedgers(tasks: string): string[] {
+  try {
+    return readdirSync(tasks, { withFileTypes: true })
+      .filter((d) => !(d.isFile() && d.name.endsWith('.md')))
+      .map((d) => join(tasks, d.name));
+  } catch {
+    return [];
+  }
 }
 
 function listDirs(dir: string, includeFiles = false): string[] {
@@ -593,6 +615,7 @@ export function guardHookEnv(guard: RunGuard, sandboxed = false): { LARK_CHANNEL
       allowedRoots: guard.allowedRoots,
       allowPatterns: guard.allowPatterns,
       ...(guard.memberLookup ? { memberLookup: guard.memberLookup } : {}),
+      ...(guard.ledgers ? { ledgers: guard.ledgers } : {}),
       deniedCommands: guard.deniedCommands,
       ...(guard.deniedContent?.length ? { deniedContent: guard.deniedContent } : {}),
       ...(guard.readOnlyArtifacts ? { readOnlyArtifacts: true } : {}),

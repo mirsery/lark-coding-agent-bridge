@@ -21,7 +21,9 @@
 //   { "home": "/Users/x",
 //     "rules": [{ "path": "/abs", "bash": "any" | "write", "allow": ["regex"] }],
 //     "allowedRoots": ["/abs", …], "allowPatterns": ["regex", …],
-//     "deniedCommands": ["regex", …] }
+//     "deniedCommands": ["regex", …],
+//     "ledgers": "/abs" }  — task ledger directory: only its files that
+//                            `allowPatterns` names, and a plain `ls` of it
 // `deniedCommands` are owner-only commands of this deployment (GitHub CLI,
 // Jira writes, device control …), from `access.guestDeniedCommands`.
 //
@@ -227,9 +229,11 @@ function writesInto(seg, rule, verb = isWriteVerb(seg)) {
   return new RegExp(`>{1,2}\\s*['"]?${escapeRe(rule.path)}(?![\\w.-])`).test(seg.text);
 }
 
+const readable = (rule, cfg) => rule.path === cfg.ledgers || inScope(rule.path, cfg);
+
 /** Refusal for writing under `rule`, saying so when the place is still readable. */
 function changes(rule, cfg) {
-  return inScope(rule.path, cfg) ? `这条命令会改动只读目录 ${rule.path}` : `这条命令会改动 ${rule.path}`;
+  return readable(rule, cfg) ? `这条命令会改动只读目录 ${rule.path}` : `这条命令会改动 ${rule.path}`;
 }
 
 // `cat > notes.md <<'EOF' … EOF` only writes its body to a file: the quoted
@@ -576,6 +580,30 @@ function onlyLooksUpMembers(segments, script, cwd) {
   });
 }
 
+// The task ledgers, open to admin runs (AUTH-04): `cfg.ledgers` is their
+// directory, `allowPatterns` names the ledger files in it. The directory also
+// holds the tasks' attachments, so it is not a root: a command may name it only
+// to list it (`ls`, not into sub-directories), and nothing else inside it.
+const LIST_OPTION = /^(?:-[A-QS-Za-z0-9]+|--color(?:=\w+)?)$/;
+
+function listsOnly(seg) {
+  return seg.args?.[0] === 'ls' && seg.args.slice(1).every((a) => !a.startsWith('-') || LIST_OPTION.test(a));
+}
+
+/** The first path of the command in the ledger directory that isn't open, or null. */
+function closedNextToLedgers(segments, cfg, cwd) {
+  for (const seg of segments) {
+    for (const path of commandPaths(seg.words ? seg.words.join('\n') : seg.text, cwd)) {
+      if (!within(path, cfg.ledgers) || inScope(path, cfg)) continue;
+      if (path !== cfg.ledgers || !listsOnly(seg)) return path;
+    }
+  }
+  return null;
+}
+
+const ledgersOnly = (cfg, path) =>
+  `任务台账目录只开放顶层的 .md 台账文件，这一步会访问 ${path}（列目录用 ls ${cfg.ledgers}，读台账写完整路径 ${cfg.ledgers}/<任务名>.md，搜索用 grep … ${cfg.ledgers}/*.md）`;
+
 function decideBash(command, cfg, cwd) {
   const full = normalize(String(command ?? ''), cfg.home);
   if (CONTROL.test(full)) {
@@ -592,6 +620,8 @@ function decideBash(command, cfg, cwd) {
   if (cfg.sandboxed) return null;
   const cmd = stripDataHeredocs(full);
   const segments = parseShell(cmd) ?? plainSegments(cmd);
+  const closed = cfg.ledgers ? closedNextToLedgers(segments, cfg, cwd) : null;
+  if (closed) return ledgersOnly(cfg, closed);
   const cds = [];
   for (const seg of segments) {
     if (!seg.text.trim()) continue;
@@ -620,7 +650,8 @@ function decideBash(command, cfg, cwd) {
   const parsed = segments.every((seg) => seg.words);
   const lookup = cfg.memberLookup && onlyLooksUpMembers(segments, cfg.memberLookup, cwd) ? cfg.memberLookup : null;
   for (const path of commandPaths(cmd, cwd, parsed)) {
-    if (path === lookup) continue;
+    // The ledger directory itself: `closedNextToLedgers` saw it only listed.
+    if (path === lookup || path === cfg.ledgers) continue;
     if (!inScope(path, cfg)) return `这条命令会访问未对外开放的位置 ${path}`;
   }
   if (parsed && segments.some((seg) => seg.words.some((w) => ROOT_ONLY.test(w)))) {
@@ -658,6 +689,7 @@ function decideFile(toolName, input, cfg, cwd) {
       if (!isAbsolute(expanded)) continue;
     }
     const path = resolve(cwd, expanded);
+    if (cfg.ledgers && within(path, cfg.ledgers) && !inScope(path, cfg)) return ledgersOnly(cfg, path);
     if (!inScope(path, cfg)) return `访问的位置未对外开放：${path}`;
     for (const re of cfg.deniedContent ?? []) {
       if (new RegExp(re).test(path)) return `访问的位置未对外开放：${path}`;
@@ -668,7 +700,7 @@ function decideFile(toolName, input, cfg, cwd) {
     if (WRITING_TOOLS.has(toolName)) {
       for (const rule of cfg.rules ?? []) {
         if (fenced(path, rule)) {
-          return inScope(rule.path, cfg) ? `只读目录不能改动：${rule.path}` : `这个位置不能改动：${rule.path}`;
+          return readable(rule, cfg) ? `只读目录不能改动：${rule.path}` : `这个位置不能改动：${rule.path}`;
         }
       }
     }
@@ -720,6 +752,8 @@ export function refusal(reason, cfg) {
   // user it is closed to them altogether.
   const tail = reason.includes('只读目录')
     ? '本次任务不是 bot 主人发起的，这个目录只开放查看、搜索和用 git 查历史，改动仅限主人本人。请停止这一步，并告诉用户这个目录只能读、不能改。'
+    : reason.startsWith('任务台账目录')
+    ? '本次任务不是 bot 主人发起的，这个目录里的子目录和其他文件仅限主人本人。只是要看台账，就按括号里的写法重来；要看的是别的内容，请停止这一步，并告诉用户这部分不对外开放。'
     : '本次任务不是 bot 主人发起的，这部分仅限主人本人。请停止这一步，并告诉用户这部分内容不对外开放。';
   return `${reason}。${tail}\n`;
 }

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -784,17 +784,72 @@ describe('admin runs: task ledgers and the member lookup, read-only (AUTH-04)', 
   it('lets an admin run list, search and read the ledgers', () => {
     for (const g of [admin, withBrain]) {
       expect(run(g, 'Read', { file_path: `${TASKS}/a.md` })).toBe(0);
-      expect(run(g, 'Grep', { pattern: 'x', path: TASKS })).toBe(0);
+      expect(run(g, 'Read', { file_path: `${TASKS}/alphaq-工单回放-v0.3.md` })).toBe(0);
+      expect(run(g, 'Grep', { pattern: 'x', path: `${TASKS}/a.md` })).toBe(0);
       expect(run(g, 'Glob', { pattern: `${TASKS}/*.md` })).toBe(0);
       for (const command of [
         'ls ~/.lark-channel/tasks',
         'ls -t ~/.lark-channel/tasks/ | head',
+        `ls -la ${TASKS} 2>/dev/null; echo done`,
         'cat "$HOME/.lark-channel/tasks/a.md"',
-        `cd ${TASKS} && grep -l 微储 *.md`,
+        'cat ~/.lark-channel/tasks/alphaq-工单回放-v0.3.md | head -50',
+        `grep -l 微储 ${TASKS}/*.md`,
+        `for f in ${TASKS}/ANTELOPE-*.md; do head -3 "$f"; done`,
+        `python3 -c "print(open('${TASKS}/a.md').read())"`,
         'x=$(ls ~/.lark-channel/tasks); echo "$x"',
+        'x=$(cat ~/.lark-channel/tasks/a.md); echo "$x"',
+        'x=`cat ~/.lark-channel/tasks/a.md`; echo "$x"',
       ]) {
         expect(sh(g, command), command).toBe(0);
       }
+    }
+  });
+
+  it('keeps sub-directories and other files next to the ledgers closed', () => {
+    for (const g of [admin, withBrain]) {
+      for (const file_path of [TASKS, `${TASKS}/case/a.md`, `${TASKS}/case/photo.jpg`, `${TASKS}/a.json`, `${TASKS}/a.md.bak`]) {
+        expect(run(g, 'Read', { file_path }), file_path).toBe(2);
+      }
+      // A search in the directory would go down into the sub-directories.
+      expect(run(g, 'Grep', { pattern: 'x', path: TASKS })).toBe(2);
+      expect(run(g, 'Grep', { pattern: 'x', path: TASKS, glob: '*.md' })).toBe(2);
+      expect(run(g, 'Glob', { pattern: `${TASKS}/**/*.md` })).toBe(2);
+      expect(run(g, 'Glob', { pattern: '**/*', path: TASKS })).toBe(2);
+      for (const command of [
+        `cat ${TASKS}/case/a.md`,
+        `cat ${TASKS}/a.json`,
+        `cat ${TASKS}/*`,
+        `cat ${TASKS}/*/a.md`,
+        `cat ${TASKS}/a.md ${TASKS}/case/b.md`,
+        `cat ${TASKS}/a.md/../case/b.md`,
+        `cat ${TASKS}/"case"/a.md`,
+        `ls ${TASKS}/case`,
+        `ls ${TASKS}/"case"`,
+        `ls ${TASKS}/"case/x"`,
+        `ls -R ${TASKS}`,
+        `ls -lR ${TASKS}`,
+        `ls --recursive ${TASKS}`,
+        `ls ${TASKS}; grep -r x ${TASKS}`,
+        `grep -r x ${TASKS}`,
+        `find ${TASKS} -type f`,
+        `cp -r ${TASKS} /tmp/x`,
+        `tar cf /tmp/x.tar ${TASKS}`,
+        `cd ${TASKS} && cat case/a.md`,
+        `cd ${TASKS}; grep -r x .`,
+        `X=case/a; cat ${TASKS}/$X.md`,
+        `cat ${TASKS}/$(echo case/a).md`,
+        `cat ${TASKS}/{case/a,b}.md`,
+        `d=${TASKS}; cat $d/case/a.md`,
+        `ls ${TASKS} | xargs -I{} cat ${TASKS}/{}`,
+        `python3 -c "import os; print(list(os.walk('${TASKS}')))"`,
+      ]) {
+        expect(sh(g, command), command).toBe(2);
+      }
+      // Claude reads `tasks/*/**` as covering `tasks/a.md` too: a deny rule here would close the ledgers.
+      expect(claudeGuardArgs(g).args.filter((a) => a.startsWith(`Read(/${TASKS}`))).toEqual([]);
+      const res = call(g, 'Bash', { command: `grep -r x ${TASKS}` });
+      expect(res.stderr).toContain('只开放顶层的 .md 台账文件');
+      expect(res.stderr).toContain(`ls ${TASKS}`);
     }
   });
 
@@ -885,6 +940,27 @@ describe('admin runs: task ledgers and the member lookup, read-only (AUTH-04)', 
     expect(run(plain, 'Read', { file_path: `${TASKS}/a.md` })).toBe(2);
     expect(sh(plain, 'ls ~/.lark-channel/tasks')).toBe(2);
     expect(sh(plain, '~/.brain/bin/brain members --who ou_abc123')).toBe(2);
+  });
+
+  it('closes what is not a ledger in the OS sandbox', () => {
+    const lc = mkdtempSync(join(tmpdir(), 'lc-'));
+    try {
+      const tasks = join(lc, 'tasks');
+      mkdirSync(join(tasks, 'case'), { recursive: true });
+      mkdirSync(join(tasks, 'dir.md'));
+      writeFileSync(join(tasks, 'a.md'), '');
+      writeFileSync(join(tasks, 'a.json'), '');
+      symlinkSync(join(tasks, 'case'), join(tasks, 'link.md'));
+      const fsOf = (memoryWritable: boolean) =>
+        ownerOnlyGuard({ ...base, larkChannelHome: lc, memoryWritable, sandbox: {} }).sandbox!;
+      expect(fsOf(true).allowRead).toContain(tasks);
+      expect(fsOf(true).denyRead.filter((p) => p.startsWith(tasks)).sort()).toEqual(
+        ['a.json', 'case', 'dir.md', 'link.md'].map((name) => join(tasks, name)),
+      );
+      expect(fsOf(false).denyRead.filter((p) => p.startsWith(tasks))).toEqual([]);
+    } finally {
+      rmSync(lc, { recursive: true, force: true });
+    }
   });
 
   it('opens them for reading only in the OS sandbox, admin runs alone', () => {
