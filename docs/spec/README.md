@@ -12,6 +12,7 @@
 | IM-06 | [按当前飞书消息自动选推理档位](current-turn-effort.md)，覆盖首问和续问，默认只观察。 | [消息流](../../tests/integration/bot/smart-session.test.ts) |
 | IM-07 | 给定普通飞书回复使用卡片模式，当 agent 概括当前事情时，将短标题放到回复卡顶部。运行中未提炼标题时显示「任务回复」，后续标题可随着任务补充更新。标题标记从可见正文和 CoT 过程消息中移除。 | [消息流](../../tests/integration/bot/markdown-stream-startup-failure.test.ts)、[标题解析](../../tests/unit/card/task-title.test.ts) |
 | IM-08 | 给定用户在飞书里打开 `/help`，置顶的 `/eli5` 说明应写明用简短直白的话解释，不用比喻，按需配手绘图。飞书内交付在线文档，其他环境交付单页 HTML。 | [帮助卡](../../tests/unit/card/help-card.test.ts) |
+| IM-09 | 给定飞书消息已收到，当启动准备或启动进程失败时，则在原回复位置说明失败和下一步，隐藏本机路径与错误原文。Codex 启动前查版本超过 5 秒时，自动再查一次，第二次最多等 12 秒。检查成功只执行一次任务，连续超时则告知已重试、任务未执行。其他错误和已启动的任务均不由此重试。 | [启动检查](../../tests/unit/agent/codex-prepare-run.test.ts)、[话题回复](../../tests/integration/bot/topic-quote.test.ts) |
 | CFG-01 | 每个 profile 独立保存回复等偏好。缺失的偏好使用默认值，飞书配置面板和 Web 控制台读取并更新同一份 profile 配置。 | [配置卡测试](../../tests/unit/card/config-card.test.ts)、[控制台测试](../../tests/integration/ui/server.test.ts) |
 | CFG-02 | 给定 Codex 的本地模型列表已过期，当重新打开飞书 `/config` 或 Web 配置页时，bridge 请当前 profile 的 Codex CLI 获取模型列表。更新后的选项可保存并用于运行。CLI 查询失败时沿用本地列表，本地列表不可用时使用内置选项。Codex 改写缓存后，bridge 在下次读取时看到变化。 | [飞书命令测试](../../tests/integration/commands/commands-v1.test.ts)、[模型列表测试](../../tests/unit/agent/models.test.ts) |
 | AUTH-01 | bridge 按请求身份、会话和 profile 策略决定权限。需要授权的按钮点击和工具审批沿用各自的权限与状态检查。 | [访问控制](../../README.zh.md#访问控制)、[卡片分发实现](../../src/card/dispatcher.ts)、[审批卡测试](../../tests/unit/card/approval-cards.test.ts) |

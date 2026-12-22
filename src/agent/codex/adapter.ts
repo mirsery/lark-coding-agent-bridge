@@ -101,17 +101,25 @@ export class CodexAdapter implements AgentAdapter {
     return (await this.checkAvailability()).ok;
   }
 
-  async checkAvailability(): Promise<AgentAvailability> {
+  async checkAvailability(timeoutMs?: number): Promise<AgentAvailability> {
     return checkAgentAvailability({
       agentId: 'codex',
       agentName: 'Codex CLI',
       command: this.binary,
       binaryPath: this.binary,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     });
   }
 
   async prepareRun(opts?: AgentRunOptions): Promise<void> {
-    const availability = await this.checkAvailability();
+    let availability = await this.checkAvailability();
+    // A cold macOS security check can exceed five seconds. Only repeat the
+    // read-only version probe, before any prompt can reach a process.
+    if (!availability.ok && availability.diagnostic.code === 'agent-version-check-timeout') {
+      const retryTimeoutMs = 12_000;
+      log.warn('agent', 'version-check-retry', { agent: this.id, retryTimeoutMs });
+      availability = await this.checkAvailability(retryTimeoutMs);
+    }
     if (!availability.ok) {
       throw new SpawnFailed(
         'codex binary check failed',

@@ -3,6 +3,7 @@ import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema.js';
+import { SpawnFailed } from '../../../src/runtime/errors.js';
 import { SessionStore } from '../../../src/session/store.js';
 import { WorkspaceStore } from '../../../src/workspace/store.js';
 import { FakeAgentAdapter } from '../../helpers/fake-agent.js';
@@ -80,6 +81,36 @@ afterEach(async () => {
   sdkMock.createLarkChannel.mockClear();
   quotaMock.reading = undefined;
   await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
+});
+
+describe('IM-09: startup failure in a new thread', () => {
+  it.each(['timeout', 'prepare', 'spawn'])('replies once without exposing local errors (%s)', async (stage) => {
+    const h = await createHarness({ chatMode: 'group', rawThreadIds: { om_sent_1: 'omt_new' } });
+    h.profileConfig.preferences.forceReplyInThread = true;
+    const secret = '/private/local-path';
+    const run = vi.spyOn(h.agent, 'run');
+    if (stage === 'spawn') {
+      run.mockImplementationOnce(() => { throw new Error(secret); });
+    } else {
+      Object.assign(h.agent, { prepareRun: async () => {
+        if (stage === 'timeout') throw new SpawnFailed(secret, undefined, 'agent-version-check-timeout');
+        throw new Error(secret);
+      } });
+    }
+    await startTestBridge(h);
+    await h.channel.handlers.message?.({
+      ...message({ messageId: 'om_new', rootId: 'om_new', parentId: 'om_new', content: '@Bridge 你好' }),
+      chatType: 'p2p',
+    });
+    await waitFor(() => h.channel.sent.length >= 2);
+    expect(h.channel.sent).toHaveLength(2);
+    expect(h.channel.sent[1]?.options).toMatchObject({ replyTo: 'om_new', replyInThread: true });
+    const notice = JSON.stringify(h.channel.sent[1]?.content);
+    expect(notice).toContain(stage === 'timeout' ? '超时' : '启动失败');
+    if (stage === 'timeout') expect(notice).toContain('重试');
+    expect(notice).not.toContain(secret);
+    expect(run).toHaveBeenCalledTimes(stage === 'spawn' ? 1 : 0);
+  });
 });
 
 describe('topic message quote handling', () => {

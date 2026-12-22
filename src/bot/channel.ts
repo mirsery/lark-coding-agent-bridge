@@ -106,6 +106,7 @@ import type { VcRequestClient } from '../meeting/api';
 import { attachMeetingAgent, summarizeEndedMeeting } from '../meeting/orchestrator';
 import type { RunPolicyAllow, ScopeContext } from '../policy/run-policy';
 import { digestCanonical } from '../policy/fingerprint';
+import { SpawnFailed } from '../runtime/errors';
 import { createOwnerRefreshController } from '../policy/owner';
 import {
   RunExecutor,
@@ -2501,7 +2502,20 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       source: 'im',
       stage: 'submit',
     },
+  }).catch((err: unknown) => {
+    if (!(err instanceof SpawnFailed)) throw err;
+    return err;
   });
+  if (flow instanceof SpawnFailed) {
+    log.fail('run-flow', flow, { scope, code: flow.code });
+    if (batch.every((msg) => deps.recalled?.has(msg.messageId))) return;
+    // Diagnostics can include private paths, arguments and stderr.
+    const markdown = flow.code === 'agent-version-check-timeout'
+      ? '启动前的版本检查超时，自动重试一次后仍未通过。任务未执行，请稍后重发。'
+      : '任务启动失败，请稍后重试。如果仍然失败，请联系管理员检查本机程序。';
+    await channel.send(chatId, { markdown }, sendOpts);
+    return;
+  }
   if (!flow.ok) {
     if (flow.rejectReason.code === 'reconnect-in-progress' && deps.requeueAfterPause?.()) return;
     log.info('run-flow', 'rejected', { scope, code: flow.rejectReason.code });
