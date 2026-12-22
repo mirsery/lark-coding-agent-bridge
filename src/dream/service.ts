@@ -26,9 +26,9 @@ import type { RunExecution, SubmitRunInput } from '../runtime/run-executor';
 import type { SessionCatalog, SessionCatalogEntry } from '../session/catalog';
 import { BRAIN_REVIEW_FILE } from './brain-layout';
 import { acquireDreamLocks, type HeldDreamLocks } from './lock';
-import { buildDreamScopePrompt, type ReferenceNote } from './prompt';
+import { buildDreamScopePrompt, buildStandaloneTasksPrompt, STANDALONE_SCOPE, type DreamScopePrompt, type ReferenceNote } from './prompt';
 import { loadBrainContext, loadReferenceNotes, localDate } from './reference';
-import { loadDreamTasks, tasksForScope, type DreamTask } from './tasks';
+import { readDreamTaskList, standaloneTasks, standaloneTaskTurns, taskCost, tasksForScope, type DreamTask } from './tasks';
 import {
   parseDreamOutput,
   validateDreamProposals,
@@ -67,6 +67,7 @@ import {
   skillsPrBody,
   skillsPrTitle,
   type SessionLegend,
+  type TaskLegend,
 } from './report';
 import {
   cheapDreamGate,
@@ -1213,8 +1214,16 @@ export class DreamService {
     await this.resumeForAuto(url);
     this.noteCatalog();
     const measured = await measureNewInput({ records: this.state.sessions(), settings, read: this.reader() });
-    const material = { scopes: measured.scopes, sessions: measured.sessions, chars: measured.chars };
-    const gate = materialGate({ now, auto, material, since: this.state.autoLedger().lastCompletedAt ?? measured.oldestAt });
+    const tasks = this.pendingStandaloneTasks((await readDreamTaskList(this.deps.knowledge.dir, settings.taskList))?.tasks, settings);
+    const material = {
+      scopes: measured.scopes + (tasks.length > 0 ? 1 : 0),
+      sessions: measured.sessions,
+      chars: tasks.reduce((sum, task) => sum + taskCost(task), measured.chars),
+      ...(tasks.length > 0 ? { tasks: tasks.length } : {}),
+    };
+    const taskSince = Date.parse(tasks[0]?.updated ?? '');
+    const oldestAt = Number.isNaN(taskSince) ? measured.oldestAt : Math.min(taskSince, measured.oldestAt ?? taskSince);
+    const gate = materialGate({ now, auto, material, since: this.state.autoLedger().lastCompletedAt ?? oldestAt });
     if (!gate.ok) return this.noteCheck({ at: now, block: 'material', reason: gate.reason, material });
     const { open: openPrs, unopened } = await this.openDreamPrs(url);
     if (openPrs >= auto.maxOpenPrs) {
@@ -1250,6 +1259,12 @@ export class DreamService {
     }
     this.state.updateAuto({ lastWindowKey: dreamWindowAt(now, auto.window, auto.timezone).key });
     return this.noteCheck({ at: now, started: started.run.id, ...context });
+  }
+
+  /** Listed tasks of no conversation still to be read. A run limited to some scopes reads none. */
+  private pendingStandaloneTasks(tasks: readonly DreamTask[] | undefined, settings: DreamSettings): DreamTask[] {
+    if (!tasks || settings.scopes) return [];
+    return standaloneTasks(tasks, (id) => this.state.isTaskRead(id));
   }
 
   /** Keep the latest check; the stored one is rewritten only when the outcome changes. */
@@ -1389,14 +1404,22 @@ export class DreamService {
     if (signal.aborted) return stopped('游标未移动');
 
     this.noteCatalog();
-    const taskList = await loadDreamTasks(this.deps.knowledge.dir, settings.taskList);
+    const listed = await readDreamTaskList(this.deps.knowledge.dir, settings.taskList);
+    if (listed) this.state.pruneReadTasks(listed.ids, this.now());
+    const taskList = listed?.tasks ?? [];
+    // Tasks of no conversation go first — they are few and short — but never take over half the input.
+    let taskCount = 0;
+    const taskTurns = standaloneTaskTurns(this.pendingStandaloneTasks(taskList, settings), settings.maxInputChars / 2).map((turn) =>
+      turn.map((task) => ({ ref: `T${++taskCount}`, task })),
+    );
+    const taskChars = taskTurns.flat().reduce((sum, { task }) => sum + taskCost(task), 0);
     const selection = await selectDreamInputs({
       records: this.state.sessions(),
-      settings,
+      settings: { ...settings, maxInputChars: settings.maxInputChars - taskChars },
       now: this.now(),
       isBusy: this.deps.isScopeBusy,
       read: this.reader(),
-      priorityScopes: new Set(taskList.filter((task) => !task.distilled).map((task) => task.scope)),
+      priorityScopes: new Set(taskList.flatMap((task) => (task.scope && !task.distilled ? [task.scope] : []))),
     });
     for (const record of selection.idle) this.state.advance(record.key, record.consumed, record.consumedHash, this.now());
     for (const { record, nextConsumed, nextHash } of selection.skipped) {
@@ -1407,14 +1430,14 @@ export class DreamService {
     const sessionsTotal = selection.scopes.reduce((sum, scope) => sum + scope.sessions.length, 0);
     this.state.updateRun(run.id, {
       sessions: sessionsTotal,
-      scopes: selection.scopes.length,
+      scopes: selection.scopes.length + (taskTurns.length > 0 ? 1 : 0),
       exchanges: selection.scopes.reduce(
         (sum, scope) => sum + scope.sessions.reduce((inner, session) => inner + session.exchanges.length, 0),
         0,
       ),
       deferred,
     });
-    if (selection.scopes.length === 0) {
+    if (selection.scopes.length === 0 && taskTurns.length === 0) {
       const note = [resumed, skippedNote, deferred.length > 0 ? `${deferred.length} 个会话延后` : '没有新的已结束会话可整理']
         .filter(Boolean)
         .join('；');
@@ -1436,6 +1459,34 @@ export class DreamService {
     const skillProposals: SkillProposal[] = [];
     const rejected: DreamRejection[] = [];
     const done: DreamScopeInput[] = [];
+    const doneTasks: Array<{ ref: string; task: DreamTask }> = [];
+    let deferredTasks = 0;
+
+    for (const [index, tasks] of taskTurns.entries()) {
+      if (signal.aborted) return stopped('游标未移动');
+      const off = this.switchedOff(run);
+      if (off) return this.finish(run.id, 'cancelled', `${off}，游标未移动`);
+      const remaining = deadline - this.now();
+      const outcome =
+        remaining <= 0
+          ? { error: '超出本轮运行时间' }
+          : await this.propose(
+              `dream:${run.id}:t${index + 1}`,
+              buildStandaloneTasksPrompt({ tasks, profileMemory, referenceNotes, ...(brain ? { brain } : {}) }),
+              { scopeId: STANDALONE_SCOPE, standalone: true },
+              { actor, profileMemory, chatMemory: [], skills, ...(brain ? { brain } : {}), remainingMs: remaining, signal },
+            );
+      if (signal.aborted) return stopped('游标未移动');
+      if ('error' in outcome) {
+        deferredTasks += tasks.length;
+        for (const { task } of tasks) deferred.push({ key: `task:${task.id}`, reason: outcome.error });
+        continue;
+      }
+      additions.push(...outcome.additions);
+      flags.push(...outcome.flags);
+      rejected.push(...outcome.rejected);
+      doneTasks.push(...tasks);
+    }
 
     for (const scope of selection.scopes) {
       if (signal.aborted) return stopped('游标未移动');
@@ -1479,14 +1530,21 @@ export class DreamService {
       skillItems: skillProposals.length,
       rejected: rejected.length,
     });
-    if (done.length === 0) {
-      return this.finish(run.id, 'deferred', `${deferred.length} 个会话延后：${deferred[0]?.reason ?? ''}`);
+    const deferredNote = [
+      deferred.length > deferredTasks ? `${deferred.length - deferredTasks} 个会话延后` : undefined,
+      deferredTasks > 0 ? `${deferredTasks} 个无会话任务延后` : undefined,
+    ]
+      .filter(Boolean)
+      .join('、');
+    if (done.length === 0 && doneTasks.length === 0) {
+      return this.finish(run.id, 'deferred', `${deferredNote}：${deferred[0]?.reason ?? ''}`);
     }
 
     // Draft: a local commit in every target repository, or the batch is dropped.
     const switchedOff = this.switchedOff(run);
     if (switchedOff) return this.finish(run.id, 'cancelled', `${switchedOff}，游标未移动`);
-    const legend = done.flatMap((scope) => scope.sessions.map(sessionLegend));
+    const sessionLegends = done.flatMap((scope) => scope.sessions.map(sessionLegend));
+    const legend = [...doneTasks.map(({ ref, task }) => ({ ref, taskId: task.id, title: task.title })), ...sessionLegends];
     const drafted = await this.draftTargets(run.id, { additions, flags, rejected, skills: skillProposals, legend }, signal);
     if (signal.aborted) {
       this.discardDrafts(run.id, '已取消，草稿作废');
@@ -1504,7 +1562,11 @@ export class DreamService {
 
     // The 梦境名单 ledgers the agent was shown: marked 已提炼 once this batch's PR is merged from the card.
     const ledgers = [
-      ...new Set(done.flatMap((scope) => tasksForScope(taskList, scope.scopeId)).map((task) => task.ledger ?? task.id)),
+      ...new Set(
+        [...doneTasks.map(({ task }) => task), ...done.flatMap((scope) => tasksForScope(taskList, scope.scopeId))].map(
+          (task) => task.ledger ?? task.id,
+        ),
+      ),
     ];
     if (ledgers.length > 0) this.state.updateRun(run.id, { ledgers });
 
@@ -1518,6 +1580,7 @@ export class DreamService {
         scope.sessions.map((session) => ({ key: session.record.key, consumed: session.nextConsumed, hash: session.nextHash })),
       ),
       drafted.published,
+      doneTasks.map(({ task }) => task.id),
     );
     // Marks are only worth a card once their draft is kept for good.
     this.state.addReviews(drafted.reviews);
@@ -1538,11 +1601,12 @@ export class DreamService {
     const summary = [
       budget < 1 ? '读不到额度，按一半预算运行' : undefined,
       resumed,
-      `${done.length} 个范围、${legend.length} 个会话`,
+      `${done.length} 个范围、${sessionLegends.length} 个会话`,
+      doneTasks.length > 0 ? `${doneTasks.length} 个无会话任务` : undefined,
       `记忆 / 笔记 ${additions.length + flags.length} 条，skill ${skillProposals.length} 个，未采纳 ${rejected.length} 条`,
       targets.length === 0 ? '没有值得提交的内容' : undefined,
       skippedNote,
-      deferred.length > 0 ? `${deferred.length} 个会话延后` : undefined,
+      deferredNote || undefined,
       problems.length > 0 ? problems.map((target) => `${target.label}：${target.error}`).join('；') : undefined,
     ]
       .filter(Boolean)
@@ -1578,12 +1642,30 @@ export class DreamService {
       longTasks: ctx.longTasks,
       ...(ctx.brain ? { brain: { indexes: ctx.brain.indexes, sections: ctx.brain.sections } } : {}),
     });
-    const answer = await this.runAgent(`dream:${batch}:${ordinal + 1}`, built.prompt, ctx.actor, ctx.remainingMs, ctx.signal);
+    return this.propose(`dream:${batch}:${ordinal + 1}`, built, { scopeId: scope.scopeId }, ctx);
+  }
+
+  /** One agent turn on a built prompt, its answer checked against what the prompt gave it. */
+  private async propose(
+    runScope: string,
+    built: DreamScopePrompt,
+    from: { scopeId: string; standalone?: boolean },
+    ctx: {
+      actor: DreamActor;
+      profileMemory: MemoryEntry[];
+      chatMemory: MemoryEntry[];
+      skills: SkillSummary[];
+      brain?: BrainContext;
+      remainingMs: number;
+      signal: AbortSignal;
+    },
+  ): Promise<ReturnType<typeof validateDreamProposals> | { error: string }> {
+    const answer = await this.runAgent(runScope, built.prompt, ctx.actor, ctx.remainingMs, ctx.signal);
     if ('error' in answer) return answer;
     const parsed = parseDreamOutput(answer.text);
     if ('error' in parsed) return { error: `模型输出不合格：${parsed.error}` };
     return validateDreamProposals(parsed, {
-      scopeId: scope.scopeId,
+      ...from,
       refs: built.refs,
       profileMemory: ctx.profileMemory,
       chatMemory: ctx.chatMemory,
@@ -1703,7 +1785,7 @@ export class DreamService {
       flags: MemoryFlag[];
       rejected: DreamRejection[];
       skills: SkillProposal[];
-      legend: SessionLegend[];
+      legend: Array<SessionLegend | TaskLegend>;
     },
     signal: AbortSignal,
   ): Promise<{ blocked: boolean; published: string[]; reviews: DreamReviewItem[] }> {
@@ -1729,7 +1811,7 @@ export class DreamService {
 
   private async draftKnowledge(
     id: string,
-    input: { additions: MemoryAddition[]; flags: MemoryFlag[]; rejected: DreamRejection[]; legend: SessionLegend[] },
+    input: { additions: MemoryAddition[]; flags: MemoryFlag[]; rejected: DreamRejection[]; legend: Array<SessionLegend | TaskLegend> },
     signal: AbortSignal,
   ): Promise<{ target: DreamTarget; reviews: DreamReviewItem[] }> {
     const none = (target: DreamTarget) => ({ target, reviews: [] });
@@ -1811,7 +1893,7 @@ export class DreamService {
     id: string,
     proposals: SkillProposal[],
     rejected: DreamRejection[],
-    legend: SessionLegend[],
+    legend: Array<SessionLegend | TaskLegend>,
     signal: AbortSignal,
   ): Promise<{ blocked: boolean; published: string[] }> {
     const profileConfig = this.deps.profileConfig();

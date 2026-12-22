@@ -409,7 +409,8 @@ export interface DreamTuning {
   /**
    * Knowledge-repo-relative `.json` task list (梦境名单, e.g. `notes/dream-list.json`
    * written by the brain's `dream-list` script from task ledgers). A scope's run
-   * reads the entries registered for that scope as extra material to distill.
+   * reads the entries registered for that scope as extra material to distill;
+   * entries with `scope: null` belong to no conversation and get a batch of their own.
    */
   taskList?: string;
   /**

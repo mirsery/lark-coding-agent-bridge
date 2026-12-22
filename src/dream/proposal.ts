@@ -140,6 +140,12 @@ export interface ValidateContext {
   skills: readonly SkillSummary[];
   /** Already proposed in an earlier batch (merged, open or rejected). */
   isPublished: (hash: string) => boolean;
+  /**
+   * The input was listed tasks of no conversation: notes somebody wrote, with
+   * no admin's words behind them. They may become pages read on demand and
+   * marks on such pages — never memory every turn is given, nor skills.
+   */
+  standalone?: boolean;
   /** `dreamTuning.layout`; absent: `bridge`. */
   layout?: 'bridge' | 'brain';
   /** Brain layout only: what a proposal may point at. */
@@ -199,6 +205,10 @@ export function validateDreamProposals(
   }
 
   for (const item of raw.skills) {
+    if (ctx.standalone) {
+      reject('skill', '没有会话的任务不产出 skill');
+      continue;
+    }
     if (out.skills.length >= MAX_SKILLS_PER_SCOPE) {
       reject('skill', `超过每个会话范围 ${MAX_SKILLS_PER_SCOPE} 个的上限`);
       continue;
@@ -235,6 +245,9 @@ function validateMemoryItem(
   if (secret) return { error: `疑似包含凭证（${secret}）` };
 
   const action = item.action;
+  if (ctx.standalone && (item.target === 'chat' || item.target === 'profile' || item.ids !== undefined)) {
+    return { error: '没有会话的任务不能新增或改动每轮常驻的记忆' };
+  }
   if (action === 'add') {
     if (!text) return { error: '新增条目缺少内容' };
     let target = item.target;

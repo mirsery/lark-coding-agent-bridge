@@ -386,6 +386,104 @@ describe('DreamService', { timeout: TIMEOUT }, () => {
     expect(plain).not.toContain('long_tasks');
   });
 
+  describe('listed tasks of no conversation (KNOW-08)', () => {
+    const task = (id: string, patch: Record<string, unknown> = {}) => ({
+      id,
+      title: `任务 ${id}`,
+      ledger: `tracker:task/${id}`,
+      scope: null,
+      status: '已完成',
+      distill: '待提炼',
+      digest: `- ${id} 的结论（实测）`,
+      updated: '2026-10-10',
+      ...patch,
+    });
+    const writeList = async (h: Awaited<ReturnType<typeof harness>>, tasks: unknown[]) => {
+      await mkdir(join(h.store.dir, 'notes'), { recursive: true });
+      await writeFile(join(h.store.dir, 'notes', 'dream-list.json'), JSON.stringify({ version: 1, tasks }));
+    };
+    const runOnce = async (h: Awaited<ReturnType<typeof harness>>) => {
+      const started = await h.service.start({ id: 'ou-admin' });
+      if ('error' in started) throw new Error(started.error);
+      await h.service.idle();
+      return h.service.runs()[0]!;
+    };
+    const note = (prompt: string) => {
+      const ref = prompt.includes('<tasks>') ? 'T1' : 'S1#1';
+      return JSON.stringify({ memory: [{ action: 'add', target: 'note', note: 'build', text: `${ref} 的经验`, reason: 'r', sources: [ref] }] });
+    };
+    const tuning = { taskList: 'notes/dream-list.json' };
+
+    it('reads them without any conversation, drafts notes and never offers them again, even with the PR closed', async () => {
+      const h = await harness({ tuning, answer: note });
+      await writeList(h, [task('a1'), task('a2', { status: '进行中' })]);
+      const run = await runOnce(h);
+      expect(run).toMatchObject({ status: 'succeeded', scopes: 1, sessions: 0, ledgers: ['a1'] });
+      expect(run.note).toContain('1 个无会话任务');
+      expect(h.prompts).toHaveLength(1);
+      expect(h.prompts[0]).toContain('a1 的结论');
+      expect(h.prompts[0]).not.toContain('a2 的结论');
+      expect(await showFile(h.knowledgeRemote, `dream/${run.id}`, 'notes/tasks/build.md')).toContain('T1 的经验');
+      expect(run.targets[0]!.body).toContain('T1：任务「任务 a1」（`a1`），不属于任何会话');
+
+      // The PR was closed unmerged: nobody marks the entry, it stays 待提炼 in the list — with more points, even.
+      process.env.FAKE_GH_PR_VIEW = JSON.stringify({ state: 'CLOSED', baseRefName: 'main' });
+      await writeList(h, [task('a1', { digest: '- a1 的结论（实测）\n- 又补了一条' })]);
+      const again = await h.restart();
+      await again.start({ id: 'ou-admin' });
+      await again.idle();
+      expect(again.runs()[0]!.note).toContain('没有新的');
+      expect(h.prompts).toHaveLength(1);
+    });
+
+    it('keeps what was read when the list cannot be read or the task leaves it for a while', async () => {
+      const h = await harness({ tuning, answer: note });
+      await writeList(h, [task('a1')]);
+      await runOnce(h);
+      await writeFile(join(h.store.dir, 'notes', 'dream-list.json'), '{broken');
+      h.clock.now += 400 * 24 * HOUR;
+      await runOnce(h);
+      await writeList(h, [task('a1')]);
+      await runOnce(h);
+      expect(h.prompts).toHaveLength(1);
+    });
+
+    it('reads a task again when the turn failed, next to conversations that went through', async () => {
+      let broken = true;
+      const h = await harness({ tuning, answer: (prompt) => (broken && prompt.includes('<tasks>') ? 'no json' : note(prompt)) });
+      await writeList(h, [task('a1')]);
+      talk(h, 's-1');
+      const first = await runOnce(h);
+      expect(first).toMatchObject({ status: 'succeeded', scopes: 2, sessions: 1 });
+      expect(first.note).toContain('1 个无会话任务延后');
+      broken = false;
+      const second = await runOnce(h);
+      expect(second.note).toContain('1 个无会话任务');
+      expect(second.ledgers).toEqual(['a1']);
+      expect(h.prompts).toHaveLength(3);
+    });
+
+    it('reads none without a task list, or when the run is limited to some scopes', async () => {
+      const plain = await harness({ answer: note });
+      await writeList(plain, [task('a1')]);
+      expect((await runOnce(plain)).note).toContain('没有新的');
+      plain.appConfig.preferences!.dreamTuning = { ...plain.appConfig.preferences!.dreamTuning, ...tuning, scopes: ['oc_team'] };
+      expect((await runOnce(plain)).note).toContain('没有新的');
+      expect(plain.prompts).toHaveLength(0);
+      await plain.restart(); // disposing flushes the state file
+      expect(JSON.parse(await readFile(join(root, 'profile', 'dream-state.json'), 'utf8'))).not.toHaveProperty('readTasks');
+    });
+
+    it('counts them as one scope of new material for 自动整理', async () => {
+      const h = await harness({ tuning, answer: note, auto: { minScopes: 2 } });
+      await writeList(h, [task('a1'), task('a2')]);
+      expect(await h.service.checkAuto()).toMatchObject({ block: 'material', material: { scopes: 1, sessions: 0, tasks: 2 } });
+      talk(h, 's-1');
+      expect(await h.service.checkAuto()).toMatchObject({ started: expect.any(String), material: { scopes: 2, sessions: 1, tasks: 2 } });
+      await h.service.idle();
+    });
+  });
+
   it('keeps an unopened PR for a retry and opens it on the next run', async () => {
     const h = await harness({ answer: () => JSON.stringify({ memory: [{ action: 'add', target: 'chat', text: '一条事实', reason: 'r', sources: ['S1#1'] }] }) });
     talk(h, 'sess-1');

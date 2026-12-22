@@ -386,7 +386,7 @@ export interface DreamAutoCheck {
   started?: string;
   block?: string;
   reason?: string;
-  material?: { scopes: number; sessions: number; chars: number; fallback?: boolean };
+  material?: { scopes: number; sessions: number; chars: number; tasks?: number; fallback?: boolean };
   openPrs?: number;
   quota?: { percent: number; label: string } | { unknown: true };
 }
