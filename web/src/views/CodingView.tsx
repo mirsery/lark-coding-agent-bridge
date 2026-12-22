@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ExternalLink, MessageSquare } from "lucide-react";
 import { apiGet, apiPost } from "@/lib/api";
-import type { CodingJob, CodingPhase, CodingProject, CodingProjectItem, CodingTask, CodingWorktree, MonitorInfo, ProjectItemState, ProjectMode } from "@/lib/types";
+import type { CodingBoardInfo, CodingJob, CodingPhase, CodingProject, CodingProjectItem, CodingTask, CodingWorker, CodingWorktree, MonitorInfo, ProjectItemState, ProjectMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Card, CardContent } from "@/components/ui/card";
 
@@ -361,6 +361,37 @@ function ProjectsSection({ projects, reload }: { projects: CodingProject[]; relo
 }
 
 /** 编码任务: discovered worktrees, builds, PRs and sessions, grouped by Jira key. */
+/** Build machines: online or not, what they are building, and why one is offline. */
+function WorkersSection({ workers, queue, error, now }: { workers: CodingWorker[]; queue: CodingBoardInfo["queue"]; error?: string; now: number }) {
+  if (!workers.length && !error) return null;
+  return (
+    <section aria-label="编译机" className="space-y-2">
+      <h3 className="text-sm font-medium">编译机 <span className="text-xs font-normal text-muted-foreground">{workers.filter((w) => w.online).length}/{workers.length} 在线</span></h3>
+      {error && <p className="text-sm text-destructive">{error}</p>}
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        {workers.map((w) => {
+          const jobs = queue.filter((q) => q.state === "running" && q.worker === w.name);
+          const spec = [w.load !== undefined && w.cores ? `负载 ${w.load.toFixed(1)}/${w.cores} 核` : "", w.memoryGb ? `内存 ${w.memoryGb}G` : ""].filter(Boolean).join(" · ");
+          return (
+            <Card key={w.name}><CardContent className="space-y-1 p-3">
+              <div className="flex items-center gap-2">
+                <span aria-hidden className={cn("size-2 rounded-full", w.online === null ? "bg-muted-foreground" : w.online ? "bg-emerald-500" : "bg-red-500")} />
+                <span className="min-w-0 truncate text-sm font-medium">{w.type === "local" ? "本机" : w.name}</span>
+                <span className={cn("ml-auto shrink-0 text-xs", w.online === null ? "text-muted-foreground" : w.online ? "text-emerald-600 dark:text-emerald-400" : "text-red-600 dark:text-red-400")}>{w.online === null ? "检测中" : w.online ? "在线" : "离线"}</span>
+              </div>
+              {w.online === false
+                ? <p className="text-xs text-muted-foreground">{w.reason ?? "连不上"} · {w.lastSeenAt ? `最后在线 ${clock(w.lastSeenAt, now)}` : "还没连上过"}</p>
+                : <p className="text-xs text-muted-foreground">{[w.online ? (w.busy ? `构建中 ${w.busy}/${w.slots}` : `空闲 ${w.slots} 槽位`) : "", spec].filter(Boolean).join(" · ") || "等待首次探测"}</p>}
+              {jobs.map((q) => <p key={q.path} className="truncate text-xs text-sky-600 dark:text-sky-400">▶ {q.name}{q.startedAt ? ` ${elapsed(now - q.startedAt)}` : ""}</p>)}
+              {w.downUntil && <p className="text-xs text-amber-600 dark:text-amber-400">{clock(w.downUntil, now)} 前不派活</p>}
+            </CardContent></Card>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
 export function CodingView() {
   const [info, setInfo] = useState<MonitorInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -409,6 +440,7 @@ export function CodingView() {
           {board.error && <p className="text-sm text-destructive">{board.error}</p>}
           {board.loading && <p className="text-sm text-muted-foreground">首次扫描仓库中，稍后自动刷新…</p>}
           <ProjectsSection projects={board.projects ?? []} reload={load} />
+          <WorkersSection workers={board.workers ?? []} queue={board.queue} error={board.workersError} now={now} />
           <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
             {[
               { n: board.tasks.length, label: "进行中任务", tone: "" },
@@ -435,9 +467,10 @@ export function CodingView() {
               {board.queue.length > 0 && (
                 <div className="space-y-1 border-b border-border bg-muted/40 px-4 py-2 text-xs">
                   {board.queue.map((q) => (
-                    <div key={q.path} className="flex items-center gap-2">
+                    <div key={`${q.path}:${q.state}:${q.worker ?? ""}`} className="flex items-center gap-2">
                       <span className={q.state === "running" ? "text-sky-600" : "text-amber-600"}>{q.state === "running" ? "▶ 持锁" : `◌ 排队第 ${q.position ?? "?"} 位`}</span>
                       <span className="font-medium">{q.name}</span>
+                      {q.worker && q.worker !== "local" && <span className="rounded border px-1 text-muted-foreground">{q.worker}</span>}
                       <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{q.cmd}</span>
                       {q.state === "running" && q.startedAt && <span className="text-sky-600">{elapsed(now - q.startedAt)}</span>}
                     </div>

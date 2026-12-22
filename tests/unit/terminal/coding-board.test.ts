@@ -10,6 +10,7 @@ const board: CodingBoardSnapshot = {
   counts: { 构建中: 1, '等 review': 1 },
   idle: 2,
   queue: [{ name: '8387-fields', path: '/w/8387-fields', state: 'running', cmd: 'mvnd -q install', startedAt: now - 89_000 }],
+  workers: [],
   merged: [{ key: 'ANTELOPE-8404', title: '电价', worktrees: ['/w/8404'] }],
   projects: [],
   tasks: [
@@ -25,6 +26,23 @@ const board: CodingBoardSnapshot = {
 const snap = { now, host: 'h', cores: 1, load: 0, bots: [], codingBoard: board } as MonitorSnapshot;
 
 describe('coding board page', () => {
+  it('lists build machines with online state, slot use and why one is offline', () => {
+    const workers: CodingBoardSnapshot['workers'] = [
+      { name: 'macmini', type: 'ssh', online: true, cores: 10, load: 1.52, memoryGb: 32, slots: 2, busy: 1 },
+      { name: 'laptop', type: 'ssh', online: false, reason: '连接超时（睡眠、关机或断网）', lastSeenAt: now - 3_600_000, slots: 1, busy: 0 },
+      { name: 'spare', type: 'ssh', online: null, slots: 1, busy: 0 },
+      { name: 'local', type: 'local', online: true, cores: 8, load: 2, slots: 1, busy: 0 },
+    ];
+    const queue = [{ ...board.queue[0]!, worker: 'macmini' }];
+    const out = renderCodingBoard({ ...snap, codingBoard: { ...board, workers, queue } }, 140, 40, { cursor: 0, expanded: false }, false);
+    expect(out).toContain('编译机  2/4 在线');
+    expect(out).toMatch(/● macmini\s+在线\s+构建中 1\/2 · 负载 1\.5\/10 核 · 内存 32G/);
+    expect(out).toMatch(/✗ laptop\s+离线\s+连接超时（睡眠、关机或断网） · 最后在线 12:45/);
+    expect(out).toMatch(/◌ spare\s+检测中/);
+    expect(out).toMatch(/● 本机\s+在线\s+空闲 1 槽位/);
+    expect(out).toContain('[macmini] mvnd -q install');
+  });
+
   it('shows the queue, grouped worktrees, merged leftovers and fits the window', () => {
     const out = renderCodingBoard(snap, 140, 40, { cursor: 0, expanded: false }, false);
     expect(out).toContain('▶ 持锁');
