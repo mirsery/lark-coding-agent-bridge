@@ -89,10 +89,12 @@ class Machine:
         f.parent.mkdir(parents=True)
         f.write_text('name = "Bot"\nowner = "Alice"\naddress = "Alice"\n')
 
-    def run(self, repo, *args):
-        env = {'HOME': str(self.home), 'PATH': str(self.path), 'LANG': 'en_US.UTF-8', 'PYTHONUTF8': '1'}
+    def env(self, **extra):
+        return {'HOME': str(self.home), 'PATH': str(self.path), 'LANG': 'en_US.UTF-8', 'PYTHONUTF8': '1', **extra}
+
+    def run(self, repo, *args, stdin=None, **env):
         return subprocess.run([str(self.path / 'python3'), str(repo / 'bin' / 'brain'), *args],
-                              capture_output=True, text=True, env=env, cwd=self.root)
+                              capture_output=True, text=True, env=self.env(**env), cwd=self.root, input=stdin)
 
     def read(self, rel):
         return (self.home / rel).read_text()

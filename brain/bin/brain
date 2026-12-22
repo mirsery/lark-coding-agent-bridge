@@ -8,6 +8,7 @@
   brain install --agent codex      # 装进 Codex
   brain install -n                 # 只预览要做的改动
   brain sync                       # 拉最新版本，把本机新写的记忆推回仓库
+  brain autosync install           # 这台机器改成每 30 分钟自动同步记忆、不再弹窗；status 看状态，uninstall 停用（macOS）
   brain install --ops              # 同时装 brain.toml 里标为 ops 的管理员 / 主人技能插件
   brain doctor                     # 检查缺什么：命令、凭证、版本、残留旧文件、技能重复加载
   brain whoami --register          # 用本机飞书登录登记本机身份（终端里技能脚本按它判断权限）
@@ -25,7 +26,7 @@
 """
 import argparse, concurrent.futures as cf, csv, datetime as dt, json, os, re, subprocess, sys, tempfile, time
 
-TOOL_VERSION = '1.0.0'   # 改了随 bridge 分发的文件（bin/brain、hooks/brain-sync-ask.sh）就加
+TOOL_VERSION = '1.1.0'   # 改了随 bridge 分发的文件（bin/brain、hooks/brain-sync-ask.sh）就加
 
 if sys.version_info < (3, 11):   # tomllib 从 3.11 起自带
     sys.exit(f'brain 需要 Python 3.11 或更新的版本，现在用的是 {".".join(map(str, sys.version_info[:3]))}（{sys.executable}）。'
@@ -329,7 +330,7 @@ def cmd_compare(a, b):
 
 # ---------------------------------------------------------------- install / sync / doctor
 
-import glob, shutil, tomllib
+import contextlib, glob, plistlib, shutil, signal, tomllib
 
 HOME = os.path.expanduser('~')
 LINK = os.environ.get('BRAIN_LINK', os.path.join(HOME, '.brain'))          # 规则里统一写 ~/.brain/...
@@ -343,9 +344,9 @@ def manifest():
         return tomllib.load(f)
 
 
-def protected_paths():
+def protected_paths(m=None):
     """只能走 PR 的路径前缀。brain.toml 决定装什么、跑什么钩子，总在里面。"""
-    return (*manifest().get('sync', {}).get('protected', PROTECTED), 'brain.toml')
+    return (*(m or manifest()).get('sync', {}).get('protected', PROTECTED), 'brain.toml')
 
 
 def tilde(path):
@@ -485,7 +486,7 @@ def entry_text(m, agent, inline, persona=None):
             f'- 长期记忆在 `{tilde(os.path.join(ROOT, mem["dir"]))}/`，索引是其中的 `MEMORY.md`'
             + (f'；案例在 `{tilde(os.path.join(ROOT, lessons))}/`。\n' if lessons else '。\n') +
             f'- 新记忆{words.get("memory_rule", "")}写到{"这两个目录" if lessons else "这个目录"}。默认不推回仓库：会话第一次写了记忆，'
-            '这一轮结束时弹窗问要不要推，10 秒不选就不推（bridge 里由 bridge 定时同步）；'
+            '这一轮结束时弹窗问要不要推，10 秒不选就不推（bridge 里由 bridge 定时同步；开了 `brain autosync` 的机器每 30 分钟自动推，不弹窗）；'
             f'没推的可以之后手动 `brain sync`。{review}\n')
     plugs = m.get('plugins', [])
     if plugs or m.get('knowledge'):
@@ -1034,7 +1035,7 @@ def ask_sync(files, agent):
 def hook_sync(payload):
     """Stop 钩子调用（钩子脚本已放到后台）：默认不同步。会话第一次写了记忆时弹窗问一次，
     选「同步」就推这个会话改的文件，之后每轮自动推；选「不同步」或超时，这个会话不再问、不再推。"""
-    if bridge_managed():
+    if bridge_managed() or autosync_on():
         return
     sid = re.sub(r'[^\w.-]', '_', str(payload.get('session_id') or ''))
     if not sid:
@@ -1048,26 +1049,24 @@ def hook_sync(payload):
     decision = open(mark).read().strip() if os.path.exists(mark) else ''
     if decision == 'skip':
         return
-    import fcntl
-    lock = open(os.path.join(STATE, 'sync.lock'), 'w')
-    fcntl.flock(lock, fcntl.LOCK_EX)   # 多个会话同时结束时排队，免得同时弹窗、抢 git 锁
-    files = session_files(payload.get('transcript_path'))
-    if not files:
-        return
-    agent = 'Codex' if '.codex' in str(payload.get('transcript_path')) else 'Claude Code'
-    stamp = f'[{dt.datetime.now():%Y-%m-%d %H:%M:%S}] 会话 {sid[:8]}'
-    if decision != 'sync':
-        ok = ask_sync(files, agent)
-        with open(mark, 'w') as f:
-            f.write('sync' if ok else 'skip')
-        if not ok:
-            print(f'{stamp} 选了不同步（或超时）：{", ".join(files)}')
+    with sync_lock():   # 多个会话同时结束时排队，免得同时弹窗、抢 git 锁
+        files = session_files(payload.get('transcript_path'))
+        if not files:
             return
-    print(f'{stamp} 同步 {len(files)} 个文件')
-    try:
-        sync_once(only=files)
-    except SystemExit as e:
-        print(e)
+        agent = 'Codex' if '.codex' in str(payload.get('transcript_path')) else 'Claude Code'
+        stamp = f'[{dt.datetime.now():%Y-%m-%d %H:%M:%S}] 会话 {sid[:8]}'
+        if decision != 'sync':
+            ok = ask_sync(files, agent)
+            with open(mark, 'w') as f:
+                f.write('sync' if ok else 'skip')
+            if not ok:
+                print(f'{stamp} 选了不同步（或超时）：{", ".join(files)}')
+                return
+        print(f'{stamp} 同步 {len(files)} 个文件')
+        try:
+            sync_once(only=files)
+        except SystemExit as e:
+            print(e)
 
 
 def cmd_sync(args):
@@ -1080,7 +1079,8 @@ def cmd_sync(args):
         with open(os.path.join(STATE, 'sync.log'), 'a') as log:
             sys.stdout = sys.stderr = log
             return hook_sync(payload)
-    sync_once()
+    with sync_lock():
+        sync_once()
     refresh_skills_and_knowledge()
 
 
@@ -1118,6 +1118,10 @@ def refresh_skills_and_knowledge():
             checkout(k['repo'], os.path.join(KNOWLEDGE, k['name']), k.get('pin'), plan, '部门知识库')
 
 
+def sync_message():
+    return f'brain: sync {os.uname().nodename.split(".")[0]} {dt.datetime.now():%Y-%m-%d %H:%M}'
+
+
 def sync_once(only=None):
     """提交记忆改动、拉取、推送。only：只提交这些文件（钩子按会话推），其余改动原样留在本机。"""
     free, blocked = dirty_paths()
@@ -1125,8 +1129,7 @@ def sync_once(only=None):
         free, blocked = [p for p in free if p in only], []
     if free:
         git('add', '--', *free, check=True)
-        git('commit', '-q', '-m', f'brain: sync {os.uname().nodename.split(".")[0]} {dt.datetime.now():%Y-%m-%d %H:%M}',
-            '--', *free, check=True)
+        git('commit', '-q', '-m', sync_message(), '--', *free, check=True)
         print(f'提交 {len(free)} 个记忆文件')
     r = git('pull', '-q', '--rebase', '--autostash')
     if r.returncode:
@@ -1135,6 +1138,560 @@ def sync_once(only=None):
     print('已推送' if r.returncode == 0 else '推送失败：' + r.stderr.strip())
     if blocked:
         print('以下是原则 / 规则 / 脚本的改动，没有直接推，请开 PR：\n  ' + '\n  '.join(blocked))
+
+
+# ---------- 自动同步：按机器开启，launchd 每 30 分钟拉取并推回记忆，开启后不再弹窗 ----------
+AUTOSYNC = os.path.join(os.environ.get('XDG_CONFIG_HOME', os.path.join(HOME, '.config')), 'brain', 'autosync.json')
+AUTOSYNC_STATE = os.path.join(STATE, 'autosync-state.json')
+AUTOSYNC_LOG = os.path.join(STATE, 'autosync.log')
+AUTOSYNC_WORK = os.path.join(STATE, 'autosync-work')   # 变基用的临时 worktree
+AUTOSYNC_LABEL = 'ai.lark-channel-bridge.brain-autosync'
+AUTOSYNC_PLIST = os.path.join(HOME, 'Library', 'LaunchAgents', AUTOSYNC_LABEL + '.plist')
+AUTOSYNC_MINUTES = 30
+NET_TIMEOUT = 120      # 每条网络命令最多等多久（秒）
+LOCAL_TIMEOUT = 60
+LOCK_WAIT = 60         # 别的同步在跑时等多久，等不到就下一轮再来
+FIRST_ROUND_WAIT = 90  # 安装后等第一轮结果多久
+REMIND_AFTER = 86400   # 同一个问题隔多久再提醒一次
+SETTLES_ITSELF = ('network', 'busy', 'overlap', 'rejected', 'local')   # 常常自己会好，连续两轮才提醒
+
+
+class SyncProblem(Exception):
+    """这一轮没能完整同步。key 用来认「同一个问题」，text 给人看。"""
+
+    def __init__(self, key, text):
+        super().__init__(text)
+        self.key, self.text = key, text
+
+
+def read_json(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            got = json.load(f)
+        return got if isinstance(got, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + '.tmp', 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(path + '.tmp', path)
+
+
+def same_path(a, b):
+    return os.path.realpath(a) == os.path.realpath(b)
+
+
+def autosync_on():
+    """本机给这个仓库开了自动同步。任务文件被人删掉时不算开着，弹窗照旧，免得两头都不推。"""
+    repo = read_json(AUTOSYNC).get('repo')
+    return bool(repo) and same_path(repo, ROOT) and os.path.exists(AUTOSYNC_PLIST)
+
+
+def bridge_syncs():
+    """仓库由本机 bridge 同步：就在 profile 目录里，或 profile 的知识库目录链到了这里。"""
+    root = os.environ.get('LARK_CHANNEL_HOME', os.path.join(HOME, '.lark-channel'))
+    return bridge_managed() or any(same_path(d, ROOT) for d in glob.glob(os.path.join(root, 'profiles', '*', 'knowledge')))
+
+
+BRIDGE_SYNCS = '这个仓库由本机的 bridge 定时同步，不能再开自动同步，免得两套同时跑'
+
+
+@contextlib.contextmanager
+def sync_lock(wait=None):
+    """同一时间只跑一个同步：自动同步、手动 brain sync 和弹窗用同一把锁。wait：最多等几秒，None 为一直等。"""
+    import fcntl
+    os.makedirs(STATE, exist_ok=True)
+    with open(os.path.join(STATE, 'sync.lock'), 'w') as f:
+        end = None if wait is None else time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if end is None:
+                    print('另一个同步正在跑，等它结束', flush=True)
+                    fcntl.flock(f, fcntl.LOCK_EX)
+                    break
+            if time.monotonic() >= end:
+                raise SyncProblem('busy', '另一个同步一直没结束，这一轮没跑')
+            time.sleep(0.5)
+        yield
+
+
+def bg_git(*a, cwd=None, timeout=None):
+    """后台跑 git：不等人输入，超时连同它起的 ssh 一起停掉（先 SIGTERM，让 git 自己删锁文件）。"""
+    ssh = os.environ.get('GIT_SSH_COMMAND') or git('config', 'core.sshCommand').stdout.strip() or 'ssh'
+    env = {**os.environ, 'LC_ALL': 'C', 'GIT_TERMINAL_PROMPT': '0', 'GIT_ASKPASS': 'true', 'GCM_INTERACTIVE': 'never',
+           'GIT_LITERAL_PATHSPECS': '1',
+           'GIT_SSH_COMMAND': f'{ssh} -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15'}
+    p = subprocess.Popen(['git', '-C', cwd or ROOT, '-c', 'commit.gpgSign=false', *a], env=env, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8', errors='surrogateescape',
+                         start_new_session=True)
+
+    def stop():
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(p.pid, sig)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                p.communicate(timeout=5)
+                return
+
+    timeout = timeout or LOCAL_TIMEOUT
+    try:
+        out, err = p.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(a, p.returncode, out, err)
+    except subprocess.TimeoutExpired:
+        stop()
+        return subprocess.CompletedProcess(a, 124, '', f'git {a[0]} timed out（{timeout} 秒没完成）')
+    except BaseException:   # 任务被停掉
+        stop()
+        raise
+
+
+def git_ok(*a, **kw):
+    r = bg_git(*a, **kw)
+    if r.returncode:
+        raise SyncProblem('local', f'git {a[0]} 失败：{git_error(r.stderr)}')
+    return r.stdout
+
+
+def git_error(stderr):
+    """git 报错里最有用的一行，去掉地址里的账号密码。"""
+    lines = [x.strip() for x in re.sub(r'://[^/@\s]+@', '://***@', stderr).splitlines() if x.strip()]
+    return next((x for x in lines if re.match(r'(fatal|error):|.*(rejected|denied)', x)), lines[0] if lines else '没有说明')[:300]
+
+
+REJECTED = re.compile(r'\[rejected\]|non-fast-forward|fetch first|cannot lock ref|failed to update ref', re.I)
+
+
+def net_problem(what, stderr):
+    msg = git_error(stderr)
+    if REJECTED.search(stderr):
+        return SyncProblem('rejected', f'{what}时远程又有新提交，试了几次都没赶上，下一轮再试')
+    if re.search(r'remote rejected|pre-receive hook|protected branch', stderr, re.I):
+        return SyncProblem('refused', f'远程不接受推送：{msg}')
+    if re.search(r'Permission denied|Authentication failed|could not read (Username|Password)|terminal prompts disabled|'
+                 r'Host key verification|returned error: 40[13]|Repository not found', stderr, re.I):
+        return SyncProblem('auth', f'{what}时认证失败，检查本机的 SSH 密钥或 git 凭证：{msg}')
+    return SyncProblem('network', f'{what}失败，多半是网络不通：{msg}')
+
+
+def names(z):
+    return [x for x in z.split('\0') if x]
+
+
+def some(paths):
+    return '、'.join(paths[:5]) + (f' 等 {len(paths)} 个' if len(paths) > 5 else '')
+
+
+def main_ref():
+    """(主分支名, 它的远端跟踪分支)"""
+    head = git('symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD').stdout.strip()
+    name = head.removeprefix('origin/') or 'main'
+    return name, f'refs/remotes/origin/{name}'
+
+
+def memory_filter(upstream):
+    """判断一个路径能不能自动推。目录看远端主分支上的 brain.toml：本地那份可能有还没审过的改动。"""
+    try:
+        m = tomllib.loads(git_ok('show', f'{upstream}:brain.toml'))
+    except tomllib.TOMLDecodeError as e:
+        raise SyncProblem('config', f'远程的 brain.toml 读不懂：{e}')
+    dirs = [os.path.normpath(d) for d in (m.get('memory', {}).get('dir'), m.get('memory', {}).get('lessons')) if d]
+    if not dirs or any(os.path.isabs(d) or d.split('/')[0] in ('.', '..', '.git') for d in dirs):
+        raise SyncProblem('config', 'brain.toml 的 [memory] 没写清记忆目录（dir / lessons 要写仓库里的子目录）')
+    inside, guarded = tuple(d + '/' for d in dirs), protected_paths(m)
+    return lambda p: p.startswith(inside) and not p.startswith(guarded)
+
+
+def changed_files():
+    """工作区和暂存区里所有和 HEAD 不一样的路径；改名算一删一加。"""
+    return [e[3:] for e in names(git_ok('status', '--porcelain', '-z', '-uall', '--no-renames'))]
+
+
+def unpushed(upstream, head):
+    """head 有、远端没有的提交（内容相同、只是换了提交号的不算）。"""
+    return git_ok('rev-list', '--cherry-pick', '--right-only', f'{upstream}...{head}').split()
+
+
+def outside(commits, allowed):
+    """这些提交里不能自动推的路径。逐个提交看，不看首尾差异：改了又改回去的也会进历史。"""
+    paths = {p for c in commits for p in names(git_ok('diff-tree', '--no-commit-id', '--name-only', '--no-renames', '-r', '-z', c))}
+    return sorted(p for p in paths if not allowed(p))
+
+
+def commit_memory(allowed):
+    """只提交记忆目录里的改动，暂存区里别的内容不动。返回文件数。"""
+    files = [p for p in changed_files() if allowed(p)]
+    if not files:
+        return 0
+    indexed = set(names(git_ok('ls-files', '-z')))
+    here = [p for p in files if p in indexed or os.path.lexists(os.path.join(ROOT, p))]   # git rm 过的不能再 add
+    if here:
+        git_ok('add', '-A', '--', *here)
+    files = [p for p in names(git_ok('diff', '--cached', '--name-only', '--no-renames', '-z', 'HEAD')) if allowed(p)]
+    if files:   # 可能没有了：暂存过、后来又删掉的新文件
+        git_ok('commit', '-q', '-m', sync_message(), '--only', '--', *files)
+    return len(files)
+
+
+def clean_work():
+    if os.path.lexists(AUTOSYNC_WORK):
+        bg_git('worktree', 'remove', '--force', AUTOSYNC_WORK)
+        shutil.rmtree(AUTOSYNC_WORK, ignore_errors=True)
+
+
+def rebased(upstream, head):
+    """把 head 上没推的提交接到 upstream 后面，返回新提交号。在临时 worktree 里做，正在用的目录不会停在半路。"""
+    if git_ok('merge-base', head, upstream).strip() == upstream:
+        return head
+    clean_work()
+    quiet = ('-c', f'core.hooksPath={os.devnull}', '-c', 'rebase.updateRefs=false', '-c', 'rebase.autoStash=false')
+    try:
+        git_ok(*quiet, 'worktree', 'add', '-q', '-f', '--detach', AUTOSYNC_WORK, head)
+        r = bg_git(*quiet, 'rebase', '-q', upstream, cwd=AUTOSYNC_WORK)
+        if r.returncode:
+            files = names(bg_git('diff', '--name-only', '--diff-filter=U', '-z', cwd=AUTOSYNC_WORK).stdout)
+            if not files:
+                raise SyncProblem('local', f'接到远程后面时失败：{git_error(r.stderr)}')
+            raise SyncProblem('conflict:' + ','.join(files), f'{some(files)} 和远程的改动冲突，本地内容都在。'
+                              f'在 {home_path(ROOT)} 里 git pull --rebase --autostash 解决，之后会自动继续')
+        return git_ok('rev-parse', 'HEAD', cwd=AUTOSYNC_WORK).strip()
+    finally:
+        clean_work()
+
+
+def current_branch():
+    return git('symbolic-ref', '-q', '--short', 'HEAD').stdout.strip()
+
+
+def move_checkout(branch, old, new):
+    """把正在用的目录从 old 移到 new。没提交的改动和暂存区原样保留，和新内容撞上时整个不动。"""
+    if old == new:
+        return
+    if current_branch() != branch or git_ok('rev-parse', 'HEAD').strip() != old:
+        raise SyncProblem('busy', '同步时有人在这个目录里提交或切了分支，下一轮再拉')
+    tracked = {p.casefold() for p in names(git_ok('ls-files', '-z'))}   # macOS 不分大小写：只改大小写的改名不算撞上
+    added = names(git_ok('diff', '--name-only', '--no-renames', '--diff-filter=A', '-z', old, new))
+    # 被 .gitignore 忽略的同名文件 git 会直接覆盖，先自己查
+    at = lambda p: os.path.join(ROOT, p)
+    hit = [p for p in added if p.casefold() not in tracked and os.path.lexists(at(p)) and (os.path.islink(at(p)) or not os.path.isdir(at(p)))]
+    if not hit:
+        bg_git('update-index', '-q', '--refresh')
+        r = bg_git('read-tree', '-m', '-u', old, new)
+        if r.returncode == 0:
+            # 先动文件再动分支：中途被杀只会多出「和远程一样的改动」，不会把远程的内容改回去
+            if bg_git('update-ref', '-m', 'brain autosync', f'refs/heads/{branch}', new, old).returncode == 0:
+                return
+            git_ok('read-tree', '-m', '-u', new, old)
+            raise SyncProblem('busy', '同步时有人在这个目录里提交，下一轮再拉')
+        incoming = set(names(git_ok('diff', '--name-only', '--no-renames', '-z', old, new)))
+        hit = [p for p in changed_files() if p in incoming]
+        if not hit:
+            raise SyncProblem('local', f'更新本机目录失败：{git_error(r.stderr)}')
+    raise SyncProblem('overlap', f'远程也改了 {some(sorted(hit))}，本机有没提交的改动，没有覆盖；提交或挪开后会自动拉下来')
+
+
+def unfinished():
+    gitdir = git_ok('rev-parse', '--absolute-git-dir').strip()
+    for mark, what in (('rebase-merge', 'rebase'), ('rebase-apply', 'rebase'), ('MERGE_HEAD', 'merge'),
+                       ('CHERRY_PICK_HEAD', 'cherry-pick'), ('REVERT_HEAD', 'revert')):
+        if os.path.exists(os.path.join(gitdir, mark)):
+            return what
+    return '冲突处理' if git_ok('ls-files', '-u') else None
+
+
+def autosync_round():
+    """跑一轮，返回一句话结果；没能完整同步抛 SyncProblem。"""
+    if bridge_syncs():
+        raise SyncProblem('bridge', BRIDGE_SYNCS + '；运行 brain autosync uninstall')
+    clean_work()   # 上一轮被杀留下的
+
+    def fetch():
+        r = bg_git('fetch', '-q', 'origin', timeout=NET_TIMEOUT)
+        if r.returncode:
+            raise net_problem('拉取', r.stderr)
+
+    fetch()
+    branch, ref = main_ref()
+    if git('rev-parse', '-q', '--verify', ref).returncode:
+        raise SyncProblem('config', f'远程没有 {branch} 分支')
+    allowed = memory_filter(ref)
+    doing = unfinished()
+    if doing:
+        raise SyncProblem('unfinished', f'仓库里有没做完的 {doing}，做完或取消后会自动继续；这期间不拉也不推')
+    now = current_branch()
+    if now != branch:
+        raise SyncProblem('branch', f'当前在 {now or "游离提交"}，不在 {branch}：不提交也不推送，远程的更新已下载、没有合进来')
+
+    problem, committed, pushed = None, 0, 0
+    start = git_ok('rev-parse', 'HEAD').strip()
+    behind = len(unpushed(start, ref))   # 反过来看：远端有、本地没有的
+    for left in (2, 1, 0):
+        upstream = git_ok('rev-parse', ref).strip()
+        head = git_ok('rev-parse', 'HEAD').strip()
+        if git_ok('rev-list', '--min-parents=2', f'{upstream}..{head}').strip():
+            raise SyncProblem('merge', f'本地没推的提交里有合并提交，不拉也不推；在 {home_path(ROOT)} 里 git rebase origin/{branch} 理顺后会自动继续')
+        extra = outside(unpushed(upstream, head), allowed)
+        if not extra:
+            committed += commit_memory(allowed)
+            head = git_ok('rev-parse', 'HEAD').strip()
+        new = rebased(upstream, head)
+        todo = git_ok('rev-list', f'{upstream}..{new}').split()
+        extra = extra or outside(todo, allowed)   # 推送前最后核对的就是要推的这些提交
+        if extra:
+            problem = SyncProblem('rules', f'本地没推的提交改了记忆以外的文件（{some(extra)}），这些提交和新记忆都不自动推；'
+                                  '请把它们开成 PR，合并后会自动继续')
+            break
+        if not todo:
+            break
+        r = bg_git('push', '-q', 'origin', f'{new}:refs/heads/{branch}', timeout=NET_TIMEOUT)
+        if r.returncode == 0:
+            pushed = len(todo)
+            break
+        problem = net_problem('推送', r.stderr)
+        if problem.key != 'rejected' or not left:
+            break
+        problem = None
+        fetch()
+    try:
+        move_checkout(branch, head, new)
+    except SyncProblem as e:
+        problem = SyncProblem(problem.key, f'{problem.text}；另外，{e.text}') if problem else e
+    if problem:
+        raise problem
+    done = [f'提交 {committed} 个记忆文件'] * bool(committed) + [f'推送 {pushed} 个提交'] * bool(pushed) + \
+           [f'拉取 {behind} 个提交'] * bool(behind)
+    return '，'.join(done) or '没有变化'
+
+
+def notify(text):
+    """系统通知。可能被系统设置关掉，所以 status 和 doctor 里也写同样的内容。"""
+    if not shutil.which('osascript'):
+        return
+    script = 'on run argv\n display notification (item 1 of argv) with title "brain 自动同步"\nend run'
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        subprocess.run(['osascript', '-e', script, text], capture_output=True, timeout=10)
+
+
+def autosync_log(line):
+    os.makedirs(STATE, exist_ok=True)
+    if os.path.exists(AUTOSYNC_LOG) and os.path.getsize(AUTOSYNC_LOG) > 1_000_000:
+        os.replace(AUTOSYNC_LOG, AUTOSYNC_LOG + '.1')
+    line = line.encode('utf-8', 'replace').decode()   # 文件名可能不是合法 UTF-8
+    with open(AUTOSYNC_LOG, 'a', encoding='utf-8') as f:
+        f.write(f'[{dt.datetime.now():%Y-%m-%d %H:%M:%S}] {line}\n')
+    print(line)
+
+
+def autosync_run():
+    """跑一轮并记下结果；返回是否成功。"""
+    try:
+        with sync_lock(LOCK_WAIT):
+            key, text = None, autosync_round()
+    except SyncProblem as e:
+        key, text = e.key, e.text
+    except Exception as e:   # 没料到的错也要能在 status 里看到
+        key, text = 'local', f'{type(e).__name__}：{git_error(str(e))}'
+    text = text.encode('utf-8', 'replace').decode()
+    st, now = read_json(AUTOSYNC_STATE), time.time()
+    told = st.get('told') or {}
+    streak = st.get('streak', 0) + 1 if key and key == st.get('key') else 1
+    autosync_log(('没有完成：' if key else '成功：') + text)
+    if not key:
+        if told:
+            notify('已恢复正常')
+        told = {}
+    elif (key not in SETTLES_ITSELF or streak >= 2) and now - told.get(key, 0) >= REMIND_AFTER:
+        notify(text)
+        told[key] = now
+    write_json(AUTOSYNC_STATE, {'at': now, 'result': 'ok' if not key else 'failed' if key in SETTLES_ITSELF or key == 'auth' else 'paused',
+                                'key': key, 'text': text, 'last_ok': st.get('last_ok') if key else now,
+                                'streak': streak if key else 0, 'told': told})
+    return not key
+
+
+def launchctl(*a):
+    return subprocess.run(['launchctl', *a], capture_output=True, text=True)
+
+
+def job_target():
+    return f'gui/{os.getuid()}/{AUTOSYNC_LABEL}'
+
+
+def job_loaded():
+    return bool(shutil.which('launchctl')) and launchctl('print', job_target()).returncode == 0
+
+
+def unload_job():
+    """卸下任务并等它真的退出；马上重装会报 Input/output error。"""
+    if not job_loaded():
+        return
+    r = launchctl('bootout', job_target())
+    for _ in range(40):
+        if not job_loaded():
+            return
+        time.sleep(0.5)
+    raise SystemExit(f'卸不掉后台任务 {AUTOSYNC_LABEL}：{r.stderr.strip()}')
+
+
+def job_plist():
+    """launchd 只给很短的 PATH，把现在能用的带进去；SSH_AUTH_SOCK 由 launchd 自己提供，不写死。"""
+    keep = ('XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'BRAIN_LINK', 'LARK_CHANNEL_HOME')
+    env = {'PATH': os.environ.get('PATH', os.defpath), 'PYTHONUTF8': '1', **{k: os.environ[k] for k in keep if k in os.environ}}
+    return plistlib.dumps({
+        'Label': AUTOSYNC_LABEL,
+        'ProgramArguments': ['/usr/bin/env', 'python3', os.path.join(LINK, 'bin', 'brain'), 'autosync', 'run'],
+        'EnvironmentVariables': env,
+        'RunAtLoad': True,
+        'StartInterval': AUTOSYNC_MINUTES * 60,   # 睡眠时错过的，醒来补跑一次
+        'ProcessType': 'Background',
+        'StandardErrorPath': AUTOSYNC_LOG,        # 脚本自己起不来（比如 Python 太旧）时的报错
+    })
+
+
+def autosync_install(dry):
+    if not shutil.which('launchctl'):
+        raise SystemExit('自动同步只支持 macOS（要用 launchd）')
+    if not same_path(LINK, ROOT):
+        raise SystemExit(f'{LINK} 没有指向这个仓库，先运行 brain install')
+    if bridge_syncs():
+        raise SystemExit(BRIDGE_SYNCS)
+    if git('remote', 'get-url', 'origin').returncode:
+        raise SystemExit('仓库没有配置远端 origin，没法同步')
+    plan, plist = Plan(dry, ''), job_plist()
+    try:
+        with open(AUTOSYNC_PLIST, 'rb') as f:
+            same = f.read() == plist
+    except OSError:
+        same = False
+    if same and autosync_on() and job_loaded():
+        print('已经开着，没有改动')
+        return autosync_status()
+    plan.log(f'写入 {AUTOSYNC}（只在本机，不进仓库）')
+    plan.log(f'写入 {AUTOSYNC_PLIST}')
+    plan.log(f'启动后台任务 {AUTOSYNC_LABEL}：每 {AUTOSYNC_MINUTES} 分钟同步一次，不再弹窗')
+    if dry:
+        return
+    began = time.time()
+    unload_job()
+    for d in (STATE, os.path.dirname(AUTOSYNC_PLIST)):
+        os.makedirs(d, exist_ok=True)
+    write_json(AUTOSYNC, {'repo': os.path.realpath(ROOT)})
+    with open(AUTOSYNC_PLIST, 'wb') as f:
+        f.write(plist)
+    launchctl('enable', job_target())   # 以前 disable 过的话，不先 enable 装上也不跑
+    r = launchctl('bootstrap', f'gui/{os.getuid()}', AUTOSYNC_PLIST)
+    if r.returncode:
+        remove_autosync_files()
+        raise SystemExit(f'后台任务启动失败，已撤回，仍按弹窗方式：{r.stderr.strip()}')
+    print('等第一轮同步的结果…', flush=True)
+    while read_json(AUTOSYNC_STATE).get('at', 0) < began and time.time() < began + FIRST_ROUND_WAIT:
+        time.sleep(0.5)
+    autosync_status()
+
+
+def autosync_files():
+    return [p for p in (AUTOSYNC, AUTOSYNC_PLIST, AUTOSYNC_STATE, AUTOSYNC_LOG, AUTOSYNC_LOG + '.1') if os.path.exists(p)]
+
+
+def remove_autosync_files():
+    for p in autosync_files():
+        os.remove(p)
+
+
+def autosync_uninstall(dry):
+    files, loaded = autosync_files(), job_loaded()
+    if not files and not loaded:
+        print('没有开启过自动同步，不用停用')
+        return
+    plan = Plan(dry, '')
+    if loaded:
+        plan.log(f'停掉后台任务 {AUTOSYNC_LABEL}')
+    for p in files:
+        plan.log(f'删除 {p}')
+    if dry:
+        return
+    unload_job()
+    try:
+        with sync_lock(LOCK_WAIT):
+            clean_work()
+    except SyncProblem as e:
+        raise SystemExit(f'{e.text}；等它结束后再运行一次 brain autosync uninstall')
+    remove_autosync_files()
+    print('已停用。会话写了记忆会重新弹窗问；没推的可以手动 brain sync')
+
+
+def when(ts):
+    return f'{dt.datetime.fromtimestamp(ts):%Y-%m-%d %H:%M}' if ts else '还没有'
+
+
+def not_pushed():
+    """[(说明, 路径或空)]：本机还没推的内容，按上次拉取时的远端算。"""
+    out = []
+    try:
+        _, ref = main_ref()
+        allowed, files = memory_filter(ref), changed_files()
+        mine, rest = [p for p in files if allowed(p)], [p for p in files if not allowed(p)]
+        commits = unpushed(ref, 'HEAD')
+    except SyncProblem as e:
+        return [f'查不到：{e.text}']
+    if mine:
+        out.append(f'{len(mine)} 个记忆文件没提交（{some(mine)}）')
+    if commits:
+        out.append(f'{len(commits)} 个提交没推')
+    if rest:
+        out.append(f'{len(rest)} 个其他文件有改动，自动同步不碰，规则和脚本请开 PR（{some(rest)}）')
+    return out
+
+
+def autosync_health():
+    """(正常吗, 一句话)：status 和 doctor 用同一个判断。"""
+    st = read_json(AUTOSYNC_STATE)
+    if bridge_syncs():
+        return False, BRIDGE_SYNCS + '；运行 brain autosync uninstall'
+    if not autosync_on() or not job_loaded():
+        return False, '后台任务没在跑，重新运行 brain autosync install'
+    if not st.get('at'):
+        return False, f'还没有跑出过结果，看日志 {AUTOSYNC_LOG}'
+    if time.time() - st['at'] > 3 * AUTOSYNC_MINUTES * 60:
+        return False, f'上次运行是 {when(st["at"])}，之后没再跑（刚开机或刚醒来等几分钟再看），看日志 {AUTOSYNC_LOG}'
+    return st['result'] == 'ok', st['text']
+
+
+def autosync_status():
+    if not os.path.exists(AUTOSYNC) and not os.path.exists(AUTOSYNC_PLIST):
+        print('自动同步：' + ('由 bridge 定时同步，不用开' if bridge_syncs() else '未开启，会话写了记忆会弹窗问（开启：brain autosync install）'))
+    else:
+        st = read_json(AUTOSYNC_STATE)
+        healthy, text = autosync_health()
+        print(f'自动同步：已开启，每 {AUTOSYNC_MINUTES} 分钟一次')
+        if not healthy and text != st.get('text'):
+            print(f'有问题：{text}')
+        print(f'上次成功：{when(st.get("last_ok"))}')
+        if st.get('at'):
+            word = {'ok': '成功', 'paused': '暂停，要人处理', 'failed': '失败，下一轮重试'}[st['result']]
+            print(f'上次结果：{word}（{when(st["at"])}）{st["text"]}')
+        print(f'日志：{AUTOSYNC_LOG}')
+    print('没推的内容：' + ('；'.join(not_pushed()) or '没有'))
+
+
+def cmd_autosync(args):
+    if args.dry_run and args.action not in ('install', 'uninstall'):
+        raise SystemExit('-n 只能和 install、uninstall 一起用')
+    if args.action == 'install':
+        return autosync_install(args.dry_run)
+    if args.action == 'uninstall':
+        return autosync_uninstall(args.dry_run)
+    if args.action == 'status':
+        return autosync_status()
+    if not autosync_on():
+        raise SystemExit('本机没有开启自动同步：先运行 brain autosync install，或手动 brain sync')
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit('任务被停掉'))   # 停用或关机时也清理临时目录
+    sys.exit(0 if autosync_run() else 1)
 
 
 # ---------- 成员：认人用 union_id，open_id 按应用换算 ----------
@@ -1377,6 +1934,9 @@ def cmd_doctor(args):
     ahead = git('rev-list', '--count', '@{u}..HEAD').stdout.strip()
     check(behind in ('', '0'), f'落后远程 {behind or 0} 个提交', 'brain sync')
     check(ahead in ('', '0'), f'未推送 {ahead or 0} 个提交', 'brain sync')
+    if os.path.exists(AUTOSYNC) or os.path.exists(AUTOSYNC_PLIST):
+        healthy, text = autosync_health()
+        check(healthy, f'自动同步：{text}', 'brain autosync status')
     for agent, path in (('claude', os.path.join(os.environ.get('CLAUDE_CONFIG_DIR', os.path.join(HOME, '.claude')), 'CLAUDE.md')),
                         ('codex', os.path.join(os.environ.get('CODEX_HOME', os.path.join(HOME, '.codex')), 'AGENTS.md'))):
         if not shutil.which(agent):
@@ -1504,6 +2064,10 @@ def main():
     i.add_argument('--persona', help='人设文件；默认按 agent 找 bridge profile 里的 persona.toml，再找 ~/.config/brain/persona.toml')
     sy = sub.add_parser('sync', help='拉取并推回记忆')
     sy.add_argument('--hook', action='store_true', help='Stop 钩子用：从 stdin 读事件，弹窗问这个会话要不要推；bridge 管理的仓库跳过')
+    au = sub.add_parser('autosync', help='按机器开启的自动同步：每 30 分钟拉取并推回记忆，不再弹窗（macOS）')
+    au.add_argument('action', choices=['install', 'uninstall', 'status', 'run'],
+                    help='install 开启；uninstall 停用并恢复弹窗；status 看状态；run 马上跑一轮（后台任务用的也是它）')
+    au.add_argument('-n', '--dry-run', action='store_true', help='install / uninstall 只预览')
     sub.add_parser('refresh', help='只刷新技能库克隆、已装插件和部门知识库，不动记忆')
     sub.add_parser('doctor', help='检查缺什么')
     w = sub.add_parser('whoami', help='本机身份：终端里技能脚本按它判断权限')
@@ -1521,6 +2085,8 @@ def main():
         return cmd_install(args)
     if args.cmd == 'sync':
         return cmd_sync(args)
+    if args.cmd == 'autosync':
+        return cmd_autosync(args)
     if args.cmd == 'refresh':
         return cmd_refresh(args)
     if args.cmd == 'doctor':
