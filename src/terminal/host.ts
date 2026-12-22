@@ -1,5 +1,6 @@
 import { createTemperatureSampler } from './temperature';
 import { createIoSampler, type IoMetrics } from './io';
+import { createMemorySampler, type MemoryPressureLevel } from './memory';
 import { execFile } from 'node:child_process';
 import { statfs } from 'node:fs/promises';
 import { cpus, freemem, homedir, platform, totalmem, uptime } from 'node:os';
@@ -32,7 +33,12 @@ export interface HostMetrics {
   temperatureC?: number | null;
   io?: IoMetrics;
   memoryTotal: number;
+  /** `totalmem() - freemem()`: on macOS this counts the file cache. Read by consumers outside this repo; keep the meaning. */
   memoryNonFree: number;
+  /** Memory really in use and the file cache next to it, in bytes; macOS only, missing when sampling fails. */
+  memoryUsed?: number;
+  memoryCached?: number;
+  memoryPressureLevel?: MemoryPressureLevel;
   uptimeSeconds: number;
   disk?: { total: number; used: number; available: number; availableIncludingPurgeable?: number; sampledAt: number };
 }
@@ -46,6 +52,7 @@ export function cpuPercent(previous: CpuTicks, current: CpuTicks): number | null
 export function createHostSampler(intervalMs = 10_000, readAvailable = readMacAvailable) {
   const sampleIo = createIoSampler();
   const sampleTemperature = createTemperatureSampler();
+  const sampleMemory = createMemorySampler();
   let cached: HostMetrics | undefined;
   let sampledAt = -Infinity;
   let previous: CpuTicks | undefined;
@@ -74,9 +81,12 @@ export function createHostSampler(intervalMs = 10_000, readAvailable = readMacAv
       diskSample = sampleDisk(now).catch(() => previousDisk);
     }
     const memoryTotal = totalmem();
-    const [io, temperatureC, disk] = await Promise.all([sampleIo(now), sampleTemperature(now), diskSample]);
+    const [io, temperatureC, memory, disk] = await Promise.all([sampleIo(now), sampleTemperature(now), sampleMemory(now), diskSample]);
     sampledAt = now;
-    cached = { io, temperatureC, cpuPercent: percent, memoryTotal, memoryNonFree: memoryTotal - freemem(), uptimeSeconds: uptime(), disk };
+    cached = { io, temperatureC, cpuPercent: percent, memoryTotal, memoryNonFree: memoryTotal - freemem(),
+      ...(memory.usage ? { memoryUsed: memory.usage.used, memoryCached: memory.usage.cached } : {}),
+      ...(memory.pressureLevel ? { memoryPressureLevel: memory.pressureLevel } : {}),
+      uptimeSeconds: uptime(), disk };
     return cached;
   };
 }

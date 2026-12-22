@@ -202,3 +202,36 @@ it('marks exhausted quota, offline bots, stale sessions and sessions that do not
   expect(tight).toContain('+12 个会话 · 放大窗口查看');
   expect(tight).toContain('未运行');
 });
+
+describe('BOARD-04 memory', () => {
+  const G = 1024 ** 3;
+  const snap = (memory: object) => ({ now: 1000, host: 'host', cores: 8, load: 1, bots: [],
+    metrics: { cpuPercent: 30, memoryTotal: 16 * G, memoryNonFree: 15 * G, uptimeSeconds: 1, ...memory } });
+  const real = { memoryUsed: 10 * G, memoryCached: 5 * G };
+  const row = (memory: object, columns: number, label: string) => renderMonitor(snap(memory), columns, 36, true).split('\n').find(line => line.includes(label))!;
+
+  it('shows real usage with the file cache apart', () => {
+    const wide = renderMonitor(snap({ ...real, memoryPressureLevel: 1 }), 110, 36, false);
+    expect(wide).toContain('RAM 10.0 / 16.0G  ·  cache 5.0G');
+    expect(wide).toMatch(/Used +█+░+ +62\.5%/);
+    expect(wide).toMatch(/Avail +█+░+ +37\.5%/);
+    expect(wide).not.toContain('缓存');
+    const compact = renderMonitor(snap({ ...real, memoryPressureLevel: 1 }), 70, 36, false);
+    expect(compact).toContain('RAM 10.0/16.0G  DISK —  CACHE 5.0G');
+  });
+  it.each([[1, 32], [2, 33], [4, 31]])('colours pressure level %i with ANSI %i whatever the percentage', (level, ansi) => {
+    for (const memoryUsed of [2 * G, 15.5 * G]) {
+      const metrics = { ...real, memoryUsed, memoryPressureLevel: level };
+      expect(row(metrics, 110, 'Used')).toContain(`\x1b[${ansi}m█`);
+      expect(row(metrics, 70, 'RAM')).toContain(`\x1b[${ansi}mRAM`);
+    }
+  });
+  it('falls back to non-free memory and percentage colours without the new readings', () => {
+    const plain = renderMonitor(snap({}), 110, 36, false);
+    expect(plain).toContain('RAM 15.0 / 16.0G*');
+    expect(plain).toContain('*RAM 为非空闲内存，可能含文件缓存');
+    expect(plain).not.toContain('cache');
+    expect(row({}, 110, 'Used')).toContain('\x1b[31m█');
+    expect(row(real, 110, 'Used')).toContain('\x1b[32m█');
+  });
+});

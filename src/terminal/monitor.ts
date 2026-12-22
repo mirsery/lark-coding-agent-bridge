@@ -1,4 +1,5 @@
 import { quotaResetAt, type QuotaWindow } from '../agent/quota';
+import { memoryDisplay, percentTone, type MeterTone } from './memory-display';
 import { foreground, type MonitorTheme } from './theme';
 import { catPosition, conversationLabel, renderCat } from './dashboard';
 import type { RunRecord } from '../runtime/run-registry';
@@ -42,9 +43,10 @@ export function renderMonitor(s: MonitorSnapshot, columns = 110, rows = 36, colo
     return line(left, code, size - rightCells - 2) + '  ' + line(right, rightCode, rightCells);
   };
   // 实心方块比细线有更清楚的长度和颜色区分；未知指标保持空轨道。
-  const bar = (value: number | null, size: number) => {
+  const toneCode = (tone: MeterTone) => tone === 'critical' ? 91 : tone === 'warning' ? 93 : 92;
+  const bar = (value: number | null, size: number, tone = percentTone(value)) => {
     const filled = value === null ? 0 : Math.round(Math.max(0, Math.min(100, value)) / 100 * size);
-    return paint('█'.repeat(filled), value !== null && value >= 90 ? 91 : value !== null && value >= 70 ? 93 : 92)
+    return paint('█'.repeat(filled), toneCode(tone))
       + paint('░'.repeat(size - filled), 90);
   };
   const rule = () => line('─'.repeat(w), 90);
@@ -60,36 +62,46 @@ export function renderMonitor(s: MonitorSnapshot, columns = 110, rows = 36, colo
     for (const [index, art] of renderCat(frame, cat.direction).entries()) out.push(line(' '.repeat(cat.column - 1 - indent.length) + art + (index === 0 && label ? '  ' + label : ''), 36));
   }
   const m = s.metrics;
-  if (m) {
+  const memory = m && memoryDisplay(m);
+  if (m && memory) {
     const gib = (n: number) => (n / 1024 ** 3).toFixed(1);
     const speed = (n: number) => n >= 1024 ** 2 ? (n / 1024 ** 2).toFixed(1) + 'M/s' : (n / 1024).toFixed(1) + 'K/s';
-    const ram = m.memoryTotal > 0 ? m.memoryNonFree / m.memoryTotal * 100 : null;
+    const ram = memory.percent;
+    // `*` marks the non-free fallback, explained in the footer.
+    const ramText = `${gib(memory.used)} / ${gib(memory.total)}G${memory.cached === undefined ? '*' : ''}`;
     const disk = m.disk && m.disk.total > 0 ? m.disk.used / m.disk.total * 100 : null;
     const io = m.io;
     const percent = (n: number | null) => n === null ? '—' : n.toFixed(1) + '%';
     const half = Math.floor((w - 4) / 2);
     const barWidth = Math.max(8, Math.min(22, half - 24));
-    const gauge = (label: string, value: number | null, caption: string) => line(label, 37, 6) + bar(value, barWidth) + line('  ' + caption, 37, Math.max(0, half - 6 - barWidth));
+    const gauge = (label: string, value: number | null, caption: string, tone?: MeterTone) => line(label, 37, 6) + bar(value, barWidth, tone) + line('  ' + caption, 37, Math.max(0, half - 6 - barWidth));
     const heading = (label: string) => line(label + '  ' + '─'.repeat(half), 35, half);
     const row = (left: string, right: string) => left + '    ' + right;
     const rate = (label: string, value: number | undefined) => line(label, 37, 6) + line(value === undefined ? '—' : speed(value), 92, half - 6);
     if (w >= 76 && rows >= 30) {
       out.push(row(heading('◉ CPU'), heading('▥ Memory')),
-        row(gauge('Total', m.cpuPercent, percent(m.cpuPercent)), gauge('Used', ram, percent(ram))),
+        row(gauge('Total', m.cpuPercent, percent(m.cpuPercent)), gauge('Used', ram, percent(ram), memory.tone)),
         row(line(`Load  ${s.load.toFixed(2)}  ·  TEMP ${m.temperatureC == null ? '—' : m.temperatureC.toFixed(1) + '°C'}`, 90, half),
-          line(`RAM ${gib(m.memoryNonFree)} / ${gib(m.memoryTotal)}G  ·  free ${gib(m.memoryTotal - m.memoryNonFree)}G*`, 90, half)),
-        row(line('UP ' + Math.floor(m.uptimeSeconds / 86400) + 'd ' + Math.floor(m.uptimeSeconds % 86400 / 3600) + 'h', 90, half), gauge('Free', ram === null ? null : 100 - ram, percent(ram === null ? null : 100 - ram))),
+          line(`RAM ${ramText}${memory.cached === undefined ? '' : `  ·  cache ${gib(memory.cached)}G`}`, 90, half)),
+        row(line('UP ' + Math.floor(m.uptimeSeconds / 86400) + 'd ' + Math.floor(m.uptimeSeconds % 86400 / 3600) + 'h', 90, half), gauge('Avail', ram === null ? null : 100 - ram, percent(ram === null ? null : 100 - ram), memory.tone)),
         row(heading('▥ Disk'), heading('↕ Network')),
         row(gauge('Used', disk, m.disk ? gib(m.disk.used) + 'G' : '—'), rate('Down', io?.network?.read)),
         row(line(m.disk ? `DISK ${gib(m.disk.total)}G total · ${gib(m.disk.available)}G free` : 'DISK —', 90, half), rate('Up', io?.network?.write)),
         row(line('', 90, half), line(io?.disk ? `IO R ${speed(io.disk.read)} W ${speed(io.disk.write)}` : 'IO —', 90, half)));
     } else {
-      out.push(line(`CPU ${percent(m.cpuPercent)}  RAM ${gib(m.memoryNonFree)}/${gib(m.memoryTotal)}G*  DISK ${m.disk ? gib(m.disk.available) + 'G free' : '—'}`));
+      let room = w;
+      const parts: Array<[string, number]> = [[`CPU ${percent(m.cpuPercent)}  `, 37], [`RAM ${ramText.replaceAll(' ', '')}`, toneCode(memory.tone)],
+        [`  DISK ${m.disk ? gib(m.disk.available) + 'G free' : '—'}${memory.cached === undefined ? '' : `  CACHE ${gib(memory.cached)}G`}`, 37]];
+      out.push(parts.map(([text, code], i) => {
+        const size = i === parts.length - 1 ? room : Math.min(room, cells(text));
+        room -= size;
+        return line(text, code, size);
+      }).join(''));
       if (rows >= 24) out.push(line(`TEMP ${m.temperatureC == null ? '—' : m.temperatureC.toFixed(1) + '°C'}  ${io?.network ? 'NET ↓ ' + speed(io.network.read) + ' ↑ ' + speed(io.network.write) : 'NET —'}`));
     }
   }
   out.push(line('机器人  ' + '─'.repeat(Math.max(0, w - 8)), 35));
-  const footer = [rule(), line((paused ? 'PAUSED  ·  ' : '') + 'q 退出  ·  空格暂停  ·  r 刷新  ·  b 编码任务' + (s.codingBoard?.tasks.length ? `(${s.codingBoard.tasks.length})` : '') + (m ? '    *RAM 含系统缓存' : ''), 90)];
+  const footer = [rule(), line((paused ? 'PAUSED  ·  ' : '') + 'q 退出  ·  空格暂停  ·  r 刷新  ·  b 编码任务' + (s.codingBoard?.tasks.length ? `(${s.codingBoard.tasks.length})` : '') + (memory && memory.cached === undefined ? '    *RAM 为非空闲内存，可能含文件缓存' : ''), 90)];
   const bodyHeight = Math.max(0, height - out.length - footer.length);
 
   const resetLabel = (resets: string | undefined): string => {

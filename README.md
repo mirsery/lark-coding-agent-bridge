@@ -223,7 +223,7 @@ Each task shows its chat name (or DM) and requester on the right, moving to a se
 
 Working bots appear first, task summaries wrap and long URLs collapse to their final path segment. Press `q` to quit, space to pause or `r` to refresh. `--interval <seconds>` supports 0.5–60 seconds and `--no-color` disables colors. Non-interactive terminals print one snapshot; `--json` returns the full state.
 
-The dashboard reads local state without requiring a bot restart. CPU utilization uses successive samples and is unavailable on the first frame. RAM shows non-free memory, including OS cache. Disk capacity is cached for 60 seconds; unchanged logs reuse parsed events, with each tail read capped at 256 KiB. Task stages come from real telemetry rather than estimated completion percentages, and exited or expired tasks are marked as interrupted.
+The dashboard reads local state without requiring a bot restart. CPU utilization uses successive samples and is unavailable on the first frame. On macOS, RAM shows memory really in use (anonymous + wired + pages occupied by the compressor); the file cache is shown separately and is not part of the percentage. The colour follows the system memory pressure level (green normal, yellow warning, red critical), or 70% / 90% usage when the level cannot be read. On other systems, or after sampling has failed for 60 seconds, it falls back to non-free memory, marked as possibly including file cache. The web console follows the same rules. Disk capacity is cached for 60 seconds; unchanged logs reuse parsed events, with each tail read capped at 256 KiB. Task stages come from real telemetry rather than estimated completion percentages, and exited or expired tasks are marked as interrupted.
 
 ### Coding task board
 

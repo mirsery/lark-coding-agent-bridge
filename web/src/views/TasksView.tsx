@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { apiGet, apiPost } from "@/lib/api";
 import type { HostMetricsInfo, MonitorBot, MonitorInfo, MonitorRun, QuotaWindowInfo } from "@/lib/types";
 import { cn, diskDisplay } from "@/lib/utils";
+import { memoryDisplay, percentTone, type MeterTone } from "../../../src/terminal/memory-display";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -48,32 +49,34 @@ function sessionPlace(r: MonitorRun): string {
   return r.chatName || r.chatId || r.scope;
 }
 
-/** Solid bar matching the terminal: green, yellow from 70%, red from 90%; empty when unknown. */
-function Meter({ value }: { value: number | null }) {
+const TONE_CLASS: Record<MeterTone, string> = { normal: "bg-success", warning: "bg-amber-500", critical: "bg-destructive" };
+
+/** Solid bar matching the terminal: green, yellow from 70%, red from 90% unless `tone` says otherwise; empty when unknown. */
+function Meter({ value, tone = percentTone(value) }: { value: number | null; tone?: MeterTone }) {
   const pct = value === null ? 0 : Math.max(0, Math.min(100, value));
-  const tone = value === null ? "" : pct >= 90 ? "bg-destructive" : pct >= 70 ? "bg-amber-500" : "bg-success";
   return (
     <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-      <div className={cn("h-full rounded-full", tone)} style={{ width: `${pct}%` }} />
+      <div className={cn("h-full rounded-full", value !== null && TONE_CLASS[tone])} style={{ width: `${pct}%` }} />
     </div>
   );
 }
 
-function Stat({ label, value, meter, detail }: { label: string; value: string; meter?: number | null; detail?: string }) {
+function Stat({ label, value, meter, tone, detail, note }: { label: string; value: string; meter?: number | null; tone?: MeterTone; detail?: string; note?: string }) {
   return (
     <div className="min-w-0 space-y-1.5">
       <div className="flex items-baseline justify-between gap-2">
         <span className="text-xs text-muted-foreground">{label}</span>
         <span className="text-sm font-medium tabular-nums">{value}</span>
       </div>
-      {meter !== undefined && <Meter value={meter} />}
+      {meter !== undefined && <Meter value={meter} tone={tone} />}
       {detail && <p className="truncate text-xs text-muted-foreground">{detail}</p>}
+      {note && <p className="truncate text-xs text-muted-foreground">{note}</p>}
     </div>
   );
 }
 
-function HostCard({ info, metrics }: { info: MonitorInfo; metrics?: HostMetricsInfo }) {
-  const ram = metrics && metrics.memoryTotal > 0 ? (metrics.memoryNonFree / metrics.memoryTotal) * 100 : null;
+export function HostCard({ info, metrics }: { info: MonitorInfo; metrics?: HostMetricsInfo }) {
+  const memory = metrics && memoryDisplay(metrics);
   const disk = metrics?.disk && diskDisplay(metrics.disk);
   const net = metrics?.io?.network;
   const temp = metrics?.temperatureC;
@@ -88,9 +91,11 @@ function HostCard({ info, metrics }: { info: MonitorInfo; metrics?: HostMetricsI
         />
         <Stat
           label="内存"
-          value={ram === null ? "—" : `${ram.toFixed(1)}%`}
-          meter={ram}
-          detail={metrics ? `${gib(metrics.memoryNonFree)} / ${gib(metrics.memoryTotal)}G 含缓存` : undefined}
+          value={memory?.percent == null ? "—" : `${memory.percent.toFixed(1)}%`}
+          meter={memory?.percent ?? null}
+          tone={memory?.tone}
+          detail={memory && `${gib(memory.used)} / ${gib(memory.total)}G`}
+          note={memory && (memory.cached === undefined ? "可能含文件缓存" : `文件缓存 ${gib(memory.cached)}G`)}
         />
         <Stat
           label="磁盘"
