@@ -6,6 +6,7 @@ from pathlib import Path
 import runpy
 import shutil
 import tempfile
+import time
 import tomllib
 from types import SimpleNamespace
 import unittest
@@ -90,6 +91,18 @@ class CodexPluginsTest(unittest.TestCase):
         self.assertEqual(self.install().done, [])
         self.assertEqual(self.config.read_text(), content)
         self.assertEqual(self.doctor()[0], 0)
+
+    def test_unresponsive_codex_is_killed_and_reported(self):
+        fake = self.root / 'fake-bin' / 'codex'
+        fake.parent.mkdir()
+        fake.write_text('#!/bin/sh\nexec sleep 20\n')   # 启动了但一直不回话
+        fake.chmod(0o755)
+        self.brain['CODEX_WAIT'] = 0.5
+        started = time.monotonic()
+        with patch.dict(os.environ, {'PATH': f'{fake.parent}:{os.environ["PATH"]}'}):
+            with self.assertRaisesRegex(RuntimeError, '没有响应.*codex --version'):
+                self.brain['CodexRPC'](str(self.config_dir))
+        self.assertLess(time.monotonic() - started, 10)
 
     def test_failed_config_write_does_not_record_migration(self):
         rpc = Mock()
