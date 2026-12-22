@@ -41,6 +41,10 @@ const BRAIN_RULES = `4. 只有每轮对话都必须遵守的短规矩才用 targ
 7. 对话里助手被指出判断错了、或者管理员明确认可了某个处理，用 target "lesson" 写成案例：name、title（一句话标题）、kind（"正例" 或 "反例"）、principle（必填）、domain（领域，几个字）、story（经过：现象、当时怎么做的、真相是什么，写清证据来源），text 写「以后在什么场景下做什么」，reason 写关键点（为什么对 / 错在哪），boundary（什么时候不适用）写一两种长得像、但照这条做会出错或白费功夫的情况，写成当场能判断的条件；只根据对话里的事实推，想不出就不填，不要写「视情况而定」。
 8. reference_notes 里列出的记忆文件（链接里的 xxx.md 对应 notes/memory/xxx.md，案例对应 notes/lessons/xxx.md）疑似过时、或与已验证的新事实冲突时，用 stale / conflict，并用 files（如 ["notes/memory/xxx.md"]）代替 ids；这些交给管理员在确认卡片上处理，不会自动改。不要提取 reference_notes 里已经写明的做法和事实。`;
 
+/** Added when the brain has business lines (`notes/memory/<line>/`): what only holds for one goes there. */
+const LINE_RULE =
+  '\n{{N}}. brain_lines 是长期业务线的入口页，每条线的记忆和入口页放在同一个目录。只对某一条线成立的做法和事实，把 index 写成那条线的入口页（target "fact" 这时填 index、不填 section）；换到别的线也成立的，照上面的规则写到外层。拿不准属于哪条线就写到外层。reference_notes 里这些入口页的链接按入口页所在目录解析，files 要写完整路径（如 notes/memory/<业务线>/xxx.md）。';
+
 /** A hand-kept note the run reads as reference (`dreamTuning.referenceNotes`). */
 export interface ReferenceNote {
   path: string;
@@ -59,7 +63,7 @@ const INSTRUCTIONS = `你在做「梦境整理」：把下面这一个会话范�
 5. 项目事实、排障结论这类知识用 target "note"，并给一个按主题命名的 note（小写字母、数字、连字符）。
 6. 不要推测本会话范围以外的事情；不要复述 existing_memory 里已有的条目。重复的可以用 merge 建议合并，矛盾的用 conflict 标出（text 写新的说法，reason 写清双方依据），疑似过时的用 stale 标出——{{FLAG_EFFECT}}ids 只能用 existing_memory 里的 id。
 7. skill 只在同一种操作已经成功做过、且明显会再用到时才提出；body 是完整的 SKILL.md（以 --- 开头的 frontmatter 含 name 和 description），写清触发条件、输入要求、步骤、成功判定、失败处理、权限边界。已有同名 skill 时用 action "update" 并给出完整的新正文，否则用 "create"，name 不能和 existing_skills 里的名字重复。
-8. 条目 text 写成一句完整、可独立理解的中文；行为约定用肯定句写「在什么场景下做什么」，原因写进 reason（如果对话里提到了方法论原则编号，如 P1–P5，在 reason 开头标明归属）；同一件事已有条目时优先用 merge，而不是再加一条。宁缺毋滥，没有值得整理的内容就输出空数组。{{REFERENCE_RULE}}{{LONG_TASK_RULE}}
+8. 条目 text 写成一句完整、可独立理解的中文；行为约定用肯定句写「在什么场景下做什么」，原因写进 reason（如果对话里提到了方法论原则编号，如 P1–P5，在 reason 开头标明归属）；同一件事已有条目时优先用 merge，而不是再加一条。宁缺毋滥，没有值得整理的内容就输出空数组。{{REFERENCE_RULE}}{{LINE_RULE}}{{LONG_TASK_RULE}}
 
 输出格式：
 {"memory":[
@@ -89,7 +93,7 @@ export function buildDreamScopePrompt(input: {
   /** This scope's entries from the 梦境名单, already filtered (`tasksForScope`). */
   longTasks?: readonly DreamTask[];
   /** Brain layout: the index pages and TOPICS sections a proposal may name. */
-  brain?: { indexes: readonly string[]; sections: readonly string[] };
+  brain?: { indexes: readonly string[]; lines?: readonly string[]; sections: readonly string[] };
 }): DreamScopePrompt {
   const refs = new Map<string, DreamSourceRef>();
   const transcript: unknown[] = [];
@@ -112,11 +116,13 @@ export function buildDreamScopePrompt(input: {
   }
   const references = input.referenceNotes ?? [];
   const longTasks = input.longTasks ?? [];
+  const lines = input.brain?.lines ?? [];
   let rule = input.brain ? 11 : 8;
   const base = input.brain ? brainInstructions() : INSTRUCTIONS;
   const instructions = base.replace('{{FLAG_EFFECT}}', input.refine ? FLAG_EFFECT.refine : FLAG_EFFECT.review)
     // The brain rules already say how reference notes are used (rule 8).
     .replace('{{REFERENCE_RULE}}', references.length > 0 && !input.brain ? REFERENCE_RULE.replace('{{N}}', String(++rule)) : '')
+    .replace('{{LINE_RULE}}', lines.length > 0 ? LINE_RULE.replace('{{N}}', String(++rule)) : '')
     .replace('{{LONG_TASK_RULE}}', longTasks.length > 0 ? LONG_TASK_RULE.replace('{{N}}', String(++rule)) : '');
   const prompt = [
     instructions,
@@ -136,6 +142,7 @@ export function buildDreamScopePrompt(input: {
     ...(input.brain
       ? [promptSection('brain_indexes', input.brain.indexes), promptSection('brain_topics_sections', input.brain.sections)]
       : []),
+    ...(lines.length > 0 ? [promptSection('brain_lines', lines)] : []),
     ...(references.length > 0 ? [promptSection('reference_notes', references.map(({ path, text }) => ({ path, text })))] : []),
     ...(longTasks.length > 0
       ? [
@@ -171,7 +178,7 @@ const STANDALONE_INSTRUCTIONS = `你在做「梦境整理」：把下面几个�
 4. 每一条都必须在 sources 里写出依据的任务编号（如 "T1"），只能引用 tasks 里出现的编号。不同任务互不相关，不要混在一条里，也不要推测要点之外的事情。
 5. 不要新增或改动每轮常驻的约定，也不要提 skill。existing_memory 和 reference_notes 里已经写明的不要再提取。
 {{TARGETS}}
-8. text 写成一句完整、可独立理解的中文，原因写进 reason。宁缺毋滥，没有值得整理的内容就输出空数组。
+8. text 写成一句完整、可独立理解的中文，原因写进 reason。宁缺毋滥，没有值得整理的内容就输出空数组。{{LINE_RULE}}
 
 输出格式：
 {"memory":[
@@ -201,19 +208,22 @@ export function buildStandaloneTasksPrompt(input: {
   tasks: ReadonlyArray<{ ref: string; task: DreamTask }>;
   profileMemory: readonly MemoryEntry[];
   referenceNotes?: readonly ReferenceNote[];
-  brain?: { indexes: readonly string[]; sections: readonly string[] };
+  brain?: { indexes: readonly string[]; lines?: readonly string[]; sections: readonly string[] };
 }): DreamScopePrompt {
   const layout = input.brain ? 'brain' : 'bridge';
   const references = input.referenceNotes ?? [];
+  const lines = input.brain?.lines ?? [];
   const refs = new Map<string, DreamSourceRef>(
     input.tasks.map(({ ref, task }) => [ref, { ref, sessionKey: `task:${task.id}`, sessionRef: ref, index: 0, admin: false }]),
   );
   const prompt = [
-    STANDALONE_INSTRUCTIONS.replace('{{TARGETS}}', () => STANDALONE_TARGETS[layout]).replace('{{FORMAT}}', () => STANDALONE_FORMAT[layout]),
+    STANDALONE_INSTRUCTIONS.replace('{{TARGETS}}', () => STANDALONE_TARGETS[layout]).replace('{{FORMAT}}', () => STANDALONE_FORMAT[layout])
+      .replace('{{LINE_RULE}}', lines.length > 0 ? LINE_RULE.replace('{{N}}', '9') : ''),
     promptSection('existing_memory', { profile: input.profileMemory.map(({ text }) => ({ text })) }),
     ...(input.brain
       ? [promptSection('brain_indexes', input.brain.indexes), promptSection('brain_topics_sections', input.brain.sections)]
       : []),
+    ...(lines.length > 0 ? [promptSection('brain_lines', lines)] : []),
     ...(references.length > 0 ? [promptSection('reference_notes', references.map(({ path, text }) => ({ path, text })))] : []),
     promptSection(
       'tasks',

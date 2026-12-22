@@ -100,6 +100,23 @@ describe('applyReviewDecision', () => {
     expect(await get('notes/memory/other.md')).toContain('old-rule.md');
   });
 
+  it('drop works inside a business line and matches links by path, not by file name', async () => {
+    await put('notes/memory/ems-sim/deploy.md', '部署\n');
+    await put('notes/memory/deploy.md', '别的部署\n');
+    await put('notes/memory/MEMORY.md', '# 索引\n- [ems-sim](ems-sim/README.md)\n- [外层部署](deploy.md)\n- [线内部署](ems-sim/deploy.md)\n');
+    await put('notes/memory/ems-sim/README.md', '# ems-sim\n- [部署](deploy.md)\n- [外层](../deploy.md)\n');
+    const stale = item({ files: ['notes/memory/ems-sim/deploy.md', 'notes/memory/ems-sim/README.md'] });
+    const result = await applyReviewDecision(dir, stale, 'drop', { date: '2026-12-22' });
+    expect(result).toEqual({
+      files: ['notes/memory/ems-sim/deploy.md', 'notes/memory/MEMORY.md', 'notes/memory/ems-sim/README.md'],
+    });
+    expect(await exists('notes/memory/ems-sim/deploy.md')).toBe(false);
+    expect(await exists('notes/memory/deploy.md')).toBe(true);
+    expect(await get('notes/memory/MEMORY.md')).toBe('# 索引\n- [ems-sim](ems-sim/README.md)\n- [外层部署](deploy.md)\n');
+    expect(await get('notes/memory/ems-sim/README.md')).toBe('# ems-sim\n- [外层](../deploy.md)\n');
+    expect(reviewActions(item({ files: ['notes/memory/ems-sim/README.md'] }))).toEqual(['keep']);
+  });
+
   it('refuses to delete when only index pages are named', async () => {
     await put('notes/memory/MEMORY.md', '# 索引\n');
     const onlyIndex = item({ files: ['notes/memory/MEMORY.md', 'notes/memory/playbook-ops.md'] });

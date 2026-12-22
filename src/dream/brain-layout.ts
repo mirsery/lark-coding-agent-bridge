@@ -9,7 +9,11 @@
  * the path checks. Paths are built from validated slugs only.
  */
 
+import { posix } from 'node:path';
+
 export const BRAIN_MEMORY_DIR = 'notes/memory';
+/** The index every turn is given; a business line counts once this page links to its README. */
+export const BRAIN_MEMORY_INDEX = 'notes/memory/MEMORY.md';
 export const BRAIN_TOPICS = 'notes/memory/TOPICS.md';
 export const BRAIN_LESSONS_DIR = 'notes/lessons';
 export const BRAIN_LESSONS_INDEX = 'notes/lessons/README.md';
@@ -18,18 +22,50 @@ export const BRAIN_REVIEW_FILE = 'notes/dream-review.md';
 
 /** Index pages a memory line may go into: the playbook pages and TOPICS. */
 const INDEX_RE = /^notes\/memory\/(?:playbook-[a-z0-9-]+|TOPICS)\.md$/;
+/** Entry page of one long-running business line: its memories sit next to it. */
+const LINE_INDEX_RE = /^notes\/memory\/([a-z0-9][a-z0-9-]{0,47})\/README\.md$/;
 export const BRAIN_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const PRINCIPLE_RE = /^P[1-9](?:[、,，]\s*P[1-9])*$/;
 export const LESSON_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 /** A memory or lesson file a stale / conflict mark may name. */
-export const BRAIN_FILE_RE = /^notes\/(?:memory\/[A-Za-z0-9][\w-]*|lessons\/\d{4}-\d{2}-\d{2}-[\w-]+)\.md$/;
+export const BRAIN_FILE_RE = /^notes\/(?:memory\/(?:[a-z0-9][a-z0-9-]*\/)?[A-Za-z0-9][\w-]*|lessons\/\d{4}-\d{2}-\d{2}-[\w-]+)\.md$/;
 
 export function isBrainIndexPath(path: string): boolean {
   return INDEX_RE.test(path);
 }
 
-export function brainMemoryPath(name: string): string {
-  return `${BRAIN_MEMORY_DIR}/${name}.md`;
+/** The line an entry page belongs to; undefined for every other page. */
+export function lineOfIndex(path: string): string | undefined {
+  return LINE_INDEX_RE.exec(path)?.[1];
+}
+
+export function lineIndexPath(line: string): string {
+  return `${BRAIN_MEMORY_DIR}/${line}/README.md`;
+}
+
+/** Line entry pages the always-loaded index links to, in page order. */
+export function linkedLineIndexes(memoryIndex: string): string[] {
+  const out = new Set<string>();
+  for (const href of markdownLinks(memoryIndex)) {
+    const path = resolveLink(BRAIN_MEMORY_INDEX, href);
+    if (lineOfIndex(path)) out.add(path);
+  }
+  return [...out];
+}
+
+/** `(href)` targets of the Markdown links in `text`. */
+export function markdownLinks(text: string): string[] {
+  return [...text.matchAll(/\]\(([^)\s]+)\)/g)].map((match) => match[1]!);
+}
+
+/** The repo-relative path a link on `page` points at, without its `#anchor`. */
+export function resolveLink(page: string, href: string): string {
+  return posix.normalize(posix.join(posix.dirname(page), href.replace(/#.*$/, '')));
+}
+
+/** `line`: the business line the file belongs to; absent: the shared directory. */
+export function brainMemoryPath(name: string, line?: string): string {
+  return line ? `${BRAIN_MEMORY_DIR}/${line}/${name}.md` : `${BRAIN_MEMORY_DIR}/${name}.md`;
 }
 
 export function brainLessonPath(date: string, name: string): string {
@@ -81,6 +117,11 @@ export function insertIndexRow(text: string, row: string): string {
 /** The heading under which a playbook page lists its items. */
 export function isPlaybookSection(heading: string): boolean {
   return /做法|打法|playbook/i.test(heading);
+}
+
+/** The heading under which a line's entry page lists its facts. */
+export function isReferenceSection(heading: string): boolean {
+  return /参考|knowledge/i.test(heading);
 }
 
 export interface BrainMemoryFile {
@@ -168,10 +209,9 @@ export function lessonIndexRow(lesson: BrainLesson, href: string): string {
   return `| ${lesson.date} | ${cell(lesson.principle)} | ${lesson.kind} | ${cell(lesson.domain)} | [${escapeLinkText(cell(lesson.title))}](${href.split('/').pop()}) | ${cell(lesson.rule)} |`;
 }
 
-/** Link href from an index page to a memory file in the same directory. */
+/** Link href from an index page to another file of the repository. */
 export function hrefFromIndex(indexPath: string, target: string): string {
-  const fromDir = indexPath.split('/').slice(0, -1).join('/');
-  return target.startsWith(`${fromDir}/`) ? target.slice(fromDir.length + 1) : `../${target.split('/').slice(1).join('/')}`;
+  return posix.relative(posix.dirname(indexPath), target);
 }
 
 function escapeLinkText(text: string): string {

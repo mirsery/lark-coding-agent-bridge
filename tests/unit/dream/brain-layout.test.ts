@@ -7,13 +7,15 @@ import {
   insertIndexRow,
   insertInSection,
   renderLesson,
+  linkedLineIndexes,
+  resolveLink,
   sectionHeadings,
 } from '../../../src/dream/brain-layout.js';
 import { buildDreamScopePrompt } from '../../../src/dream/prompt.js';
 import { validateDreamProposals, type BrainContext, type ValidateContext } from '../../../src/dream/proposal.js';
 import { knowledgePath, writeKnowledgeDraft } from '../../../src/dream/publish.js';
 import { knowledgePrBody } from '../../../src/dream/report.js';
-import { loadBrainContext } from '../../../src/dream/reference.js';
+import { LINE_PAGE_CHARS, LINE_PAGES_TOTAL_CHARS, loadBrainContext, loadLinePages } from '../../../src/dream/reference.js';
 import type { DreamScopeInput } from '../../../src/dream/select.js';
 
 const scope: DreamScopeInput = {
@@ -283,5 +285,117 @@ describe('brain layout caps', () => {
     );
     expect(out.additions.map((a) => a.text)).toEqual(['第八条']);
     expect(out.rejected[0]?.reason).toContain('本会话记忆已有 8 条');
+  });
+});
+
+describe('business lines', () => {
+  const EMS = 'notes/memory/ems-sim/README.md';
+  const lineBrain: BrainContext = {
+    ...brain,
+    lines: [EMS],
+    files: new Set([...brain.files, EMS, 'notes/memory/ems-sim/ems-sim-deploy.md']),
+  };
+  const README = '# ems-sim\n\n## 做法（playbook）\n- [部署](ems-sim-deploy.md) — P4\n\n## 参考（knowledge）\n- [仓库](repo.md)\n\n## 案例\n- x\n';
+
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'lcb-dream-lines-'));
+    await mkdir(join(dir, 'notes/memory/ems-sim'), { recursive: true });
+    await mkdir(join(dir, 'notes/memory/antelope-terminal'), { recursive: true });
+    await writeFile(join(dir, 'notes/memory/MEMORY.md'), '# 记忆索引\n\n## 长期业务线\n- [ems-sim](ems-sim/README.md) — 边界\n- [没建目录的](gone/README.md)\n- [案例库](../lessons/README.md)\n');
+    await writeFile(join(dir, 'notes/memory/TOPICS.md'), '# 索引\n\n## 事件与项目记录\n- [终端](antelope-terminal/README.md)\n');
+    await writeFile(join(dir, EMS), README);
+    await writeFile(join(dir, 'notes/memory/ems-sim/ems-sim-deploy.md'), '---\nname: ems-sim-deploy\n---\n\n先测再部署\n');
+    await writeFile(join(dir, 'notes/memory/antelope-terminal/README.md'), '# 终端\n');
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const add = (patch: Record<string, unknown>) => ({ action: 'add', target: 'memory', description: 'd', text: 't', reason: 'r', sources: ['S1#1'], ...patch });
+  const validate = (memory: unknown[]) => validateDreamProposals({ memory, skills: [] }, ctx({ brain: lineBrain }));
+
+  it('resolves links from the page they are on', () => {
+    expect(resolveLink(EMS, '../../lessons/a.md#why')).toBe('notes/lessons/a.md');
+    expect(resolveLink('notes/memory/MEMORY.md', './ems-sim/README.md')).toBe(EMS);
+    expect(hrefFromIndex(EMS, 'notes/memory/ems-sim/x.md')).toBe('x.md');
+    expect(hrefFromIndex(EMS, 'notes/memory/x.md')).toBe('../x.md');
+    expect(linkedLineIndexes('[a](ems-sim/README.md) [b](ems-sim/README.md) [c](../lessons/README.md) [d](x.md)')).toEqual([EMS]);
+  });
+
+  it('counts a directory as a line only when the always-loaded index links its README', async () => {
+    const loaded = await loadBrainContext(dir, ['notes/memory/TOPICS.md'], 'Asia/Shanghai', Date.UTC(2026, 11, 22));
+    expect(loaded.lines).toEqual([EMS]);
+    expect(loaded.files.has('notes/memory/ems-sim/ems-sim-deploy.md')).toBe(true);
+    expect(loaded.files.has('notes/memory/antelope-terminal/README.md')).toBe(false);
+  });
+
+  it('reads the entry pages with their own budget', async () => {
+    const lines: string[] = [];
+    for (let i = 0; i < 6; i += 1) {
+      await mkdir(join(dir, `notes/memory/l${i}`), { recursive: true });
+      await writeFile(join(dir, `notes/memory/l${i}/README.md`), 'x'.repeat(LINE_PAGE_CHARS * 2));
+      lines.push(`notes/memory/l${i}/README.md`);
+    }
+    const notes = await loadLinePages(dir, lines);
+    expect(notes.length).toBeGreaterThan(1);
+    expect(notes.every((note) => note.text.length <= LINE_PAGE_CHARS + 100)).toBe(true);
+    expect(notes.reduce((sum, note) => sum + note.text.length, 0)).toBeLessThanOrEqual(LINE_PAGES_TOTAL_CHARS + 100 * notes.length);
+  });
+
+  it('mentions the lines in the prompt only when there are some', () => {
+    const base = { scope, profileMemory: [], chatMemory: [], skills: [], isAdmin: () => true, referenceNotes: [] };
+    const withLines = buildDreamScopePrompt({ ...base, brain: { indexes: brain.indexes, lines: [EMS], sections: brain.sections } }).prompt;
+    expect(withLines).toContain('<brain_lines>');
+    expect(withLines).toContain(EMS);
+    expect(withLines).toContain('只对某一条线成立');
+    expect(withLines).not.toContain('{{');
+    expect(built.prompt).not.toContain('brain_lines');
+    expect(built.prompt).not.toContain('{{');
+  });
+
+  it('files a memory or fact of one line in its directory and lists it on its entry page', async () => {
+    const out = validate([
+      add({ name: 'ems-sim-restart', description: '重启前先看在跑设备', principle: 'P5', index: EMS }),
+      add({ target: 'fact', name: 'ems-sim-ports', description: '端口', index: EMS }),
+      add({ name: 'shared-rule', index: 'notes/memory/playbook-ops-triage.md' }),
+    ]);
+    expect(out.rejected).toEqual([]);
+    expect(out.additions.map((a) => knowledgePath(a))).toEqual([
+      'notes/memory/ems-sim/ems-sim-restart.md',
+      'notes/memory/ems-sim/ems-sim-ports.md',
+      'notes/memory/shared-rule.md',
+    ]);
+    const draft = await writeKnowledgeDraft(dir, out.additions.slice(0, 2), { batchId: 'b1' });
+    expect(draft.errors).toEqual([]);
+    expect(await readFile(join(dir, EMS), 'utf8')).toBe(
+      '# ems-sim\n\n## 做法（playbook）\n- [部署](ems-sim-deploy.md) — P4\n- [重启前先看在跑设备](ems-sim-restart.md) — P5；梦境整理 b1\n\n## 参考（knowledge）\n- [仓库](repo.md)\n- [端口](ems-sim-ports.md) — 梦境整理 b1\n\n## 案例\n- x\n',
+    );
+    expect(await readFile(join(dir, 'notes/memory/TOPICS.md'), 'utf8')).not.toContain('ems-sim-ports');
+  });
+
+  it('keeps one file per topic: an existing file stays where it is', () => {
+    const out = validate([
+      add({ name: 'ems-sim-deploy', index: 'notes/memory/playbook-ops-triage.md' }),
+      add({ name: 'old-rule', index: EMS }),
+    ]);
+    expect(out.additions.map((a) => knowledgePath(a))).toEqual(['notes/memory/ems-sim/ems-sim-deploy.md', 'notes/memory/old-rule.md']);
+  });
+
+  it('refuses a line nobody listed, and one whose entry page is gone', async () => {
+    const out = validate([add({ name: 'x', index: 'notes/memory/antelope-terminal/README.md' })]);
+    expect(out.additions).toEqual([]);
+    expect(out.rejected).toHaveLength(1);
+
+    const ok = validate([add({ name: 'ems-sim-new', index: EMS })]);
+    await rm(join(dir, EMS));
+    const draft = await writeKnowledgeDraft(dir, ok.additions, { batchId: 'b1' });
+    expect(draft.errors.join()).toContain('没有业务线入口页');
+    expect(draft.files).toEqual([]);
+  });
+
+  it('marks a file inside a line stale by its full path', () => {
+    const out = validate([{ action: 'stale', files: ['notes/memory/ems-sim/ems-sim-deploy.md'], reason: 'r', sources: ['S1#1'] }]);
+    expect(out.flags[0]?.files).toEqual(['notes/memory/ems-sim/ems-sim-deploy.md']);
   });
 });
