@@ -82,6 +82,7 @@ export function knowledgePrBody(input: {
     lines.push(`## 新增（${local.length}）`, '');
     for (const item of local) {
       lines.push(`- ${KIND_LABEL[item.target]}\`${knowledgePath(item)}\`：${item.lesson ? `${item.lesson.kind}「${item.lesson.title}」，` : ''}${item.text}${item.downgraded ? '（原提议提升为全局，依据不是管理员的直接指令，已改为只写入原会话）' : ''}`);
+      if (item.lesson) lines.push(`  - 不适用：${item.lesson.boundary ?? '没写，合并前补上'}`);
       lines.push(`  - 理由：${item.reason}`, `  - 来源：${sources(item.sources)}`);
     }
     lines.push('');

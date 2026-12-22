@@ -25,6 +25,8 @@ export interface LessonFields {
   kind: '正例' | '反例';
   domain: string;
   story: string;
+  /** When the rule does not hold; the reviewer fills it in when the run left it out. */
+  boundary?: string;
   /** `YYYY-MM-DD`, the run's local date; part of the file name. */
   date: string;
 }
@@ -104,6 +106,7 @@ const MAX_TEXT = 500;
 const MAX_DESCRIPTION_LINE = 160;
 const MAX_STORY = 1_500;
 const MAX_REASON = 300;
+const MAX_BOUNDARY = 400;
 const MAX_SKILL_BODY = 20_000;
 const MAX_DESCRIPTION = 300;
 const NOTE_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
@@ -360,13 +363,15 @@ function validateBrainAddition(
     const story = cleanLine(item.story, MAX_STORY);
     const kind = item.kind === '正例' || item.kind === '反例' ? item.kind : undefined;
     if (!title || !domain || !story || !kind) return { error: '案例缺少标题、领域、经过或类型' };
+    const boundary = cleanLine(item.boundary, MAX_BOUNDARY);
     const secret = findSecret(`${title}
-${story}`);
+${story}
+${typeof item.boundary === 'string' ? item.boundary : ''}`);
     if (secret) return { error: `疑似包含凭证（${secret}）` };
     return {
       ...base,
       principle,
-      lesson: { title, kind, domain, story, date: brain.today },
+      lesson: { title, kind, domain, story, ...(boundary ? { boundary } : {}), date: brain.today },
       hash: hashOf(['add', target, name, key]),
     };
   }

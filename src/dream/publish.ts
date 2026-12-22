@@ -241,6 +241,7 @@ async function writeBrainAddition(
       kind: addition.lesson!.kind,
       principle: addition.principle ?? '',
       story: addition.lesson!.story,
+      ...(addition.lesson!.boundary ? { boundary: addition.lesson!.boundary } : {}),
       rule: addition.text,
       point: addition.reason,
       batchId,
