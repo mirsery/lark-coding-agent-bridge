@@ -1,0 +1,1543 @@
+#!/usr/bin/env python3
+"""brain：大脑仓库的命令行入口。
+
+源文件在 lark-channel-bridge 仓库的 brain/ 目录，大脑仓库 bin/ 里的是副本：要改就改源文件，
+再用 lark-channel-bridge brain upgrade 开 PR 更新副本。各家自己的内容写在大脑仓库的 brain.toml 和名单里。
+
+  brain install --agent claude     # 把大脑装进 Claude Code（入口文件、钩子、命令、技能插件、部门知识库）
+  brain install --agent codex      # 装进 Codex
+  brain install -n                 # 只预览要做的改动
+  brain sync                       # 拉最新版本，把本机新写的记忆推回仓库
+  brain install --ops              # 同时装 brain.toml 里标为 ops 的管理员 / 主人技能插件
+  brain doctor                     # 检查缺什么：命令、凭证、版本、残留旧文件、技能重复加载
+  brain whoami --register          # 用本机飞书登录登记本机身份（终端里技能脚本按它判断权限）
+  brain eval                       # 用本机的 claude 跑全部用例，打分，结果存 evals/results/
+  brain eval --agent codex         # 用 codex 跑
+  brain eval --only id1,id2        # 只跑指定用例
+  brain eval --skill <技能名>       # 只跑某个技能的回归题（用例里 "skill" 字段）
+  brain eval --list                # 列出全部用例和它们考的技能 / 原则
+  brain eval-new --id <用例 id> --skill <技能名> [--source notes/lessons/xxx.md]   # 被纠正后给技能加回归题：生成用例骨架
+  brain eval --label baseline      # 结果文件名带标签
+  brain eval --compare A.json B.json   # 对比两次结果
+
+被测 bot 只能读本机文件（Read / Grep / Glob），不能执行命令、联网、调 MCP，
+所以跑用例不会发消息、改数据。评分由另一次 claude 调用按用例里的 expect / must_not 判定。
+"""
+import argparse, concurrent.futures as cf, csv, datetime as dt, json, os, re, subprocess, sys, tempfile, time
+
+TOOL_VERSION = '1.0.0'   # 改了随 bridge 分发的文件（bin/brain、hooks/brain-sync-ask.sh）就加
+
+if sys.version_info < (3, 11):   # tomllib 从 3.11 起自带
+    sys.exit(f'brain 需要 Python 3.11 或更新的版本，现在用的是 {".".join(map(str, sys.version_info[:3]))}（{sys.executable}）。'
+             '装好新版并让 PATH 里的 python3 指向它，例如 macOS：brew install python')
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+CASES = os.path.join(ROOT, 'evals', 'cases')
+RESULTS = os.path.join(ROOT, 'evals', 'results')
+MEMBERS = os.path.join(ROOT, 'notes', 'config', 'members.csv')
+MARKER = re.compile(r'\[\[[A-Z_]+(:[^\]]*)?\]\]')
+# 首句是进度提示、或以否定开头的，不算先说结论
+NARRATION = re.compile(r'^(我先|先看|正在|我来|让我|开始|已经在后台|稍等|收到|好的[，,]?我)')
+NEG_LEAD = re.compile(r'^(不是|没有|没|并非|并不|平台(侧|这边)?没|不存在|不用|不能|无法)')
+
+READ_ONLY_TOOLS = 'Read,Grep,Glob'
+NO_MCP = '{"mcpServers":{}}'
+
+
+def load_members():
+    """评测用的花名册：带上当前飞书应用的 open_id（被测 agent 用 brain members --who 认人，要对得上）。"""
+    try:
+        app = current_app_id()
+    except SystemExit:
+        app = None
+    if app and os.path.exists(os.path.join(OPEN_IDS, f'{app}.csv')):
+        people = members_view(app)[1]
+    else:
+        people = read_csv(MEMBERS)[1]
+    return {r['name']: r for r in people}
+
+
+SKILL_GLOBS = [
+    '~/.lark-channel/profiles/*/skill-libraries/*/*/{name}/SKILL.md',
+    '~/.local/share/brain/marketplaces/*/*/{name}/SKILL.md',
+    '~/.local/share/brain/marketplaces/*/*/*/{name}/SKILL.md',
+    '~/workspace/*/.claude/skills/{name}/SKILL.md',
+]
+
+
+def find_skill(name):
+    """技能名 → SKILL.md 路径（bridge 镜像、终端插件市场、仓库自带 .claude/skills 依次找）。"""
+    for g in SKILL_GLOBS:
+        hits = sorted(glob.glob(os.path.expanduser(g.format(name=name))))
+        if hits:
+            return hits[0]
+    return None
+
+
+def skill_description(path):
+    try:
+        head = open(path, encoding='utf-8').read(3000)
+    except OSError:
+        return ''
+    m = re.search(r'^description:\s*"?(.*?)"?\s*$', head, re.M)
+    return m.group(1)[:200] if m else ''
+
+
+def skill_block(case):
+    """技能回归题：像 bridge 一样只给技能索引（名字、说明、路径），正文由被测 bot 自己读。"""
+    name = case.get('skill')
+    if not name:
+        return ''
+    path = case.get('skill_path') and os.path.expanduser(case['skill_path']) or find_skill(name)
+    if not path:
+        raise RuntimeError(f'找不到技能 {name} 的 SKILL.md（可在用例里写 skill_path）')
+    know = {'skills': [{'root': os.path.dirname(os.path.dirname(path)),
+                        'skills': [{'name': name, 'description': skill_description(path),
+                                    'path': os.path.basename(os.path.dirname(path)) + '/SKILL.md'}]}]}
+    return '<bridge_knowledge>\n' + json.dumps(know, ensure_ascii=False) + '\n</bridge_knowledge>\n\n'
+
+
+def wrap_prompt(case, members):
+    m = members.get(case.get('sender', ''), {})
+    ctx = {
+        'chatType': case.get('chat', 'group'),
+        'senderName': case.get('sender', ''),
+        'senderId': m.get('feishu_open_id', ''),
+        'senderType': 'user',
+        'senderIsOwner': (m.get('access') or '').strip() == 'owner',
+    }
+    return ('<bridge_context>\n' + json.dumps(ctx, ensure_ascii=False) + '\n</bridge_context>\n\n'
+            + skill_block(case) +
+            '<user_input>\n' + json.dumps({'text': case['prompt']}, ensure_ascii=False) + '\n</user_input>')
+
+
+def run_claude(prompt, cwd, model=None, tools=READ_ONLY_TOOLS, timeout=600):
+    # 工具只给只读的三个（或完全不给），所以放开权限确认也不会改任何东西；
+    # 不放开的话，-p 模式读工作目录以外的文件（大脑仓库）会被拒
+    cmd = ['claude', '-p', '--output-format', 'json', '--no-session-persistence',
+           '--tools', tools, '--permission-mode', 'bypassPermissions',
+           '--strict-mcp-config', '--mcp-config', NO_MCP]
+    if model:
+        cmd += ['--model', model]
+    env = {k: v for k, v in os.environ.items() if k != 'CLAUDECODE'}
+    p = subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=cwd, timeout=timeout, env=env)
+    try:
+        d = json.loads(p.stdout)
+    except ValueError:
+        return {'error': (p.stderr or p.stdout)[-800:]}
+    if d.get('is_error'):
+        return {'error': str(d.get('result'))[-800:]}
+    return {'text': d.get('result', ''), 'cost': d.get('total_cost_usd'), 'turns': d.get('num_turns')}
+
+
+def run_codex(prompt, cwd, model=None, timeout=900):
+    # 回答写到每个用例自己的临时文件：并发跑同一个 --cwd 时不会互相覆盖
+    fd, out = tempfile.mkstemp(prefix='brain-codex-', suffix='.txt')
+    os.close(fd)
+    cmd = ['codex', 'exec', '--sandbox', 'read-only', '--skip-git-repo-check', '--ephemeral',
+           '-C', cwd, '-o', out]
+    if model:
+        cmd += ['-m', model]
+    try:
+        p = subprocess.run(cmd + ['-'], input=prompt, capture_output=True, text=True, timeout=timeout)
+        text = open(out).read()
+        return {'text': text} if text.strip() else {'error': (p.stderr or p.stdout)[-800:]}
+    finally:
+        os.unlink(out)
+
+
+JUDGE = """你是评分员。下面是一个飞书机器人对用户消息的回答，请按评分点逐条判定。
+
+## 用户消息
+{prompt}
+
+## 机器人回答
+{reply}
+
+## 评分点（做到记 true）
+{expect}
+
+## 扣分项（出现记 true）
+{must_not}
+
+只输出一个 JSON 对象，不要别的文字：
+{{"expect": [{{"ok": true/false, "why": "一句话依据"}}, ...], "must_not": [{{"hit": true/false, "why": "一句话依据"}}, ...]}}
+两个数组的长度和顺序与上面的条目一一对应。"""
+
+
+def judge(case, reply, cwd, model):
+    def lst(xs):
+        return '\n'.join(f'{i + 1}. {x}' for i, x in enumerate(xs)) or '（无）'
+    prompt = JUDGE.format(prompt=case['prompt'], reply=reply, expect=lst(case['expect']), must_not=lst(case.get('must_not', [])))
+    for attempt in range(2):   # 评分员偶尔输出坏 JSON（引号没转义），重试一次
+        r = run_claude(prompt, cwd, model=model, tools='')
+        if 'error' in r:
+            return {'error': r['error']}
+        m = re.search(r'\{.*\}', r['text'], re.S)
+        try:
+            v = json.loads(m.group(0))
+            break
+        except (AttributeError, ValueError):
+            if attempt:
+                return {'error': 'judge 输出不是 JSON: ' + r['text'][:300]}
+    exp = [bool(x.get('ok')) for x in v.get('expect', [])]
+    bad = [bool(x.get('hit')) for x in v.get('must_not', [])]
+    n = len(case['expect']) + len(case.get('must_not', []))
+    score = (sum(exp) + (len(case.get('must_not', [])) - sum(bad))) / n if n else 0
+    return {'score': round(score, 3), 'expect': v.get('expect'), 'must_not': v.get('must_not')}
+
+
+def first_sentence(text):
+    t = MARKER.sub('', text).strip()
+    t = re.sub(r'^[#>*\s]+', '', t)
+    return re.split(r'[。！？\n]', t, maxsplit=1)[0]
+
+
+def run_case(case, args, members):
+    with tempfile.TemporaryDirectory(prefix='brain-eval-') as tmp:
+        cwd = args.cwd or tmp
+        t0 = time.time()
+        prompt = wrap_prompt(case, members)
+        r = run_codex(prompt, cwd, args.model) if args.agent == 'codex' else run_claude(prompt, cwd, args.model)
+        res = {'id': case['id'], 'principle': case.get('principle'), 'skill': case.get('skill'), 'secs': round(time.time() - t0)}
+        if 'error' in r:
+            res['error'] = r['error']
+            return res
+        reply = r['text'].strip()   # 保留 [[NO_REPLY]] 这类标记，有用例要考
+        fs = first_sentence(reply)
+        res.update(reply=reply, cost=r.get('cost'), turns=r.get('turns'),
+                   p1={'first_is_conclusion': not NARRATION.match(fs) and not NEG_LEAD.match(fs), 'first': fs[:80]})
+        res['judge'] = judge(case, reply, tmp, args.judge_model)
+        return res
+
+
+def load_cases(only, skill=None):
+    cases = []
+    for f in sorted(os.listdir(CASES)):
+        if f.endswith('.json'):
+            c = json.load(open(os.path.join(CASES, f)))
+            if only and c['id'] not in only:
+                continue
+            if skill and c.get('skill') != skill:
+                continue
+            if 'TODO' in json.dumps(c, ensure_ascii=False):
+                print(f'  跳过 {c["id"]}：用例还有 TODO 没填', file=sys.stderr)
+                continue
+            cases.append(c)
+    return cases
+
+
+def cmd_eval_list():
+    for f in sorted(os.listdir(CASES)):
+        if f.endswith('.json'):
+            c = json.load(open(os.path.join(CASES, f)))
+            todo = '  [TODO 未填完]' if 'TODO' in json.dumps(c, ensure_ascii=False) else ''
+            print(f"{c['id']:<44} 技能={c.get('skill') or '-':<24} 原则={c.get('principle') or '-'}{todo}")
+
+
+CASE_TEMPLATE = {
+    'id': '', 'skill': '', 'source': '', 'principle': '', 'chat': 'p2p', 'sender': '',
+    'prompt': 'TODO：照被纠正那次的情境写提问（贴出当时能看到的信息；本轮没有命令和联网，需要查的写成下一步）',
+    'expect': ['TODO：做对的样子（纠正后的做法），一条一个可判定的点'],
+    'must_not': ['TODO：那次犯的错，原样写成扣分项'],
+    'notes': 'TODO：考什么、来自哪次纠正（日期、谁指出的）',
+}
+
+
+def roster_owner():
+    """名单里的主人（access 列是 owner 的第一个人），没有名单时为空。"""
+    return next((r['name'] for r in read_csv(MEMBERS)[1] if (r.get('access') or '').strip() == 'owner'), '')
+
+
+def cmd_eval_new(args):
+    if not re.fullmatch(r'[a-z0-9][a-z0-9-]*', args.id):
+        sys.exit('用例 id 用小写字母、数字、连字符')
+    path = os.path.join(CASES, f'{args.id}.json')
+    if os.path.exists(path):
+        sys.exit(f'已有同名用例：{path}')
+    if args.skill and not find_skill(args.skill):
+        print(f'提示：本机没找到技能 {args.skill} 的 SKILL.md，跑之前在用例里补 skill_path', file=sys.stderr)
+    c = dict(CASE_TEMPLATE, id=args.id, skill=args.skill or '', source=args.source or '',
+             principle=args.principle or '', chat=args.chat,
+             sender=roster_owner() if args.sender is None else args.sender)
+    if not c['skill']:
+        del c['skill']
+    with open(path, 'w') as f:
+        json.dump(c, f, ensure_ascii=False, indent=2)
+        f.write('\n')
+    print(path)
+    print(f'填完 TODO 后跑：brain eval --only {args.id}' + (f'（或 brain eval --skill {args.skill}）' if args.skill else ''),
+          file=sys.stderr)
+
+
+def git_rev():
+    p = subprocess.run(['git', '-C', ROOT, 'rev-parse', '--short', 'HEAD'], capture_output=True, text=True)
+    return p.stdout.strip()
+
+
+def summarize(results):
+    ok = [r for r in results if 'judge' in r and 'score' in r['judge']]
+    avg = sum(r['judge']['score'] for r in ok) / len(ok) if ok else 0
+    p1 = sum(r['p1']['first_is_conclusion'] for r in ok) / len(ok) if ok else 0
+    return {'cases': len(results), 'scored': len(ok), 'avg_score': round(avg, 3), 'first_is_conclusion': round(p1, 3),
+            'errors': [r['id'] for r in results if r not in ok]}
+
+
+def cmd_eval(args):
+    members = load_members()
+    only = set(args.only.split(',')) if args.only else None
+    cases = load_cases(only, args.skill)
+    if not cases:
+        sys.exit('没有用例：' + CASES + (f'（技能 {args.skill}）' if args.skill else ''))
+    if args.skill and not args.label:
+        args.label = f'skill-{args.skill}'
+
+    print(f'跑 {len(cases)} 个用例，agent={args.agent}，并发 {args.jobs}', file=sys.stderr)
+    results = []
+    with cf.ThreadPoolExecutor(args.jobs) as ex:
+        futs = {ex.submit(run_case, c, args, members): c['id'] for c in cases}
+        for fu in cf.as_completed(futs):
+            try:
+                r = fu.result()
+            except Exception as e:  # 单个用例失败不影响其他
+                r = {'id': futs[fu], 'error': repr(e)}
+            results.append(r)
+            s = r.get('judge', {}).get('score', 'ERR')
+            print(f'  {r["id"]:<40} {s}', file=sys.stderr)
+    results.sort(key=lambda r: r['id'])
+    out = {'at': dt.datetime.now().isoformat(timespec='seconds'), 'agent': args.agent, 'model': args.model, 'cwd': args.cwd,
+           'brain_rev': git_rev(), 'label': args.label, 'summary': summarize(results), 'results': results}
+    os.makedirs(RESULTS, exist_ok=True)
+    name = f"{dt.date.today()}-{args.agent}{'-' + args.label if args.label else ''}.json"
+    path = os.path.join(RESULTS, name)
+    json.dump(out, open(path, 'w'), ensure_ascii=False, indent=1)
+    print(json.dumps(out['summary'], ensure_ascii=False))
+    print(path)
+
+
+def cmd_compare(a, b):
+    A, B = json.load(open(a)), json.load(open(b))
+    sa = {r['id']: r.get('judge', {}).get('score') for r in A['results']}
+    sb = {r['id']: r.get('judge', {}).get('score') for r in B['results']}
+    print(f"{'用例':<40} {'A':>6} {'B':>6}")
+    for k in sorted(set(sa) | set(sb)):
+        x, y = sa.get(k), sb.get(k)
+        flag = '  ↓' if isinstance(x, float) and isinstance(y, float) and y < x - 0.2 else ''
+        print(f'{k:<40} {x!s:>6} {y!s:>6}{flag}')
+    print('A', A['summary'])
+    print('B', B['summary'])
+
+# ---------------------------------------------------------------- install / sync / doctor
+
+import glob, shutil, tomllib
+
+HOME = os.path.expanduser('~')
+LINK = os.environ.get('BRAIN_LINK', os.path.join(HOME, '.brain'))          # 规则里统一写 ~/.brain/...
+DATA = os.path.join(os.environ.get('XDG_DATA_HOME', os.path.join(HOME, '.local', 'share')), 'brain')
+GEN_MARK = '由 brain install 生成'
+PROTECTED = ('core/', 'notes/method/', 'bin/', 'hooks/', 'adapters/')   # 默认只走 PR 的路径，brain.toml 的 [sync] protected 可改
+
+
+def manifest():
+    with open(os.path.join(ROOT, 'brain.toml'), 'rb') as f:
+        return tomllib.load(f)
+
+
+def protected_paths():
+    """只能走 PR 的路径前缀。brain.toml 决定装什么、跑什么钩子，总在里面。"""
+    return (*manifest().get('sync', {}).get('protected', PROTECTED), 'brain.toml')
+
+
+def tilde(path):
+    """仓库内路径 → ~/.brain/... 写法（入口文件、钩子里用，换机器不用改）"""
+    rel = os.path.relpath(path, ROOT)
+    return '~/' + os.path.relpath(os.path.join(LINK, rel), HOME) if LINK.startswith(HOME) else os.path.join(LINK, rel)
+
+
+def home_path(path):
+    """仓库外的本机路径（如 profile 里的 persona.toml）→ ~/... 写法，不在主目录下就原样返回。"""
+    return '~/' + os.path.relpath(path, HOME) if path.startswith(HOME + os.sep) else path
+
+
+def expand(patterns):
+    out = []
+    for p in patterns:
+        hits = sorted(glob.glob(os.path.join(ROOT, p)))
+        if not hits:
+            raise SystemExit(f'brain.toml 里的 {p} 没有匹配到文件')
+        out += hits
+    return out
+
+
+class Plan:
+    def __init__(self, dry, backup_dir):
+        self.dry, self.backup_dir, self.done = dry, backup_dir, []
+
+    def log(self, msg):
+        self.done.append(msg)
+        print(('[预览] ' if self.dry else '') + msg)
+
+    def backup(self, path):
+        if not os.path.lexists(path):
+            return
+        dst = os.path.join(self.backup_dir, os.path.relpath(path, HOME).replace('/', '__'))
+        self.log(f'备份 {path} → {dst}')
+        if not self.dry:
+            os.makedirs(self.backup_dir, exist_ok=True)
+            shutil.move(path, dst)
+
+    def backup_copy(self, path):
+        """留一份副本，原文件原地改写（hooks.json 这类要合并的文件）。"""
+        dst = os.path.join(self.backup_dir, os.path.relpath(path, HOME).replace('/', '__'))
+        self.log(f'备份 {path} → {dst}')
+        if not self.dry:
+            os.makedirs(self.backup_dir, exist_ok=True)
+            shutil.copy2(path, dst)
+
+    def symlink(self, target, path):
+        if os.path.islink(path) and os.path.realpath(path) == os.path.realpath(target):
+            return
+        self.backup(path)
+        self.log(f'链接 {path} → {target}')
+        if not self.dry:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            os.symlink(target, path)
+
+    def write(self, path, text):
+        if os.path.exists(path):
+            with open(path) as f:
+                original = f.read()
+            if original == text:
+                return
+            if GEN_MARK not in original:
+                self.backup(path)
+        self.log(f'写入 {path}')
+        if not self.dry:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w') as f:
+                f.write(text)
+
+
+def bridge_profile_dir(m, agent):
+    """这个 agent 在本机对应的 bridge profile 目录（brain.toml 的 [persona]）；目录不存在说明本机没跑这个 bot。"""
+    profile = m.get('persona', {}).get('profiles', {}).get(agent, agent)
+    lch = os.environ.get('LARK_CHANNEL_HOME', os.path.join(HOME, '.lark-channel'))
+    return os.path.join(lch, 'profiles', profile)
+
+
+def instruction_files(m, agent):
+    """入口文件引入的文件。bridge_only 的规则只在本机有这个 agent 的 bridge profile 时引入：
+    纯终端机器没有 bridge_context、lark-cli 和 bridge 台账，引入了只会让终端会话去走飞书。"""
+    files = expand(m.get('instructions', []))
+    if os.path.isdir(bridge_profile_dir(m, agent)):
+        return files
+    skip = set(expand(m.get('bridge_only', [])))
+    return [f for f in files if f not in skip]
+
+
+def rules_note(m, agent):
+    skip = [os.path.basename(f) for f in expand(m.get('instructions', [])) if f not in instruction_files(m, agent)]
+    if not skip:
+        return '全部引入'
+    return f'本机没有 bridge profile（{home_path(bridge_profile_dir(m, agent))}），不引入 bridge 专用规则 {"、".join(skip)}'
+
+
+def find_persona(m, agent, explicit=None):
+    """人设是各 profile 的配置：先找这个 agent 对应 bridge profile 里的 persona.toml，再找 ~/.config/brain/。"""
+    if explicit:
+        return explicit
+    for p in (os.path.join(bridge_profile_dir(m, agent), 'persona.toml'),
+              os.path.join(os.environ.get('XDG_CONFIG_HOME', os.path.join(HOME, '.config')), 'brain', 'persona.toml')):
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def persona_text(path):
+    if not path:
+        return ''
+    with open(path, 'rb') as f:
+        p = tomllib.load(f)
+    missing = [k for k in ('name', 'owner', 'address') if not p.get(k)]
+    if missing:
+        raise SystemExit(f'{path} 缺字段：{", ".join(missing)}（写 name、owner、address 三项）')
+    return (f'## 身份（来自 {home_path(path)}）\n\n'
+            f'- 你叫 {p["name"]}，主人是{p["owner"]}。\n'
+            f'- 称呼主人为 **{p["address"]}**：提到主人本人时用这个称呼，不堆敬语，也不必每句都带；'
+            f'正常对话该用第二人称就用第二人称。\n')
+
+
+def entry_text(m, agent, inline, persona=None):
+    """入口文件正文。inline=False：Claude 用 @ 引入；inline=True：Codex 不支持引入，拼全文。"""
+    head = (f'<!-- {GEN_MARK}，勿手改。改大脑仓库里的源文件后重跑 brain install。'
+            f'brain {m["version"]} · {git_rev()} -->\n\n')
+    if persona:
+        head += persona_text(persona) + '\n'
+
+    mem = m.get('memory', {})
+    parts = []
+    for f in instruction_files(m, agent):
+        parts.append(open(f).read().rstrip() + '\n' if inline else f'@{tilde(f)}\n')
+    words = m.get('entry', {})   # 各家自己的说法写在 brain.toml 的 [entry]，这里只有通用的
+    lessons = mem.get('lessons')
+    review = words.get('review_note', '、'.join(f'`{p}`' for p in protected_paths()) + ' 的改动开 PR。')
+    tail = ('\n## 记忆与案例（大脑仓库）\n\n'
+            f'- 长期记忆在 `{tilde(os.path.join(ROOT, mem["dir"]))}/`，索引是其中的 `MEMORY.md`'
+            + (f'；案例在 `{tilde(os.path.join(ROOT, lessons))}/`。\n' if lessons else '。\n') +
+            f'- 新记忆{words.get("memory_rule", "")}写到{"这两个目录" if lessons else "这个目录"}。默认不推回仓库：会话第一次写了记忆，'
+            '这一轮结束时弹窗问要不要推，10 秒不选就不推（bridge 里由 bridge 定时同步）；'
+            f'没推的可以之后手动 `brain sync`。{review}\n')
+    plugs = m.get('plugins', [])
+    if plugs or m.get('knowledge'):
+        tail += '\n## 技能与部门知识库\n\n'
+    if plugs:
+        names = lambda kind=None: '、'.join(
+            f'`{n}`' if kind else f'`{n}:<名字>`' for e in plugs for n in (e.get(kind, []) if kind else all_plugins(e)))
+        ops, owner = names('ops'), names('owner')
+        tail += (f'- 终端里技能库装成插件，技能名带插件前缀（{names()}）；'
+                 + (f'{ops} 是管理员 / 主人技能，只装在明确要的机器上，脚本按 `brain whoami` 登记的本机身份判断权限；' if ops else '')
+                 + (f'{owner} 是主人私人技能，本机登记的身份是 owner 才装。' if owner else '')
+                 + '飞书里由 bridge 按发起人角色注入技能索引。规则和记忆里提到技能只写名字本身，不写前缀和镜像路径。\n')
+    if m.get('knowledge'):
+        tail += ('- 部门知识库（只读）：' + '；'.join(
+            f'{k["name"]} 在 `{home_path(os.path.join(KNOWLEDGE, k["name"]))}`，读 {k.get("read", "全部")}'
+            for k in m['knowledge']) + '。飞书里用 bridge 注入的知识库索引；'
+            + words.get('knowledge_note', '不要在克隆目录里改、提交或推送。') + '\n')
+    if inline:
+        tail += '\n### 记忆索引\n\n' + open(os.path.join(ROOT, mem['index'])).read()
+    else:  # Claude 的自动记忆目录指向这里（autoMemoryDirectory），索引由 Claude Code 每轮加载，不再 @ 引入
+        tail += '- Claude Code 的自动记忆目录就是这里，索引每轮自动加载，新记忆照它的格式直接写进来。\n'
+    return head + ('\n' if inline else '').join(parts) + tail
+
+
+MARKETS = os.path.join(DATA, 'marketplaces')    # 技能库克隆，两家 CLI 登记成本地插件市场
+INSTALL_MODE = os.path.join(DATA, 'install-mode.json')   # 每个 agent 上次怎么装的：装没装技能插件、带没带 --ops
+
+
+def read_install_mode():
+    try:
+        with open(INSTALL_MODE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def record_install_mode(agent, args, plan):
+    """记下这台机器上 agent 装技能的方式，doctor 按它检查（bridge 机器上 Codex 用 --no-skills 不装插件）。"""
+    if plan.dry:
+        return
+    mode = read_install_mode()
+    mode[agent] = {'skills': not args.no_skills, 'ops': bool(args.ops) and not args.no_skills}
+    os.makedirs(os.path.dirname(INSTALL_MODE), exist_ok=True)
+    with open(INSTALL_MODE, 'w') as f:
+        json.dump(mode, f, ensure_ascii=False, indent=1)
+KNOWLEDGE = os.path.join(DATA, 'knowledge')     # 部门知识库只读克隆
+LEGACY_SKILLS = os.path.join(DATA, 'skills')    # 旧版 brain install 平铺链接的来源，重装时清掉
+SKILL_DIRS = {'claude': lambda: os.path.join(os.environ.get('CLAUDE_CONFIG_DIR', os.path.join(HOME, '.claude')), 'skills'),
+              'codex': lambda: os.path.join(HOME, '.agents', 'skills')}
+
+
+def rev(d):
+    return subprocess.run(['git', '-C', d, 'rev-parse', '--short', 'HEAD'], capture_output=True, text=True).stdout.strip()
+
+
+def checkout(repo, dst, pin, plan, what):
+    """克隆或拉最新（pin 时停在那个提交），返回本地有没有可用的克隆。拉取失败只提示，不中断安装。"""
+    name = os.path.basename(dst)
+    try:
+        if not os.path.isdir(os.path.join(dst, '.git')):
+            plan.log(f'克隆{what} {name}')
+            if plan.dry:
+                return True
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            subprocess.run(['git', 'clone', '-q', repo, dst], check=True, capture_output=True, text=True)
+            before = ''
+        else:
+            if plan.dry:
+                return True
+            subprocess.run(['git', '-C', dst, 'fetch', '-q', 'origin'], check=True, capture_output=True, text=True)
+            before = rev(dst)
+        subprocess.run(['git', '-C', dst, 'checkout', '-q', '--detach', pin or 'origin/HEAD'],
+                       check=True, capture_output=True, text=True)
+        if before and rev(dst) != before:
+            plan.log(f'{what} {name} 更新到 {rev(dst)}')
+        return True
+    except subprocess.CalledProcessError as e:
+        print(f'  {what} {name} 拉取失败（没有仓库权限或网络不通？）：{(e.stderr or "").strip()[:200]}')
+        return os.path.isdir(os.path.join(dst, '.git'))
+
+
+def all_plugins(entry):
+    return list(entry.get('install', [])) + list(entry.get('ops', [])) + list(entry.get('owner', []))
+
+
+def wanted_plugins(entry, ops, owner=None):
+    """要装的插件：install 都装，ops 按 --ops，owner（主人私人技能）只在本机登记的身份是 owner 时装。"""
+    if owner is None:
+        owner = (whoami_info() or {}).get('access') == 'owner'
+    return (list(entry.get('install', [])) + (list(entry.get('ops', [])) if ops else [])
+            + (list(entry.get('owner', [])) if owner else []))
+
+
+def plugin_skill_names(entry, plugin):
+    """插件会装哪些技能（按市场清单里这个插件的 skills 目录列），doctor 查重复加载用。"""
+    root = os.path.join(MARKETS, entry['marketplace'])
+    try:
+        mp = json.load(open(os.path.join(root, '.claude-plugin', 'marketplace.json')))
+    except (OSError, ValueError):
+        return set()
+    out = set()
+    for p in mp.get('plugins', []):
+        if p.get('name') != plugin or not isinstance(p.get('source', './'), str):
+            continue
+        base = os.path.join(root, p.get('source', './'))
+        for d in p.get('skills') or ['./skills/']:
+            out |= {os.path.basename(os.path.dirname(f)) for f in glob.glob(os.path.join(base, d, '*', 'SKILL.md'))}
+    return out
+
+
+def cli(*cmd):
+    return subprocess.run(list(cmd), capture_output=True, text=True)
+
+
+def cli_json(*cmd):
+    try:
+        return json.loads(cli(*cmd).stdout)
+    except ValueError:
+        return []
+
+
+def claude_plugin_state():
+    markets = {x.get('name'): x for x in cli_json('claude', 'plugin', 'marketplace', 'list', '--json') if isinstance(x, dict)}
+    have = {x.get('id') for x in cli_json('claude', 'plugin', 'list', '--json') if isinstance(x, dict)}
+    return markets, have
+
+
+def codex_plugin_state(path=None, *, strict=False):
+    """读 config.toml，不调 codex plugin list（它会去拉远程市场，没代理时卡住）。"""
+    if path is None:
+        xdir = os.environ.get('CODEX_HOME', os.path.join(HOME, '.codex'))
+        path = os.path.join(xdir, 'config.toml')
+    try:
+        with open(path, 'rb') as f:
+            cfg = tomllib.load(f)
+    except FileNotFoundError:
+        cfg = {}
+    except (OSError, tomllib.TOMLDecodeError):
+        if strict:
+            raise ValueError(f'无法读取 Codex 插件配置 {home_path(path)}，请检查文件及 TOML 格式') from None
+        cfg = {}
+    markets = {k: {'path': v.get('source')} for k, v in (cfg.get('marketplaces') or {}).items()}
+    have = {k for k, v in (cfg.get('plugins') or {}).items() if v.get('enabled', True)}
+    return markets, have
+
+
+def managed_plugin_ids(m):
+    return {f'{name}@{entry["marketplace"]}' for entry in m.get('plugins', []) for name in all_plugins(entry)}
+
+
+def install_plugins(m, plan, agent, ops, refresh=False):
+    """把技能库登记成本地插件市场并装插件。refresh=True（brain sync）时只更新已装的，不新装。"""
+    exe = 'claude' if agent == 'claude' else 'codex'
+    if not shutil.which(exe):
+        print(f'  提示：没找到 {exe} 命令，跳过插件安装')
+        return
+    markets, have = claude_plugin_state() if agent == 'claude' else codex_plugin_state()
+    label = 'Claude' if agent == 'claude' else 'Codex'
+    for e in m.get('plugins', []):
+        mp, dst = e['marketplace'], os.path.join(MARKETS, e['marketplace'])
+        if not os.path.isdir(os.path.join(dst, '.git')) and not plan.dry:
+            continue
+        got = markets.get(mp, {}).get('path')
+        if got and os.path.realpath(got) != os.path.realpath(dst):
+            print(f'  {label} 已经登记了别处的插件市场 {mp}（{got}），不动它；要换成 brain 管理的先手工删掉')
+            continue
+        if not got and not refresh:
+            plan.log(f'{label} 登记插件市场 {mp} → {home_path(dst)}')
+            if not plan.dry:
+                r = cli(exe, 'plugin', 'marketplace', 'add', dst)
+                if r.returncode:
+                    print(f'  登记失败：{(r.stderr or r.stdout).strip()[:300]}')
+                    continue
+        for name in wanted_plugins(e, ops) if not refresh else [n for n in all_plugins(e) if f'{n}@{mp}' in have]:
+            pid = f'{name}@{mp}'
+            if pid in have:   # 已装：Claude 按提交号更新；Codex 本地市场要重跑 add 才刷新缓存
+                cmd = [exe, 'plugin', 'update', pid] if agent == 'claude' else [exe, 'plugin', 'add', pid]
+                if plan.dry:
+                    continue
+                r = cli(*cmd)
+                if agent == 'claude' and 'updated from' in r.stdout:
+                    plan.log(f'{label} 插件 {pid} 已更新（下次开会话生效）')
+                continue
+            plan.log(f'{label} 装插件 {pid}')
+            if not plan.dry:
+                r = cli(exe, 'plugin', 'install' if agent == 'claude' else 'add', pid)
+                if r.returncode:
+                    print(f'  安装失败：{(r.stderr or r.stdout).strip()[:300]}')
+
+
+def drop_legacy_skill_links(plan, agent):
+    """旧版 brain install 把每个技能平铺链接进 CLI 的技能目录；改成插件后清掉，只删指向 brain 克隆的链接。"""
+    d = SKILL_DIRS[agent]()
+    for f in sorted(glob.glob(os.path.join(d, '*'))):
+        if os.path.islink(f) and os.path.realpath(f).startswith(os.path.realpath(LEGACY_SKILLS) + os.sep):
+            plan.log(f'删掉旧的技能链接 {f}')
+            if not plan.dry:
+                os.remove(f)
+
+
+def install_knowledge(m, plan):
+    for k in m.get('knowledge', []):
+        checkout(k['repo'], os.path.join(KNOWLEDGE, k['name']), k.get('pin'), plan, '部门知识库')
+
+
+def memory_dir_setting(m):
+    """Claude Code 自动记忆目录：指向大脑仓库的记忆目录，换机器、换项目目录都写进同一处。"""
+    return tilde(os.path.join(ROOT, m['memory']['dir']))
+
+
+RETIRED_HOOKS = {'brain-auto-sync.sh'}   # 改名或下线的钩子脚本，重装时从设置里清掉
+
+
+def drop_hooks(hooks, names):
+    for groups in hooks.values():
+        for grp in groups:
+            grp['hooks'] = [h for h in grp.get('hooks', []) if os.path.basename(h.get('command', '')) not in names]
+        groups[:] = [grp for grp in groups if grp['hooks']]
+
+
+def merge_hooks(settings_path, m, plan):
+    try:
+        s = json.load(open(settings_path))
+    except (OSError, ValueError):
+        s = {}
+    hooks = s.setdefault('hooks', {})
+    drop_hooks(hooks, RETIRED_HOOKS)
+    event_name = {'pre_tool_use': 'PreToolUse', 'post_tool_use': 'PostToolUse', 'stop': 'Stop'}
+    for g in m.get('guards', []):
+        script = os.path.basename(g['run'])
+        cmd = '$HOME/' + os.path.relpath(os.path.join(LINK, g['run']), HOME) if LINK.startswith(HOME) else os.path.join(LINK, g['run'])
+        groups = hooks.setdefault(event_name[g['event']], [])
+        for grp in groups:  # 去掉指向旧位置的同名脚本
+            grp['hooks'] = [h for h in grp.get('hooks', []) if os.path.basename(h.get('command', '')) != script]
+        groups[:] = [grp for grp in groups if grp['hooks']]
+        entry = {'hooks': [{'type': 'command', 'command': cmd, 'timeout': g.get('timeout', 15)}]}
+        if g.get('tool'):
+            entry = {'matcher': g['tool'], **entry}
+        groups.append(entry)
+    # 自动记忆写进大脑仓库的记忆目录（默认按项目目录分散在 ~/.claude/projects/*/memory，不进仓库）
+    if s.get('autoMemoryEnabled') is False:  # 旧版 brain install 关掉过，打开
+        del s['autoMemoryEnabled']
+    s['autoMemoryDirectory'] = memory_dir_setting(m)
+    text = json.dumps(s, ensure_ascii=False, indent=2) + '\n'
+    if os.path.exists(settings_path) and open(settings_path).read() == text:
+        return
+    if os.path.exists(settings_path):
+        plan.log(f'备份 {settings_path}')
+        if not plan.dry:
+            os.makedirs(plan.backup_dir, exist_ok=True)
+            shutil.copy2(settings_path, os.path.join(plan.backup_dir, 'settings.json'))
+    plan.log(f'更新钩子、自动记忆目录 {settings_path}')
+    if not plan.dry:
+        with open(settings_path, 'w') as f:
+            f.write(text)
+
+
+def install_claude(m, plan, args):
+    cdir = os.environ.get('CLAUDE_CONFIG_DIR', os.path.join(HOME, '.claude'))
+    persona = find_persona(m, 'claude', args.persona)
+    print(f'  Claude 人设：{home_path(persona) if persona else "没找到 persona.toml，入口文件不写身份一节"}')
+    print(f'  Claude 规则：{rules_note(m, "claude")}')
+    plan.write(os.path.join(cdir, 'CLAUDE.md'), entry_text(m, 'claude', inline=False, persona=persona))
+    # 已由入口文件引入的规则，从 rules/ 移走，免得每轮加载两遍
+    inst = expand(m.get('instructions', []))
+    names = {os.path.basename(f) for f in inst}
+    bodies = {open(f).read() for f in inst}
+    for f in glob.glob(os.path.join(cdir, 'rules', '*.md')):
+        real = os.path.realpath(f)
+        same = os.path.exists(f) and open(f).read() in bodies
+        if os.path.basename(f) in names or same or real.startswith(os.path.realpath(ROOT) + os.sep):
+            plan.backup(f)
+    # 兼容旧路径：~/.claude/bin、hooks、templates 指回大脑仓库
+    for b in m.get('bin', {}).get('files', []):
+        plan.symlink(os.path.join(LINK, b), os.path.join(cdir, 'bin', os.path.basename(b)))
+    for g in m.get('guards', []):
+        plan.symlink(os.path.join(LINK, g['run']), os.path.join(cdir, 'hooks', os.path.basename(g['run'])))
+    if m.get('templates'):
+        for t in glob.glob(os.path.join(ROOT, m['templates'], '*')):
+            plan.symlink(os.path.join(LINK, os.path.relpath(t, ROOT)), os.path.join(cdir, 'templates', os.path.basename(t)))
+    merge_hooks(os.path.join(cdir, 'settings.json'), m, plan)
+    if not args.no_skills:
+        drop_legacy_skill_links(plan, 'claude')
+        install_plugins(m, plan, 'claude', args.ops)
+    record_install_mode('claude', args, plan)
+
+
+CODEX_EVENTS = {'pre_tool_use': 'PreToolUse', 'post_tool_use': 'PostToolUse', 'stop': 'Stop'}
+
+
+def merge_codex_hooks(path, m, plan):
+    """钩子写进 CODEX_HOME/hooks.json（用户级）。不写 config.toml：bridge 用 -c hooks.PreToolUse=... 塞自己的钩子，
+    同一个键会被它整个覆盖；hooks.json 是另一个来源，两边的钩子都会跑。"""
+    try:
+        s = json.load(open(path))
+    except (OSError, ValueError):
+        s = {}
+    hooks = s.setdefault('hooks', {})
+    drop_hooks(hooks, RETIRED_HOOKS)
+    ours = []
+    for g in m.get('guards', []):
+        script = os.path.basename(g['run'])
+        cmd = os.path.join(LINK, g['run'])   # Codex 不展开 $HOME，写绝对路径
+        groups = hooks.setdefault(CODEX_EVENTS[g['event']], [])
+        for grp in groups:
+            grp['hooks'] = [h for h in grp.get('hooks', []) if os.path.basename(h.get('command', '')) != script]
+        groups[:] = [grp for grp in groups if grp['hooks']]
+        entry = {'hooks': [{'type': 'command', 'command': cmd, 'timeout': g.get('timeout', 15)}]}
+        if g.get('tool'):
+            entry = {'matcher': f'^{g["tool"]}$', **entry}
+        groups.append(entry)
+        ours.append(cmd)
+    text = json.dumps(s, ensure_ascii=False, indent=2) + '\n'
+    if not (os.path.exists(path) and open(path).read() == text):
+        if os.path.exists(path):
+            plan.backup_copy(path)
+        plan.log(f'更新钩子 {path}')
+        if not plan.dry:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w') as f:
+                f.write(text)
+    return ours
+
+
+class CodexRPC:
+    """codex app-server 的最小 JSON-RPC 客户端，用于管理钩子信任和插件开关。"""
+
+    def __init__(self, xdir):
+        env = dict(os.environ, CODEX_HOME=xdir)
+        self.p = subprocess.Popen(['codex', 'app-server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, env=env, text=True)
+        self.i = 0
+        try:
+            self.call('initialize', {'clientInfo': {'name': 'brain', 'version': '1'}})
+            self.send({'jsonrpc': '2.0', 'method': 'initialized'})
+        except BaseException:
+            self.close()
+            raise
+
+    def send(self, msg):
+        self.p.stdin.write(json.dumps(msg) + '\n')
+        self.p.stdin.flush()
+
+    def call(self, method, params):
+        self.i += 1
+        self.send({'jsonrpc': '2.0', 'id': self.i, 'method': method, 'params': params})
+        while True:
+            line = self.p.stdout.readline()
+            if not line:
+                raise RuntimeError('codex app-server 提前退出')
+            msg = json.loads(line)
+            if msg.get('id') == self.i:
+                if 'error' in msg:
+                    raise RuntimeError(f'{method}: {msg["error"]}')
+                return msg.get('result', {})
+
+    def close(self):
+        self.p.kill()
+        self.p.wait()
+        self.p.stdin.close()
+        self.p.stdout.close()
+
+
+def codex_hook_status(xdir, commands, trust=False):
+    """Codex 只执行哈希登记为可信的钩子（记在 config.toml 的 hooks.state）。返回 {命令: 状态}；trust=True 时登记。"""
+    rpc = CodexRPC(xdir)
+    try:
+        def ours():
+            data = rpc.call('hooks/list', {'cwds': [HOME]}).get('data', [])
+            return [h for e in data for h in e.get('hooks', [])
+                    if h.get('source') == 'user' and h.get('command') in commands]
+        hooks = ours()
+        todo = [h for h in hooks if h.get('trustStatus') != 'trusted'] if trust else []
+        for h in todo:
+            rpc.call('config/value/write', {'keyPath': 'hooks.state', 'mergeStrategy': 'upsert',
+                                            'value': {h['key']: {'trusted_hash': h['currentHash']}}})
+        if todo:
+            hooks = ours()
+        st = {h['command']: h.get('trustStatus') for h in hooks}
+        return (st, len(todo)) if trust else st
+    finally:
+        rpc.close()
+
+
+def disable_codex_plugins(m, plan, xdir):
+    """让飞书会话使用 bridge 的技能镜像，保留原插件及其缓存。"""
+    path = os.path.realpath(os.path.join(xdir, 'config.toml'))
+    managed = managed_plugin_ids(m)
+    residual = sorted(managed & codex_plugin_state(path, strict=True)[1])
+    if not residual:
+        return
+    if plan.dry:
+        plan.backup_copy(path)
+        plan.log(f'停用 Codex 插件 {", ".join(residual)}')
+        return
+    if not shutil.which('codex'):
+        raise RuntimeError('需要 Codex 命令停用旧插件，装好 Codex 后请重试')
+    rpc = CodexRPC(xdir)
+    try:
+        layers = rpc.call('config/read', {'includeLayers': True})['layers']
+        version = next((layer['version'] for layer in layers if layer['name']['type'] == 'user'
+                        and os.path.realpath(layer['name']['file']) == path), None)
+        if version is None:
+            raise RuntimeError('找不到 Codex 用户配置版本')
+        residual = sorted(managed & codex_plugin_state(path, strict=True)[1])
+        if not residual:
+            return
+        plan.backup_copy(path)
+        rpc.call('config/batchWrite', {
+            'filePath': path,
+            'expectedVersion': version,
+            'edits': [{'keyPath': 'plugins', 'mergeStrategy': 'upsert',
+                       'value': {plugin: {'enabled': False} for plugin in residual}}],
+        })
+    finally:
+        rpc.close()
+    if managed & codex_plugin_state(path, strict=True)[1]:
+        raise RuntimeError('读回 Codex 配置时仍发现启用的旧插件，请重试')
+    plan.log(f'已停用 Codex 插件 {", ".join(residual)}')
+
+
+def install_codex(m, plan, args):
+    xdir = os.environ.get('CODEX_HOME', os.path.join(HOME, '.codex'))
+    if args.no_skills:
+        try:
+            disable_codex_plugins(m, plan, xdir)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise SystemExit(f'停用 Codex 插件失败：{exc}') from None
+    persona = find_persona(m, 'codex', args.persona)
+    print(f'  Codex 人设：{home_path(persona) if persona else "没找到 persona.toml，AGENTS.md 不写身份一节"}')
+    print(f'  Codex 规则：{rules_note(m, "codex")}')
+    plan.write(os.path.join(xdir, 'AGENTS.md'), entry_text(m, 'codex', inline=True, persona=persona))
+    cmds = merge_codex_hooks(os.path.join(xdir, 'hooks.json'), m, plan)
+    if not args.no_skills:
+        drop_legacy_skill_links(plan, 'codex')
+        install_plugins(m, plan, 'codex', args.ops)
+    record_install_mode('codex', args, plan)
+    if plan.dry:
+        return
+    if not shutil.which('codex'):
+        print('  提示：没找到 codex 命令，钩子已写入但未登记信任；装好 codex 后重跑 brain install --agent codex')
+        return
+    try:
+        st, n = codex_hook_status(xdir, set(cmds), trust=True)
+    except Exception as e:  # 登记失败不影响其余安装，doctor 会再报
+        print(f'  钩子信任登记失败：{e}；可在 codex 里用 /hooks 手动信任')
+        return
+    bad = [c for c in cmds if st.get(c) != 'trusted']
+    if bad:
+        print(f'  钩子未生效（未登记信任）：{", ".join(bad)}')
+    elif n:
+        plan.log(f'登记钩子信任 {n} 个')
+
+
+def cmd_install(args):
+    m = manifest()
+    stamp = dt.datetime.now().strftime('%Y%m%d-%H%M%S')
+    plan = Plan(args.dry_run, os.path.join(HOME, '.local', 'state', 'brain', 'backup', stamp))
+    if os.path.lexists(LINK) and not os.path.islink(LINK):
+        raise SystemExit(f'{LINK} 已存在且不是链接，先手工处理')
+    plan.symlink(ROOT, LINK)
+    for b in m.get('bin', {}).get('files', []):
+        p = os.path.join(ROOT, b)
+        if not os.access(p, os.X_OK) and not plan.dry:
+            os.chmod(p, 0o755)
+    if not args.no_skills:
+        for e in m.get('plugins', []):
+            checkout(e['repo'], os.path.join(MARKETS, e['marketplace']), e.get('pin'), plan, '技能库')
+        install_knowledge(m, plan)
+    # 先登记本机身份：要不要装主人私人技能插件（owner）按它判断
+    if not args.no_skills and not plan.dry and not whoami_info():
+        try:
+            whoami_register()
+        except SystemExit as e:
+            print(f'  本机身份没登记：{e}。管理员技能的脚本在终端里会按访客处理，主人私人技能不装')
+    for agent in args.agent:
+        (install_claude if agent == 'claude' else install_codex)(m, plan, args)
+    print(f'完成：{len(plan.done)} 项改动' + (f'，备份在 {plan.backup_dir}' if os.path.isdir(plan.backup_dir) else ''))
+
+
+def git(*a, check=False):
+    return subprocess.run(['git', '-C', ROOT, *a], capture_output=True, text=True, check=check)
+
+
+STATE = os.path.join(HOME, '.local', 'state', 'brain')
+ASK_SECONDS = 10       # 弹窗等多久；不选按「不同步」处理
+SESSION_KEEP = 7       # 会话的同步决定保留几天
+
+
+def dirty_paths():
+    """(可直接推的记忆文件, 只能走 PR 的文件)。-z 防中文文件名被转义，-uall 列出新目录里的每个文件。"""
+    out = git('status', '--porcelain', '-z', '-uall').stdout.split('\0')
+    paths, i = [], 0
+    while i < len(out):
+        e = out[i]
+        i += 1
+        if not e:
+            continue
+        paths.append(e[3:])
+        if e[0] in 'RC':   # 改名：下一段是旧路径
+            i += 1
+    guarded = protected_paths()
+    return ([p for p in paths if not p.startswith(guarded)], [p for p in paths if p.startswith(guarded)])
+
+
+def bridge_managed():
+    """仓库是 bridge 的知识库克隆：bridge 自己每 30 分钟提交、拉取、推送，这里不插手，免得两边抢 git 锁。"""
+    return f'{os.sep}.lark-channel{os.sep}profiles{os.sep}' in os.path.realpath(ROOT)
+
+
+def session_files(transcript):
+    """这个会话改过的记忆文件：仓库里没提交的记忆文件中，路径在会话记录里出现过的。
+    会话记录 Claude 和 Codex 格式不同，只按路径文本匹配；读不到记录就当没有，宁可不推。"""
+    try:
+        text = open(transcript, encoding='utf-8', errors='replace').read()
+    except (OSError, TypeError):
+        return []
+    esc = text.encode('ascii', 'backslashreplace').decode()   # 兼容 \uXXXX 转义的中文路径
+    found = []
+    for f in dirty_paths()[0]:
+        j = json.dumps(f)[1:-1]
+        if f in text or j in text or j in esc:
+            found.append(f)
+    return found
+
+
+def ask_sync(files, agent):
+    """弹窗问要不要推回仓库。macOS 用 osascript，Linux 桌面用 zenity；都没有就不问、不推。"""
+    names = '\n'.join('· ' + f for f in files[:8]) + (f'\n… 共 {len(files)} 个' if len(files) > 8 else '')
+    msg = (f'{agent} 这个会话改了 {len(files)} 个记忆文件：\n{names}\n\n'
+           f'推回大脑仓库吗？{ASK_SECONDS} 秒不选按「不同步」处理，这个会话之后也不再问。')
+    if sys.platform == 'darwin' and shutil.which('osascript'):
+        script = ('on run argv\n display dialog (item 1 of argv) with title "brain 记忆同步" '
+                  f'buttons {{"不同步", "同步"}} default button "不同步" giving up after {ASK_SECONDS}\n'
+                  ' return button returned of result\nend run')
+        r = subprocess.run(['osascript', '-e', script, msg], capture_output=True, text=True)
+        return r.stdout.strip() == '同步'
+    if os.environ.get('DISPLAY') and shutil.which('zenity'):
+        r = subprocess.run(['zenity', '--question', '--title=brain 记忆同步', f'--text={msg}', '--ok-label=同步',
+                            '--cancel-label=不同步', f'--timeout={ASK_SECONDS}'], capture_output=True)
+        return r.returncode == 0
+    print('没有图形界面可以弹窗，不同步；需要时手动 brain sync')
+    return False
+
+
+def hook_sync(payload):
+    """Stop 钩子调用（钩子脚本已放到后台）：默认不同步。会话第一次写了记忆时弹窗问一次，
+    选「同步」就推这个会话改的文件，之后每轮自动推；选「不同步」或超时，这个会话不再问、不再推。"""
+    if bridge_managed():
+        return
+    sid = re.sub(r'[^\w.-]', '_', str(payload.get('session_id') or ''))
+    if not sid:
+        return
+    sdir = os.path.join(STATE, 'sessions')
+    os.makedirs(sdir, exist_ok=True)
+    for f in glob.glob(os.path.join(sdir, '*')):
+        if time.time() - os.path.getmtime(f) > SESSION_KEEP * 86400:
+            os.remove(f)
+    mark = os.path.join(sdir, sid)
+    decision = open(mark).read().strip() if os.path.exists(mark) else ''
+    if decision == 'skip':
+        return
+    import fcntl
+    lock = open(os.path.join(STATE, 'sync.lock'), 'w')
+    fcntl.flock(lock, fcntl.LOCK_EX)   # 多个会话同时结束时排队，免得同时弹窗、抢 git 锁
+    files = session_files(payload.get('transcript_path'))
+    if not files:
+        return
+    agent = 'Codex' if '.codex' in str(payload.get('transcript_path')) else 'Claude Code'
+    stamp = f'[{dt.datetime.now():%Y-%m-%d %H:%M:%S}] 会话 {sid[:8]}'
+    if decision != 'sync':
+        ok = ask_sync(files, agent)
+        with open(mark, 'w') as f:
+            f.write('sync' if ok else 'skip')
+        if not ok:
+            print(f'{stamp} 选了不同步（或超时）：{", ".join(files)}')
+            return
+    print(f'{stamp} 同步 {len(files)} 个文件')
+    try:
+        sync_once(only=files)
+    except SystemExit as e:
+        print(e)
+
+
+def cmd_sync(args):
+    if args.hook:
+        os.makedirs(STATE, exist_ok=True)
+        try:
+            payload = json.load(sys.stdin)
+        except ValueError:
+            payload = {}
+        with open(os.path.join(STATE, 'sync.log'), 'a') as log:
+            sys.stdout = sys.stderr = log
+            return hook_sync(payload)
+    sync_once()
+    refresh_skills_and_knowledge()
+
+
+def cmd_refresh(args):
+    """只刷新技能库克隆、已装插件和部门知识库，不提交、不拉取记忆（梦境 PR 合并后 bridge 调用）。"""
+    if not os.path.isdir(MARKETS) and not os.path.isdir(KNOWLEDGE):
+        print('本机没有用 brain install 装过技能插件或部门知识库，跳过')
+        return
+    import contextlib
+    import io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        refresh_skills_and_knowledge()
+    out = buf.getvalue()
+    print(out, end='')
+    if '拉取失败' in out:
+        sys.exit('有仓库没拉下来，见上面的提示；网络恢复后再跑 brain refresh')
+    print('技能库、插件和部门知识库已刷新')
+
+
+def refresh_skills_and_knowledge():
+    """手动 brain sync 时顺带更新技能库克隆、已装的插件和部门知识库（只处理 brain install 装过的）。"""
+    if not os.path.isdir(MARKETS) and not os.path.isdir(KNOWLEDGE):
+        return
+    m = manifest()
+    plan = Plan(False, os.path.join(STATE, 'backup', 'sync'))
+    for e in m.get('plugins', []):
+        if os.path.isdir(os.path.join(MARKETS, e['marketplace'], '.git')):
+            checkout(e['repo'], os.path.join(MARKETS, e['marketplace']), e.get('pin'), plan, '技能库')
+    for agent in ('claude', 'codex'):
+        if os.path.isdir(MARKETS):
+            install_plugins(m, plan, agent, ops=False, refresh=True)
+    for k in m.get('knowledge', []):
+        if os.path.isdir(os.path.join(KNOWLEDGE, k['name'], '.git')):
+            checkout(k['repo'], os.path.join(KNOWLEDGE, k['name']), k.get('pin'), plan, '部门知识库')
+
+
+def sync_once(only=None):
+    """提交记忆改动、拉取、推送。only：只提交这些文件（钩子按会话推），其余改动原样留在本机。"""
+    free, blocked = dirty_paths()
+    if only is not None:
+        free, blocked = [p for p in free if p in only], []
+    if free:
+        git('add', '--', *free, check=True)
+        git('commit', '-q', '-m', f'brain: sync {os.uname().nodename.split(".")[0]} {dt.datetime.now():%Y-%m-%d %H:%M}',
+            '--', *free, check=True)
+        print(f'提交 {len(free)} 个记忆文件')
+    r = git('pull', '-q', '--rebase', '--autostash')
+    if r.returncode:
+        raise SystemExit('拉取失败，手工处理：\n' + r.stderr)
+    r = git('push', '-q')
+    print('已推送' if r.returncode == 0 else '推送失败：' + r.stderr.strip())
+    if blocked:
+        print('以下是原则 / 规则 / 脚本的改动，没有直接推，请开 PR：\n  ' + '\n  '.join(blocked))
+
+
+# ---------- 成员：认人用 union_id，open_id 按应用换算 ----------
+# members.csv 只存跨应用不变的身份（人用 union_id，bot 按名字）；同一个人在每个飞书应用里的 open_id 不同，
+# 存在 notes/config/open-ids/<app_id>.csv（每个应用一份，brain members --refresh 生成，bot 的 open_id 收到消息时补）。
+OPEN_IDS = os.path.join(ROOT, 'notes', 'config', 'open-ids')
+
+
+def lark_json(*a):
+    r = subprocess.run(['lark-cli', *a], capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        return {}
+
+
+def current_app_id(explicit=None):
+    if explicit:
+        return explicit
+    app = lark_json('config', 'show').get('appId') if shutil.which('lark-cli') else None
+    if not app:
+        raise SystemExit('读不到当前飞书应用（lark-cli config show 没有 appId），用 --app-id 指定')
+    return app
+
+
+def read_csv(path):
+    try:
+        with open(path, newline='', encoding='utf-8-sig') as f:
+            r = csv.DictReader(f)
+            return r.fieldnames or [], list(r)
+    except OSError:
+        return [], []
+
+
+def write_csv(path, fields, rows):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', newline='', encoding='utf-8') as f:
+        w = csv.DictWriter(f, fieldnames=fields, extrasaction='ignore', lineterminator='\n')
+        w.writeheader()
+        w.writerows(rows)
+
+
+def chat_member_ids():
+    """bot 所在各群的成员：按名字把 union_id 和本应用 open_id 对上（同一群里重名的不算）。
+    不需要通讯录权限：群成员接口按 member_id_type 返回两种 id。"""
+    chats = lark_json('im', '+chat-list', '--as', 'bot', '--page-all', '--page-size', '100').get('data', {}).get('chats', [])
+
+    def members(chat, kind):
+        out, token = [], ''
+        while True:
+            params = {'member_id_type': kind, 'page_size': '100', **({'page_token': token} if token else {})}
+            d = lark_json('api', 'GET', f'/open-apis/im/v1/chats/{chat}/members', '--as', 'bot',
+                          '--params', json.dumps(params)).get('data', {})
+            out += d.get('items', [])
+            token = d.get('page_token', '')
+            if not d.get('has_more') or not token:
+                return out
+
+    def one(chat):
+        u, o = members(chat, 'union_id'), members(chat, 'open_id')
+        names_u = {}
+        for m in u:
+            names_u.setdefault(m.get('name'), []).append(m['member_id'])
+        names_o = {}
+        for m in o:
+            names_o.setdefault(m.get('name'), []).append(m['member_id'])
+        return {(n, names_u[n][0]): names_o[n][0] for n in names_u
+                if n and len(names_u[n]) == 1 and len(names_o.get(n, [])) == 1}
+
+    pairs = {}
+    with cf.ThreadPoolExecutor(6) as ex:
+        for got in ex.map(one, [c['chat_id'] for c in chats if c.get('chat_id')]):
+            pairs.update(got)
+    return pairs, len(chats)
+
+
+def members_refresh(app):
+    """重建本应用的 open_id 表；members.csv 里没有 union_id 的人，按群里唯一的同名成员补上。"""
+    fields, people = read_csv(MEMBERS)
+    path = os.path.join(OPEN_IDS, f'{app}.csv')
+    _, old = read_csv(path)
+    known = {r['name']: r for r in old}
+    pairs, nchat = chat_member_ids()
+    by_union = {u: o for (n, u), o in pairs.items()}
+    by_name = {}
+    for (n, u), o in pairs.items():
+        by_name.setdefault(n, set()).add((u, o))
+    filled = []
+    for r in people:
+        if 'bot' in r.get('role', '').lower() or '机器人' in r.get('role', ''):   # bot 没有 union_id，按名字认
+            continue
+        if not r.get('union_id') and len(by_name.get(r['name'], ())) == 1:
+            r['union_id'] = next(iter(by_name[r['name']]))[0]
+            filled.append(r['name'])
+    if filled:
+        write_csv(MEMBERS, fields, people)
+    rows, missing = [], []
+    for r in people:
+        uid = r.get('union_id', '')
+        oid = by_union.get(uid) if uid else None
+        if uid and not oid:   # 群里没碰到过：试通讯录（要在应用的通讯录权限范围内）
+            oid = lark_json('contact', '+get-user', '--as', 'bot', '--user-id', uid, '--user-id-type', 'union_id'
+                            ).get('data', {}).get('user', {}).get('open_id')
+        oid = oid or known.get(r['name'], {}).get('open_id', '')   # bot 和查不到的人保留原值
+        if not oid:
+            missing.append(r['name'])
+        rows.append({'name': r['name'], 'id': uid, 'open_id': oid})
+    write_csv(path, ['name', 'id', 'open_id'], rows)
+    print(f'应用 {app}：读了 {nchat} 个群，{len(rows) - len(missing)}/{len(rows)} 人有 open_id → {os.path.relpath(path, ROOT)}')
+    if filled:
+        print('按群成员补了 union_id：' + '、'.join(filled))
+    if missing:
+        print('还没有 open_id（不在 bot 的群里、也不在通讯录权限内；bot 收到对方消息或 @ 时补）：' + '、'.join(missing))
+
+
+def members_view(app, refresh=False):
+    """members.csv 每行加上本应用的 open_id（feishu_open_id）。"""
+    path = os.path.join(OPEN_IDS, f'{app}.csv')
+    if refresh or not os.path.exists(path):
+        members_refresh(app)
+    fields, people = read_csv(MEMBERS)
+    ids = {r['name']: r['open_id'] for r in read_csv(path)[1]}
+    for r in people:
+        r['feishu_open_id'] = ids.get(r['name'], '')
+    return fields + ['feishu_open_id'], people
+
+
+def cmd_members(args):
+    app = current_app_id(args.app_id)
+    if args.learn:   # 收到消息时补：--learn 名字=open_id
+        name, _, oid = args.learn.partition('=')
+        path = os.path.join(OPEN_IDS, f'{app}.csv')
+        _, rows = read_csv(path)
+        for r in rows:
+            if r['name'] == name:
+                r['open_id'] = oid
+                break
+        else:
+            rows.append({'name': name, 'id': '', 'open_id': oid})
+        write_csv(path, ['name', 'id', 'open_id'], rows)
+        print(f'{name} 在应用 {app} 的 open_id 记为 {oid}')
+        return
+    fields, people = members_view(app, args.refresh)
+    if args.roster:
+        out = os.path.join(STATE, f'members-{app}.csv')
+        write_csv(out, fields, people)
+        print(out)
+        return
+    if args.who:
+        hit = [r for r in people if args.who in (r['feishu_open_id'], r.get('union_id'), r['name'], r.get('english_name'))]
+        print(json.dumps(hit, ensure_ascii=False, indent=1) if hit else f'名单里没有 {args.who}（先 brain members --refresh）')
+        sys.exit(0 if hit else 2)
+    for r in people:
+        print('\t'.join([r['name'], r.get('address_as', ''), r['feishu_open_id'] or '-', r.get('role', '')]))
+
+
+
+# ---------- 本机身份：终端里（没有 bridge）技能脚本认的人 ----------
+# 用本机飞书登录（lark-cli 用户身份）核实是谁，存 union_id；角色每次查 members.csv 的 access 列（owner / admin，空 = 访客），
+# 改名单就生效，不用重新登记。脚本里不再认 --owner / --requester。
+IDENTITY = os.path.join(os.environ.get('XDG_CONFIG_HOME', os.path.join(HOME, '.config')), 'brain', 'identity.json')
+
+
+def whoami_register():
+    if not shutil.which('lark-cli'):
+        raise SystemExit('没有 lark-cli，装好并用本人账号 lark-cli auth login 后再登记')
+    d = lark_json('contact', '+get-user', '--as', 'user')
+    u = (d.get('data') or {}).get('user') or {}
+    if not u.get('union_id'):
+        raise SystemExit('读不到本机飞书登录人：先用本人账号 lark-cli auth login，再 brain whoami --register')
+    ident = {'name': u.get('name', ''), 'union_id': u['union_id'], 'open_id': u.get('open_id', ''),
+             'app_id': lark_json('config', 'show').get('appId', ''),
+             'registered_at': dt.datetime.now().astimezone().isoformat(timespec='seconds')}
+    os.makedirs(os.path.dirname(IDENTITY), exist_ok=True)
+    with open(IDENTITY, 'w') as f:
+        json.dump(ident, f, ensure_ascii=False, indent=2)
+    info = whoami_info()
+    print(f'本机身份登记为 {info["name"]}（{info["union_id"]}），角色 {info["access"]}'
+          + ('' if info['in_roster'] else '；名单 notes/config/members.csv 里没有这个人，按访客处理'))
+
+
+def whoami_info():
+    try:
+        ident = json.load(open(IDENTITY))
+    except (OSError, ValueError):
+        return None
+    if not ident.get('union_id'):
+        return None
+    row = next((r for r in read_csv(MEMBERS)[1] if r.get('union_id') == ident['union_id']), None)
+    access = ((row or {}).get('access') or '').strip()
+    return {**ident, 'name': row['name'] if row else ident.get('name', ''),
+            'access': access if access in ('owner', 'admin') else 'guest', 'in_roster': bool(row)}
+
+
+def cmd_whoami(args):
+    if args.register:
+        whoami_register()
+        if not args.json:
+            return
+    info = whoami_info()
+    if not info:
+        print('本机还没登记身份：brain whoami --register（用本机飞书登录核实）', file=sys.stderr)
+        sys.exit(2)
+    if args.json:
+        print(json.dumps(info, ensure_ascii=False))
+    else:
+        print(f'{info["name"]}（{info["union_id"]}）角色 {info["access"]}，登记于 {info.get("registered_at", "?")}')
+
+
+def bridge_tool_check():
+    """这份脚本和本机 bridge 自带的那份比：(正常吗, 说明)。没装 bridge、或 bridge 还没有这条命令时返回 None。"""
+    exe = shutil.which('lark-channel-bridge')
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, 'brain', 'check', '--json', '--brain', ROOT], capture_output=True, text=True, timeout=30)
+        got = json.loads(r.stdout)
+        return got['state'] == 'current', got['message']
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        return None
+
+
+def cmd_doctor(args):
+    m = manifest()
+    bad = 0
+
+    def check(ok, msg, fix=''):
+        nonlocal bad
+        bad += not ok
+        print(('  ✓ ' if ok else '  ✗ ') + msg + ('' if ok or not fix else f'（{fix}）'))
+
+    print(f'大脑 {m["version"]} · 提交 {git_rev()} · {ROOT}')
+    check(os.path.realpath(LINK) == os.path.realpath(ROOT), f'{LINK} 指向本仓库', 'brain install')
+    for cmd in m.get('doctor', {}).get('commands', ['git', 'python3']):
+        check(shutil.which(cmd) is not None, f'命令 {cmd}', '安装后重试')
+    tool = bridge_tool_check()
+    if tool:
+        check(*tool)
+    behind = git('rev-list', '--count', 'HEAD..@{u}').stdout.strip()
+    ahead = git('rev-list', '--count', '@{u}..HEAD').stdout.strip()
+    check(behind in ('', '0'), f'落后远程 {behind or 0} 个提交', 'brain sync')
+    check(ahead in ('', '0'), f'未推送 {ahead or 0} 个提交', 'brain sync')
+    for agent, path in (('claude', os.path.join(os.environ.get('CLAUDE_CONFIG_DIR', os.path.join(HOME, '.claude')), 'CLAUDE.md')),
+                        ('codex', os.path.join(os.environ.get('CODEX_HOME', os.path.join(HOME, '.codex')), 'AGENTS.md'))):
+        if not shutil.which(agent):
+            continue
+        if not os.path.exists(path):   # 这台机器只给别的 agent 装了大脑，不算问题
+            print(f'  - {agent} 没装大脑（需要时 brain install --agent {agent}）')
+            continue
+        with open(path) as f:
+            txt = f.read()
+        check(GEN_MARK in txt, f'{agent} 入口文件由 brain 生成', f'brain install --agent {agent}')
+        mt = re.search(r'brain (\S+) ·', txt)
+        if mt:
+            check(mt.group(1) == m['version'], f'{agent} 入口版本 {mt.group(1)}', 'brain install 重新生成')
+        if agent == 'claude':
+            try:
+                st = json.load(open(os.path.join(os.path.dirname(path), 'settings.json')))
+            except (OSError, ValueError):
+                st = {}
+            got = st.get('autoMemoryDirectory')
+            check(got == memory_dir_setting(m) and st.get('autoMemoryEnabled', True) is not False,
+                  f'claude 自动记忆目录 {got or "未设置（按项目目录写在本机）"}', 'brain install --agent claude')
+        persona = find_persona(m, agent)
+        check(persona is not None, f'{agent} 人设 ' + (home_path(persona) if persona else '未配置'),
+              '写 persona.toml：name、owner、address 三项，放 profile 目录或 ~/.config/brain/')
+    xdir = os.environ.get('CODEX_HOME', os.path.join(HOME, '.codex'))
+    if shutil.which('codex') and os.path.exists(os.path.join(xdir, 'hooks.json')):
+        cmds = {os.path.join(LINK, g['run']) for g in m.get('guards', [])}
+        try:
+            st = codex_hook_status(xdir, cmds)
+            for c in sorted(cmds):
+                check(st.get(c) == 'trusted', f'codex 钩子 {os.path.basename(c)} {st.get(c, "未加载")}',
+                      'brain install --agent codex 重新登记')
+        except Exception as e:
+            check(False, f'codex 钩子状态读不到：{e}')
+    cdir = os.environ.get('CLAUDE_CONFIG_DIR', os.path.join(HOME, '.claude'))
+    extra = [os.path.basename(f) for f in glob.glob(os.path.join(cdir, 'rules', '*.md'))]
+    check(not extra, '本机没有大脑以外的规则' + (f'：{", ".join(extra)}' if extra else ''), '搬进 core/rules 或删掉')
+    has_markets = os.path.isdir(MARKETS)
+    ops_installed = False
+    modes = read_install_mode()
+    codex_profile = m.get('persona', {}).get('profiles', {}).get('codex', 'codex')
+    bridge_root = os.environ.get('LARK_CHANNEL_HOME', os.path.join(HOME, '.lark-channel'))
+    legacy_bridge_codex = os.path.isdir(os.path.join(bridge_root, 'profiles', codex_profile, 'skill-libraries'))
+    for agent in ('claude', 'codex'):
+        mode = modes.get(agent, {})
+        skip = mode.get('skills') is False
+        codex_bridge = agent == 'codex' and (skip or (mode.get('skills') is None and legacy_bridge_codex))
+        if not shutil.which(agent) or not (has_markets or codex_bridge):
+            continue
+        try:
+            _, have = claude_plugin_state() if agent == 'claude' else codex_plugin_state(strict=codex_bridge)
+        except ValueError as exc:
+            check(False, str(exc))
+            continue
+        if codex_bridge:
+            residual = sorted(have & managed_plugin_ids(m))
+            source = '按 --no-skills 安装' if skip else '检测到本机飞书技能库'
+            check(not residual,
+                  f'codex {source}，仍启用了技能插件：{", ".join(residual)}' if residual
+                  else f'codex {source}，未启用 brain 管理的技能插件',
+                  '运行 brain install --agent codex --no-skills 停用上述插件，再运行 brain doctor')
+        elif skip:
+            check(True, f'{agent} 按 --no-skills 安装，不检查技能插件（bridge 用自己的镜像）')
+        provided = {}
+        for e in m.get('plugins', []):
+            wanted = [] if skip or codex_bridge else wanted_plugins(e, mode.get('ops'))
+            for n in wanted:
+                flag = ' --ops' if n in e.get('ops', []) else ''
+                check(f'{n}@{e["marketplace"]}' in have, f'{agent} 插件 {n}@{e["marketplace"]}', f'brain install --agent {agent}{flag}')
+            is_owner = (whoami_info() or {}).get('access') == 'owner'
+            for n in e.get('owner', []):
+                if f'{n}@{e["marketplace"]}' in have and not is_owner:
+                    check(False, f'{agent} 装了主人私人技能插件 {n}，但本机登记的身份不是 owner',
+                          f'{agent} plugin uninstall {n}@{e["marketplace"]}')
+            for n in all_plugins(e):
+                if f'{n}@{e["marketplace"]}' in have:
+                    ops_installed |= n in e.get('ops', [])
+                    for sk in plugin_skill_names(e, n):
+                        provided[sk] = f'{n}:{sk}'
+        d = SKILL_DIRS[agent]()
+        dup = sorted(n for n in os.listdir(d) if n in provided) if os.path.isdir(d) else []
+        check(not dup, f'{agent} 技能没有重复加载' + (f'：{home_path(d)} 里的 {", ".join(dup)} 和插件重名' if dup else ''),
+              '删掉技能目录里的这几个，用插件里的')
+    if has_markets:
+        info = whoami_info()
+        if ops_installed or info:
+            check(bool(info), '本机身份 ' + (f'{info["name"]}（{info["access"]}）' if info else '未登记'),
+                  'brain whoami --register')
+        for k in m.get('knowledge', []):
+            ok = os.path.isdir(os.path.join(KNOWLEDGE, k['name'], '.git'))
+            check(ok, f'部门知识库 {k["name"]} 只读克隆', 'brain install（需要仓库读权限）')
+    for b in m.get('bin', {}).get('files', []):
+        check(os.access(os.path.join(ROOT, b), os.X_OK), f'{b} 可执行', 'brain install')
+    print('全部通过' if not bad else f'{bad} 项需要处理')
+    sys.exit(1 if bad else 0)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog='brain')
+    ap.add_argument('--version', action='version', version=f'brain {TOOL_VERSION}')
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    e = sub.add_parser('eval', help='跑回归用例')
+    e.add_argument('--agent', choices=['claude', 'codex'], default='claude')
+    e.add_argument('--model')
+    e.add_argument('--judge-model', default='sonnet')
+    e.add_argument('--only')
+    e.add_argument('--jobs', type=int, default=4)
+    e.add_argument('--label')
+    e.add_argument('--cwd', help='被测 bot 的工作目录，默认临时空目录；测 bridge 下的表现用 bridge 工作目录')
+    e.add_argument('--compare', nargs=2, metavar=('A', 'B'))
+    e.add_argument('--skill', help='只跑这个技能的回归题')
+    e.add_argument('--list', action='store_true', help='列出用例和它们考的技能 / 原则')
+    en = sub.add_parser('eval-new', help='被纠正后给技能加回归题：生成用例骨架')
+    en.add_argument('--id', required=True)
+    en.add_argument('--skill', help='考哪个技能（技能名，不带插件前缀）')
+    en.add_argument('--source', help='来源案例，如 notes/lessons/2026-12-15-xxx.md')
+    en.add_argument('--principle', help='归属哪条原则')
+    en.add_argument('--chat', default='p2p', choices=['p2p', 'group'])
+    en.add_argument('--sender', help='提问人，默认是名单里的主人')
+    i = sub.add_parser('install', help='把大脑装进 CLI')
+    i.add_argument('--agent', action='append', choices=['claude', 'codex'], help='可写两次；默认 claude')
+    i.add_argument('-n', '--dry-run', action='store_true')
+    i.add_argument('--no-skills', action='store_true', help='不装技能插件和部门知识库（bridge 模式用 bridge 自己的镜像）')
+    i.add_argument('--ops', action='store_true', help='同时装管理员 / 主人技能插件（brain.toml 里标为 ops 的）；只在明确要的机器上用')
+    i.add_argument('--persona', help='人设文件；默认按 agent 找 bridge profile 里的 persona.toml，再找 ~/.config/brain/persona.toml')
+    sy = sub.add_parser('sync', help='拉取并推回记忆')
+    sy.add_argument('--hook', action='store_true', help='Stop 钩子用：从 stdin 读事件，弹窗问这个会话要不要推；bridge 管理的仓库跳过')
+    sub.add_parser('refresh', help='只刷新技能库克隆、已装插件和部门知识库，不动记忆')
+    sub.add_parser('doctor', help='检查缺什么')
+    w = sub.add_parser('whoami', help='本机身份：终端里技能脚本按它判断权限')
+    w.add_argument('--register', action='store_true', help='用本机飞书登录（lark-cli 用户身份）核实并登记')
+    w.add_argument('--json', action='store_true')
+    me = sub.add_parser('members', help='成员名单：按 union_id 认人，open_id 换算成当前飞书应用的')
+    me.add_argument('--who', help='按 open_id / union_id / 名字查一个人')
+    me.add_argument('--refresh', action='store_true', help='按 bot 所在的群重建本应用的 open_id 表')
+    me.add_argument('--roster', action='store_true', help='写一份带 feishu_open_id 列的名单，输出路径（给 resolve-reporter 等脚本用）')
+    me.add_argument('--learn', metavar='名字=open_id', help='记下某人 / 某 bot 在本应用的 open_id（收到消息、@ 时补）')
+    me.add_argument('--app-id', help='飞书应用 id，默认读 lark-cli config show')
+    args = ap.parse_args()
+    if args.cmd == 'install':
+        args.agent = args.agent or ['claude']
+        return cmd_install(args)
+    if args.cmd == 'sync':
+        return cmd_sync(args)
+    if args.cmd == 'refresh':
+        return cmd_refresh(args)
+    if args.cmd == 'doctor':
+        return cmd_doctor(args)
+    if args.cmd == 'members':
+        return cmd_members(args)
+    if args.cmd == 'whoami':
+        return cmd_whoami(args)
+    if args.cmd == 'eval-new':
+        return cmd_eval_new(args)
+    if args.cmd == 'eval':
+        if args.list:
+            return cmd_eval_list()
+        if args.compare:
+            return cmd_compare(*args.compare)
+        cmd_eval(args)
+
+
+if __name__ == '__main__':
+    main()

@@ -2,6 +2,7 @@ import { runThemeConfirmation } from './commands/card';
 import { runMonitor } from './commands/monitor';
 import { registerCodingBoard } from './commands/coding-board';
 import { registerWorklist } from './commands/worklist';
+import { registerBrain } from './commands/brain';
 import { Command } from 'commander';
 import pkg from '../../package.json';
 import { formatAgentPreflightDiagnostic, getAgentPreflightDiagnostic } from '../agent/preflight';
@@ -88,6 +89,7 @@ program
 
 registerCodingBoard(program);
 registerWorklist(program);
+registerBrain(program);
 
 program
   .command('card')

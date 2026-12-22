@@ -195,6 +195,8 @@ describe('guest runs: the chat worklist (IM-05)', () => {
     '~/x/bin/lark-channel-bridge worklist show',
     'node ~/x/bin/lark-channel-bridge.mjs worklist show',
     'lark-channel-bridge secrets list',
+    'lark-channel-bridge brain check',
+    'lark-channel-bridge brain upgrade --force',
   ])('keeps every other bridge command owner-only: %s', (command) => {
     const res = bash(command);
     expect(res.code).toBe(2);

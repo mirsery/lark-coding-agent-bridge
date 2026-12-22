@@ -373,6 +373,7 @@ lark-channel-bridge migrate [--profile <name>] [--agent claude|codex|agy]
 lark-channel-bridge ps
 lark-channel-bridge kill <id|#>
 lark-channel-bridge worklist show|add|update|done|clear   # 会话在办清单，见「在办清单」
+lark-channel-bridge brain version|check|upgrade          # 大脑仓库里的 brain 工具，见「大脑仓库的 `brain` 工具」
 lark-channel-bridge --help
 ```
 
@@ -599,6 +600,41 @@ Claude 和 Codex 读的是同一份 skill 索引，一个文件同时服务两�
 ```
 
 梦境整理不往这些库写东西，它只管自己的知识库和 skill 库。
+
+### 大脑仓库的 `brain` 工具
+
+「大脑仓库」是一个带 `brain.toml` 的知识库仓库，用 `~/.brain` 指过去，规则、记忆、钩子放在一起，终端里的 Claude Code / Codex 和飞书 bot 共用一份。装进本机、检查、认人都用仓库里的 `~/.brain/bin/brain`（需要 Python 3.11 以上）：
+
+```bash
+~/.brain/bin/brain install --agent claude   # 装进 Claude Code；-n 只预览
+~/.brain/bin/brain doctor                   # 检查缺什么
+```
+
+这个脚本的源文件在 bridge 的 `brain/` 目录，大脑仓库里的是副本。更新 bridge 后看一眼副本要不要跟着更新：
+
+```bash
+lark-channel-bridge brain check             # 一致 / 较旧 / 较新 / 被手工改过
+lark-channel-bridge brain upgrade           # 开一个草稿 PR 更新副本；-n 只预览
+```
+
+`upgrade` 在远端的临时克隆里改，不碰本机的大脑目录，需要 `gh` 已登录且有写权限。副本被手工改过时会停下，确定不要那些改动再加 `--force`；要保留就提到 bridge 仓库。大脑仓库不在 `~/.brain` 时加 `--brain <路径>`。
+
+各家自己的内容写在 `brain.toml`，都可以不写：
+
+```toml
+[entry]                       # 写进 CLAUDE.md / AGENTS.md 的说法
+memory_rule = "照团队规范"      # 「新记忆……写到这两个目录」中间的话
+review_note = "规则的改动开 PR。"
+knowledge_note = "写入走评审。"  # 只读知识库后面的说明
+
+[sync]
+protected = ["core/", "bin/", "hooks/"]   # brain sync 不直接推、只走 PR 的路径；brain.toml 总在内
+
+[doctor]
+commands = ["git", "python3", "gh"]       # doctor 要求本机有的命令
+```
+
+目前没有新建大脑仓库的命令，已有大脑仓库才用得上这一节。
 
 ### 梦境整理（默认关闭）
 
@@ -1236,11 +1272,12 @@ grep '"event":"enter"' ~/.lark-channel/profiles/<profile>/logs/bridge-$(date +%Y
 
 ```bash
 pnpm test
+pnpm test:brain   # brain 工具的 Python 测试，需要 Python 3.11 以上
 pnpm typecheck
 pnpm build
 ```
 
-`pnpm test` 包含 unit、integration 和 process-level adapter 测试。CI 在 macOS、Ubuntu 上执行 `pnpm install --frozen-lockfile`、`pnpm test`、`pnpm typecheck` 和 `pnpm build`。
+`pnpm test` 包含 unit、integration 和 process-level adapter 测试。CI 在 macOS、Ubuntu 上执行 `pnpm install --frozen-lockfile`、`pnpm test`、`pnpm test:brain`、`pnpm typecheck` 和 `pnpm build`。
 
 改代码的完整约定（worktree 迭代流程、门禁 `pnpm ci:local`、架构地图、新增 agent 的步骤）见仓库根目录的 `AGENTS.md`（Claude Code 经 `CLAUDE.md` 导入，Codex 直接读取，两者共用一份），操作步骤在 `docs/dev/`。
 

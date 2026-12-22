@@ -31,11 +31,20 @@ jobs:
           node-version: 20
           cache: pnpm
 
+      # The brain tool (brain/) needs tomllib, so 3.11 is its floor.
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
       - name: Install
         run: pnpm install --frozen-lockfile
 
       - name: Test
         run: pnpm test
+
+      - name: Test brain tool
+        run: pnpm test:brain
 
       - name: Typecheck
         run: pnpm typecheck

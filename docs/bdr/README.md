@@ -9,3 +9,4 @@
 | [0003](0003-brain-jobs.md) | 定时任务可以写在大脑仓库里，按 bot 分配 | 已采用 |
 | [0004](0004-brain-tools.md) | 凭据工具可以写在大脑仓库里，仓库为准 | 已采用 |
 | [0005](0005-current-turn-effort.md) | 飞书消息在启动 agent 前选推理档位 | 已采用 |
+| [0006](0006-brain-tool.md) | brain 工具随 bridge 分发，大脑仓库只留副本 | 已采用 |

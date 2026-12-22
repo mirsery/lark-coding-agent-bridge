@@ -28,6 +28,8 @@
   "files": [
     "dist",
     "bin",
+    "brain/bin",
+    "brain/hooks",
     "assets/coffee",
     "README.md",
     "README.zh.md",
@@ -44,8 +46,9 @@
     "test:unit": "vitest run tests/unit --passWithNoTests",
     "test:integration": "vitest run tests/integration --passWithNoTests",
     "test:process": "vitest run tests/process --passWithNoTests",
-    "ci:local": "git diff --check && pnpm test && pnpm typecheck && pnpm build",
-    "ci:platform": "pnpm test && pnpm typecheck && pnpm build",
+    "test:brain": "python3 -m unittest discover -s brain/tests",
+    "ci:local": "git diff --check && pnpm test && pnpm test:brain && pnpm typecheck && pnpm build",
+    "ci:platform": "pnpm test && pnpm test:brain && pnpm typecheck && pnpm build",
     "prepare": "npm run build",
     "prepublishOnly": "pnpm typecheck && pnpm build"
   },
