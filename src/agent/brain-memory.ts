@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, normalize } from 'node:path';
 
@@ -32,6 +32,24 @@ export function brainMemoryDirs(home: string = homedir()): string[] {
     out.add(join(root, rel));
   }
   return [...out];
+}
+
+/** The brain's member lookup (`~/.brain/bin/brain members`), opened to admin runs. */
+export interface BrainMemberLookup {
+  /** The script as the rules spell it. */
+  command: string;
+  /** What it reads, in both spellings (for the OS sandbox). */
+  reads: string[];
+}
+
+/** The installed brain's member lookup; undefined without the script. */
+export function brainMemberLookup(home: string = homedir()): BrainMemberLookup | undefined {
+  const link = join(home, '.brain');
+  const command = join(link, 'bin', 'brain');
+  if (!existsSync(command)) return undefined;
+  const root = realpathSync(link);
+  const reads = [join('bin', 'brain'), join('notes', 'config', 'members.csv'), join('notes', 'config', 'open-ids')];
+  return { command, reads: [...new Set(reads.flatMap((rel) => [join(link, rel), join(root, rel)]))] };
 }
 
 /**

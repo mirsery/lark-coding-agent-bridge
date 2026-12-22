@@ -2,12 +2,14 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { NormalizedMessage } from '@larksuite/channel';
 import { describe, expect, it } from 'vitest';
 import {
   bridgeRoot,
   claudeGuardArgs,
   grantedToolsFor,
+  guardHookEnv,
   guardRefusal,
   isOwnerBatch,
   ownerOnlyGuard,
@@ -38,6 +40,9 @@ const guard = ownerOnlyGuard({
   ],
 });
 const { env } = claudeGuardArgs(guard);
+const { decide } = (await import(pathToFileURL(guard.hookScript).href)) as {
+  decide: (toolName: string, input: Record<string, unknown>, cfg: Record<string, unknown>, cwd: string) => string | null;
+};
 
 /** Run the hook the way Claude does: the tool call on stdin, config in env. */
 function hook(
@@ -747,6 +752,150 @@ describe('admin runs: the installed brain\'s memory', () => {
     expect(fsOf(false).allowRead).toEqual(expect.arrayContaining(brainMemory));
     expect(fsOf(false).allowWrite).not.toContain(REAL);
     expect(fsOf(true).allowWrite).toEqual(expect.arrayContaining(brainMemory));
+  });
+});
+
+describe('admin runs: task ledgers and the member lookup, read-only (AUTH-04)', () => {
+  const TASKS = `${LC}/tasks`;
+  const BRAIN = `${HOME}/.brain/bin/brain`;
+  const memberLookup = {
+    command: BRAIN,
+    reads: [`${LC}/profiles/claude/knowledge/bin/brain`, `${LC}/profiles/claude/knowledge/notes/config/members.csv`],
+  };
+  const base = { larkChannelHome: LC, workspace: WORKSPACE, home: HOME, root: ROOT, memberLookup };
+  const admin = ownerOnlyGuard({ ...base, memoryWritable: true });
+  const withBrain = ownerOnlyGuard({
+    ...base,
+    memoryWritable: true,
+    brainMemory: [`${HOME}/.brain/notes/memory`, `${LC}/profiles/claude/knowledge/notes/memory`],
+  });
+  const plain = ownerOnlyGuard(base);
+  const call = (g: typeof admin, toolName: string, toolInput: Record<string, unknown>) =>
+    spawnSync(process.execPath, [g.hookScript], {
+      input: JSON.stringify({ tool_name: toolName, tool_input: toolInput, cwd: WORKSPACE }),
+      env: { ...process.env, ...claudeGuardArgs(g).env },
+      encoding: 'utf8',
+    });
+  // The many cases go through the hook's own `decide`, without a process each.
+  const run = (g: typeof admin, toolName: string, toolInput: Record<string, unknown>) =>
+    decide(toolName, toolInput, JSON.parse(guardHookEnv(g).LARK_CHANNEL_GUARD), WORKSPACE) === null ? 0 : 2;
+  const sh = (g: typeof admin, command: string) => run(g, 'Bash', { command });
+
+  it('lets an admin run list, search and read the ledgers', () => {
+    for (const g of [admin, withBrain]) {
+      expect(run(g, 'Read', { file_path: `${TASKS}/a.md` })).toBe(0);
+      expect(run(g, 'Grep', { pattern: 'x', path: TASKS })).toBe(0);
+      expect(run(g, 'Glob', { pattern: `${TASKS}/*.md` })).toBe(0);
+      for (const command of [
+        'ls ~/.lark-channel/tasks',
+        'ls -t ~/.lark-channel/tasks/ | head',
+        'cat "$HOME/.lark-channel/tasks/a.md"',
+        `cd ${TASKS} && grep -l 微储 *.md`,
+        'x=$(ls ~/.lark-channel/tasks); echo "$x"',
+      ]) {
+        expect(sh(g, command), command).toBe(0);
+      }
+    }
+  });
+
+  it('refuses every write to the ledgers and says they are read-only', () => {
+    for (const g of [admin, withBrain]) {
+      for (const tool of ['Write', 'Edit']) {
+        const res = call(g, tool, { file_path: `${TASKS}/a.md`, content: 'x' });
+        expect(res.status).toBe(2);
+        expect(res.stderr).toContain('只读目录');
+      }
+      for (const command of [
+        `echo x >> ${TASKS}/a.md`,
+        'rm ~/.lark-channel/tasks/a.md',
+        `cd ${TASKS} && echo x > a.md`,
+        `sed -i '' s/a/b/ ${TASKS}/a.md`,
+        `cp /tmp/a.md ${TASKS}/`,
+        `python3 -c "open('${TASKS}/a.md','w').write('x')"`,
+      ]) {
+        expect(sh(g, command), command).toBe(2);
+      }
+      expect(claudeGuardArgs(g).args).toContain(`Edit(/${TASKS}/**)`);
+    }
+  });
+
+  it('opens nothing next to the ledgers', () => {
+    for (const g of [admin, withBrain]) {
+      expect(run(g, 'Read', { file_path: `${TASKS}/../config.json` })).toBe(2);
+      expect(run(g, 'Read', { file_path: `${LC}/tasks-old/a.md` })).toBe(2);
+      for (const command of [
+        'ls ~/.lark-channel',
+        `cat ${TASKS}/../config.json`,
+        `cat ${TASKS}{,/../config.json}`,
+        `ls ${LC}/tasks-old`,
+        `cat ${LC}/profiles/claude/logs/a.jsonl`,
+      ]) {
+        expect(sh(g, command), command).toBe(2);
+      }
+    }
+  });
+
+  it('lets an admin run look members up', () => {
+    for (const g of [admin, withBrain]) {
+      for (const command of [
+        '~/.brain/bin/brain members',
+        '~/.brain/bin/brain members --who ou_abc123',
+        '~/.brain/bin/brain members --who=张三 | head -20',
+        '"$HOME/.brain/bin/brain" members --who "张三" 2>/dev/null',
+        '~/.brain/bin/brain members --help',
+        'name=$(~/.brain/bin/brain members --who ou_abc123); echo "$name"',
+      ]) {
+        expect(sh(g, command), command).toBe(0);
+      }
+    }
+  });
+
+  it('refuses the rest of the brain command, and any way to smuggle it in', () => {
+    for (const g of [admin, withBrain]) {
+      for (const command of [
+        '~/.brain/bin/brain',
+        '~/.brain/bin/brain sync',
+        '~/.brain/bin/brain members --refresh',
+        '~/.brain/bin/brain members --ref',
+        '~/.brain/bin/brain members --learn 张三=ou_x',
+        '~/.brain/bin/brain members --roster',
+        // An unknown app id makes the script rebuild (write) that app's table.
+        '~/.brain/bin/brain members --app-id cli_x',
+        '~/.brain/bin/brain members --who a; ~/.brain/bin/brain sync',
+        '~/.brain/bin/brain members --who a; ~/.brain/bin/./brain sync',
+        '~/.brain/bin/brain members --who {a,--refresh}',
+        'X="a --refresh"; ~/.brain/bin/brain members --who $X',
+        '~/.brain/bin/brain members --who $(echo a --refresh)',
+        'echo --refresh | xargs ~/.brain/bin/brain members',
+        'b=~/.brain/bin/brain; $b members --refresh',
+        'cp /tmp/x ~/.brain/bin/brain',
+        '~/.brain/bin/brain members > ~/.brain/bin/brain',
+        '~/.brain/bin/brain members > ~/.brain/notes/config/members.csv',
+        "python3 - <<'EOF'\nimport os\nos.system('/Users/someone/.brain/bin/brain members --refresh')\nEOF",
+        'cat ~/.brain/notes/config/members.csv',
+        '~/.brain/bin/pr-merge --history',
+      ]) {
+        expect(sh(g, command), command).toBe(2);
+      }
+      expect(run(g, 'Write', { file_path: BRAIN, content: 'x' })).toBe(2);
+    }
+  });
+
+  it('keeps both closed to other guests', () => {
+    expect(run(plain, 'Read', { file_path: `${TASKS}/a.md` })).toBe(2);
+    expect(sh(plain, 'ls ~/.lark-channel/tasks')).toBe(2);
+    expect(sh(plain, '~/.brain/bin/brain members --who ou_abc123')).toBe(2);
+  });
+
+  it('opens them for reading only in the OS sandbox, admin runs alone', () => {
+    const fsOf = (memoryWritable: boolean) => ownerOnlyGuard({ ...base, memoryWritable, sandbox: {} }).sandbox!;
+    const opened = [TASKS, ...memberLookup.reads];
+    expect(fsOf(true).allowRead).toEqual(expect.arrayContaining(opened));
+    for (const path of opened) {
+      expect(fsOf(false).allowRead).not.toContain(path);
+      expect(fsOf(true).allowWrite).not.toContain(path);
+    }
+    expect(fsOf(true).denyWrite).toContain(LC);
   });
 });
 

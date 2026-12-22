@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, realpathSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { brainMemoryDirs, parseMemoryDirs } from '../../../src/agent/brain-memory';
+import { brainMemberLookup, brainMemoryDirs, parseMemoryDirs } from '../../../src/agent/brain-memory';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -34,5 +34,26 @@ describe('brain memory dirs', () => {
     writeFileSync(join(repo, 'brain.toml'), '[memory]\ndir = "notes/cc-memory"\n');
     symlinkSync(repo, join(home, '.brain'));
     expect(brainMemoryDirs(home)).toEqual([join(home, '.brain/notes/cc-memory'), join(repo, 'notes/cc-memory')]);
+  });
+});
+
+describe('brain member lookup', () => {
+  it('names the command and the files it reads, or nothing without the script', () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), 'brain-home-')));
+    dirs.push(home);
+    expect(brainMemberLookup(home)).toBeUndefined();
+    const repo = join(home, 'repo');
+    mkdirSync(join(repo, 'bin'), { recursive: true });
+    symlinkSync(repo, join(home, '.brain'));
+    expect(brainMemberLookup(home)).toBeUndefined();
+    writeFileSync(join(repo, 'bin', 'brain'), '');
+    const found = brainMemberLookup(home);
+    expect(found?.command).toBe(join(home, '.brain', 'bin', 'brain'));
+    expect(found?.reads).toEqual(
+      ['bin/brain', 'notes/config/members.csv', 'notes/config/open-ids'].flatMap((rel) => [
+        join(home, '.brain', rel),
+        join(repo, rel),
+      ]),
+    );
   });
 });

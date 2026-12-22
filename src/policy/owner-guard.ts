@@ -48,6 +48,11 @@ export interface RunGuard {
   /** Regexes for further allowed paths (anchored), e.g. attachment dirs. */
   allowPatterns: string[];
   /**
+   * The brain script (absolute) whose plain `members [--who …]` lookups may run
+   * although the script itself is out of reach (admin runs, AUTH-04).
+   */
+  memberLookup?: string;
+  /**
    * Absolute path globs the run may not read (Claude `Read(...)` rules; on
    * Codex the hook's own fences cover them: they sit under `bash: 'any'` rules).
    */
@@ -150,6 +155,11 @@ export function ownerOnlyGuard(opts: {
    * runs also write them.
    */
   brainMemory?: readonly string[];
+  /**
+   * The installed brain's member lookup (`brainMemberLookup`): admin runs may
+   * run it, reading only. They also read the task ledgers (`<lc>/tasks`).
+   */
+  memberLookup?: { command: string; reads: readonly string[] };
   /** The run's working directory. */
   workspace?: string;
   /**
@@ -178,6 +188,9 @@ export function ownerOnlyGuard(opts: {
   // Knowledge library mirrors are read like skill libraries. The writable
   // clones next to them (`<name>.work/`) and the window files are not.
   const knowledgeLibraries = `${escapeRe(lc)}/profiles/[^/]+/knowledge-libraries/(?![^/\\s'"]*\\.(?:work|window\\.json)(?:[/\\s'"]|$))[^/\\s'"]+(?:/|(?=[\\s'"])|$)`;
+  // The task ledgers, for admin runs: read like a read-only project.
+  const tasks = join(lc, 'tasks');
+  const ledgers = opts.memoryWritable === true ? [`${escapeRe(tasks)}(?:/|(?=[\\s'")])|$)`] : [];
   const projects = join(claude, 'projects');
   // The agent's memory dir of any project (Claude keys projects by cwd).
   const memory = `${escapeRe(projects)}/(?!\\.\\.?/)[^/\\s'"]+/memory(?:/|(?=[\\s'"])|$)`;
@@ -204,7 +217,10 @@ export function ownerOnlyGuard(opts: {
         ...(opts.workspace ? { workspace: opts.workspace } : {}),
         memoryWritable,
         brainMemory,
-        allowRead: (opts.sandbox.allowRead ?? []).map(expand),
+        allowRead: [
+          ...(memoryWritable ? [tasks, ...(opts.memberLookup?.reads ?? [])] : []),
+          ...(opts.sandbox.allowRead ?? []).map(expand),
+        ],
         deniedReads: [...(opts.sandbox.deniedReads ?? [])],
         nodeBinary: opts.sandbox.nodeBinary ?? process.execPath,
         ...(opts.sandbox.broker ? { broker: opts.sandbox.broker } : {}),
@@ -230,9 +246,12 @@ export function ownerOnlyGuard(opts: {
     ],
     // Memory is read by every guest run (the owner's rules point into it);
     // only admin runs may write it (the `projects` rule below).
-    allowPatterns: [media, libraries, knowledgeLibraries, memory, toolResults],
+    allowPatterns: [media, libraries, knowledgeLibraries, memory, toolResults, ...ledgers],
+    ...(memoryWritable && opts.memberLookup ? { memberLookup: opts.memberLookup.command } : {}),
     rules: [
       { path: root, bash: 'any' },
+      // Before the `lc` rules, so a refused write names the read-only directory.
+      ...(memoryWritable ? [{ path: tasks, bash: 'write' } as GuardRule] : []),
       // Attachments the user sent land under media/ and must stay readable;
       // shared skill libraries (`/skills lib`) are read and run like skills,
       // knowledge library mirrors read like the profile's own notes.
@@ -241,12 +260,12 @@ export function ownerOnlyGuard(opts: {
       // tools in `lc` (as it does `projects` for the memory dir there).
       ...(memoryWritable && brainInLcRe.length > 0
         ? [
-            { path: lc, bash: 'any', allow: [media, libraries, knowledgeLibraries, ...brainInLcRe], fileToolsViaHook: true } as GuardRule,
-            // …but nothing may write into a library mirror.
+            { path: lc, bash: 'any', allow: [media, libraries, knowledgeLibraries, ...ledgers, ...brainInLcRe], fileToolsViaHook: true } as GuardRule,
+            // …but nothing may write into a library mirror or a ledger.
             { path: lc, bash: 'write', allow: [media, ...brainInLcRe], fileToolsViaHook: true } as GuardRule,
           ]
         : [
-            { path: lc, bash: 'any', allow: [media, libraries, knowledgeLibraries, ...brainInLcRe] } as GuardRule,
+            { path: lc, bash: 'any', allow: [media, libraries, knowledgeLibraries, ...ledgers, ...brainInLcRe] } as GuardRule,
             { path: lc, bash: 'write', allow: [media] } as GuardRule,
           ]),
       ...(memoryWritable ? [] : brainElsewhere.map((path): GuardRule => ({ path, bash: 'write' }))),
@@ -573,6 +592,7 @@ export function guardHookEnv(guard: RunGuard, sandboxed = false): { LARK_CHANNEL
       rules: guard.rules,
       allowedRoots: guard.allowedRoots,
       allowPatterns: guard.allowPatterns,
+      ...(guard.memberLookup ? { memberLookup: guard.memberLookup } : {}),
       deniedCommands: guard.deniedCommands,
       ...(guard.deniedContent?.length ? { deniedContent: guard.deniedContent } : {}),
       ...(guard.readOnlyArtifacts ? { readOnlyArtifacts: true } : {}),

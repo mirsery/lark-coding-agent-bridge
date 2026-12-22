@@ -903,6 +903,7 @@ Changes to the bridge and to the agent itself are taken only from the bot owner 
 
 - **Off limits**: the bridge's source, `~/.lark-channel` (config, secrets and logs are unreadable; attachments users sent stay readable), CLAUDE.md / settings / skills / agents / memory under `~/.claude`, `~/.local/bin`, `~/Library/LaunchAgents`; commands that start, stop or restart the bridge or call `launchctl` are refused. claude.ai artifacts can only be read from a shared link, never published, listed or managed with the owner's account (publishing uploads local files).
 - **Only what the owner opened**: inside the home directory, only `guestRoots`, the run's workspace, skills (Codex's `~/.agents/skills` and `~/.codex/skills` included, read-only) and attachments can be read or written; `guestReadOnlyRoots` are read-only (read files, search, read-only git). Paths outside home (system dirs, `/tmp`) aren't fenced.
+- **Task ledgers and member lookup (admins only, read-only)**: runs started by admins can read `~/.lark-channel/tasks/` (the whole directory, attachments in sub-directories included) but not change it; with a brain repo installed they can also run `~/.brain/bin/brain members [--who <open_id or name>]`. The script's other sub-commands and options stay closed. Other guests get neither.
 - `/resume` lists only the sessions this chat has used (admins see all with `/resume all`); non-admins' `/status` shows just the current task and any pending auto-resume.
 
 Configure what's open in the profile's `access` section (`~` allowed; restart the profile to apply):

@@ -549,6 +549,33 @@ function worklistOnly(full) {
   return verdict;
 }
 
+// The brain's member lookup, open to admin runs (AUTH-04). The same script
+// also syncs, evaluates and rewrites the member tables, so only the plain
+// lookup passes: these options, spelled out, with a literal name or id
+// (nothing the shell would expand into another option).
+const LOOKUP_VALUE = /^[^-\s$`{}*?[\]~][^$`{}*?[\]]*$/;
+
+function isMemberLookup(seg, script) {
+  const args = seg.args;
+  if (!args || args[0] !== script || args[1] !== 'members') return false;
+  for (let k = 2; k < args.length; k++) {
+    if (args[k] === '-h' || args[k] === '--help') continue;
+    if (args[k].startsWith('--who=') && LOOKUP_VALUE.test(args[k].slice('--who='.length))) continue;
+    if (args[k] === '--who' && LOOKUP_VALUE.test(args[k + 1] ?? '')) k++;
+    else return false;
+  }
+  return true;
+}
+
+/** Does every mention of the brain script in the command just look members up? */
+function onlyLooksUpMembers(segments, script, cwd) {
+  const names = (words) => commandPaths(words, cwd).includes(script);
+  return segments.every((seg) => {
+    if (!isMemberLookup(seg, script)) return !names(seg.words ? seg.words.join('\n') : seg.text);
+    return !names([...seg.words.slice(1), ...seg.targets].join('\n'));
+  });
+}
+
 function decideBash(command, cfg, cwd) {
   const full = normalize(String(command ?? ''), cfg.home);
   if (CONTROL.test(full)) {
@@ -591,7 +618,9 @@ function decideBash(command, cfg, cwd) {
   // Inside quoted code a lone `/` is jq's `//`, a division or a separator;
   // only as a word of its own is it the disk root.
   const parsed = segments.every((seg) => seg.words);
+  const lookup = cfg.memberLookup && onlyLooksUpMembers(segments, cfg.memberLookup, cwd) ? cfg.memberLookup : null;
   for (const path of commandPaths(cmd, cwd, parsed)) {
+    if (path === lookup) continue;
     if (!inScope(path, cfg)) return `这条命令会访问未对外开放的位置 ${path}`;
   }
   if (parsed && segments.some((seg) => seg.words.some((w) => ROOT_ONLY.test(w)))) {

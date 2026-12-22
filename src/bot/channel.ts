@@ -183,7 +183,7 @@ import { getKnowledgeSyncIntervalMinutes, KnowledgeAutoSync } from '../knowledge
 import { armSkillReadHook, KnowledgeLibraries } from '../knowledge/knowledge-libraries';
 import { getSkillSyncIntervalMinutes, SkillLibraries } from '../knowledge/libraries';
 import { KnowledgeStore } from '../knowledge/store';
-import { brainMemoryDirs } from '../agent/brain-memory';
+import { brainMemberLookup, brainMemoryDirs } from '../agent/brain-memory';
 import { BrainTools, mergeBrokerTools } from '../runtime/brain-tools';
 import { BRAIN_JOBS_FILE } from '../scheduler/brain-jobs';
 import { Scheduler } from '../scheduler/scheduler';
@@ -2375,6 +2375,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // A restricted chat's own directory wins over /cd and the default.
   const restrictedCwd = restrictedChat ? restrictedChatWorkspace(restrictedChat) : undefined;
   const guestWorkspace = restrictedCwd ?? workspaces.cwdFor(scope) ?? controls.profileConfig.workspaces.default;
+  const memberLookup = adminRun && !ownerRun ? brainMemberLookup() : undefined;
   const guestGuard = ownerRun
     ? undefined
     : ownerOnlyGuard({
@@ -2386,6 +2387,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         deniedCommands: access.guestDeniedCommands ?? [],
         memoryWritable: adminRun,
         brainMemory: brainMemoryDirs(),
+        ...(memberLookup ? { memberLookup } : {}),
         ...(guestWorkspace ? { workspace: guestWorkspace } : {}),
         ...(sandboxRun && controls.toolBroker
           ? { sandbox: guestRunSandbox(controls.toolBroker, access, runSenders, scope, agentKind) }
