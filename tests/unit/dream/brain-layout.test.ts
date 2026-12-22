@@ -6,11 +6,13 @@ import {
   hrefFromIndex,
   insertIndexRow,
   insertInSection,
+  renderLesson,
   sectionHeadings,
 } from '../../../src/dream/brain-layout.js';
 import { buildDreamScopePrompt } from '../../../src/dream/prompt.js';
 import { validateDreamProposals, type BrainContext, type ValidateContext } from '../../../src/dream/proposal.js';
 import { knowledgePath, writeKnowledgeDraft } from '../../../src/dream/publish.js';
+import { knowledgePrBody } from '../../../src/dream/report.js';
 import { loadBrainContext } from '../../../src/dream/reference.js';
 import type { DreamScopeInput } from '../../../src/dream/select.js';
 
@@ -66,6 +68,9 @@ describe('brain layout prompt', () => {
   it('asks for memory / fact / lesson and file marks instead of per-scope notes', () => {
     expect(built.prompt).toContain('target "memory"');
     expect(built.prompt).toContain('target "lesson"');
+    // KNOW-09: a lesson says when it does not apply
+    expect(built.prompt).toContain('boundary（什么时候不适用');
+    expect(built.prompt).toContain('"boundary":"什么时候不适用"');
     expect(built.prompt).toContain('<brain_indexes>');
     expect(built.prompt).toContain('notes/memory/playbook-ops-triage.md');
     expect(built.prompt).toContain('9. 不要推测');
@@ -104,6 +109,20 @@ describe('brain layout validation', () => {
       'notes/lessons/2026-12-19-sn-only-new-platform.md',
       'notes/memory/deploy.md',
     ]);
+  });
+
+  it('KNOW-09: keeps a lesson without a boundary and marks the gap; rejects a secret in the boundary', async () => {
+    const lesson = { action: 'add', target: 'lesson', title: 't', kind: '反例', principle: 'P3', domain: 'd', story: 's', text: 'x', reason: 'r', sources: ['S1#1'] };
+    const out = validateDreamProposals(
+      { memory: [{ ...lesson, name: 'no-boundary' }, { ...lesson, name: 'leaky', text: 'y', boundary: `用 ${'ghp_'}${'a'.repeat(36)} 时` }], skills: [] },
+      ctx(),
+    );
+    expect(out.additions.map((a) => a.name)).toEqual(['no-boundary']);
+    expect(out.rejected).toHaveLength(1);
+    const text = renderLesson({ title: 't', date: '2026-12-22', domain: 'd', kind: '反例', principle: 'P3', story: 's', rule: 'x', point: 'r', batchId: 'b', sources: 'S1#1' });
+    expect(text).toContain('## 什么时候不适用\n\n（整理时没写，合并前补上）');
+    const report = knowledgePrBody({ batchId: 'b', profile: 'claude', written: out.additions, flags: [], duplicates: 0, rejected: [], legend: [], brain: true });
+    expect(report).toContain('不适用：没写，合并前补上');
   });
 
   it('rejects unknown index pages, sections, bad names and lessons without a principle', () => {
@@ -196,7 +215,7 @@ describe('brain layout files', () => {
         memory: [
           { action: 'add', target: 'memory', name: 'sn-check-both', description: '装机报 SN 不存在两边都查', principle: 'P3', index: 'notes/memory/playbook-ops-triage.md', text: '在装机报 SN 不存在时新旧平台都查', reason: '只查新平台漏过', sources: ['S1#1'] },
           { action: 'add', target: 'fact', name: 'td-retention', description: 'TD 保留期', section: '事件与项目记录', text: '0x1E 留 10 天', reason: '实测', sources: ['S1#2'] },
-          { action: 'add', target: 'lesson', name: 'sn-only-new', title: '只查了新平台', kind: '反例', principle: 'P3', domain: '装机', story: '经过', text: '两边都查', reason: '漏了老平台', sources: ['S1#1'] },
+          { action: 'add', target: 'lesson', name: 'sn-only-new', title: '只查了新平台', kind: '反例', principle: 'P3', domain: '装机', story: '经过', text: '两边都查', reason: '漏了老平台', boundary: '日志已经能看出请求打到哪个平台时，只查那一个', sources: ['S1#1'] },
           { action: 'add', target: 'memory', name: 'old-rule', description: 'd', index: 'notes/memory/playbook-ops-triage.md', text: '补充一句', reason: '新情况', sources: ['S1#1'] },
         ],
         skills: [],
@@ -227,6 +246,9 @@ describe('brain layout files', () => {
     const lesson = await readFile(join(dir, 'notes/lessons/2026-12-19-sn-only-new.md'), 'utf8');
     expect(lesson).toContain('- 类型：反例');
     expect(lesson).toContain('## 以后怎么做\n\n两边都查');
+    // KNOW-09
+    expect(lesson).toContain('## 什么时候不适用\n\n日志已经能看出请求打到哪个平台时，只查那一个');
+    expect(lesson).toMatch(/## 防法\n\n- 待定/);
     expect(await readFile(join(dir, 'notes/memory/old-rule.md'), 'utf8')).toMatch(/旧规则\n- \[[0-9a-f]{6}\] 补充一句（Why: 新情况）\n$/);
 
     // the same proposals again: nothing new is written

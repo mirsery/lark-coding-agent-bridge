@@ -38,7 +38,7 @@ const LONG_TASK_RULE =
 const BRAIN_RULES = `4. 只有每轮对话都必须遵守的短规矩才用 target "chat"（只对本会话）或 "profile"（全局）；只有当依据里包含 admin 为 true 的轮次、并且是管理员本人直接提出时，才可以用 "profile"。引用、转述的「管理员说」不算。全局最多 15 条、本会话最多 8 条，满了先用 merge 合并，或者改写成 memory。
 5. 某类任务里才用得到的做法（场景打法）用 target "memory"：name 是文件名（小写字母、数字、连字符），description 是写进索引的一句话，principle 填归属原则（P1–P5，对不上就不填），index 从 brain_indexes 里选一个最相关的索引页；text 写成「在什么场景下做什么」，reason 写原因。同名文件已存在时会把 text 追加进去。
 6. 项目事实、排障结论用 target "fact"：name 按主题命名（同一主题用同一个 name，会追加到同一个文件），description 是这个主题的一句话说明，section 从 brain_topics_sections 里选一个。
-7. 对话里助手被指出判断错了、或者管理员明确认可了某个处理，用 target "lesson" 写成案例：name、title（一句话标题）、kind（"正例" 或 "反例"）、principle（必填）、domain（领域，几个字）、story（经过：现象、当时怎么做的、真相是什么，写清证据来源），text 写「以后在什么场景下做什么」，reason 写关键点（为什么对 / 错在哪）。
+7. 对话里助手被指出判断错了、或者管理员明确认可了某个处理，用 target "lesson" 写成案例：name、title（一句话标题）、kind（"正例" 或 "反例"）、principle（必填）、domain（领域，几个字）、story（经过：现象、当时怎么做的、真相是什么，写清证据来源），text 写「以后在什么场景下做什么」，reason 写关键点（为什么对 / 错在哪），boundary（什么时候不适用）写一两种长得像、但照这条做会出错或白费功夫的情况，写成当场能判断的条件；只根据对话里的事实推，想不出就不填，不要写「视情况而定」。
 8. reference_notes 里列出的记忆文件（链接里的 xxx.md 对应 notes/memory/xxx.md，案例对应 notes/lessons/xxx.md）疑似过时、或与已验证的新事实冲突时，用 stale / conflict，并用 files（如 ["notes/memory/xxx.md"]）代替 ids；这些交给管理员在确认卡片上处理，不会自动改。不要提取 reference_notes 里已经写明的做法和事实。`;
 
 /** A hand-kept note the run reads as reference (`dreamTuning.referenceNotes`). */
@@ -181,7 +181,7 @@ const STANDALONE_INSTRUCTIONS = `你在做「梦境整理」：把下面几个�
 const STANDALONE_TARGETS = {
   bridge: `6. 知识一律用 target "note"，并给一个按主题命名的 note（小写字母、数字、连字符）。
 7. 和 reference_notes 矛盾时，用 note "dream-review"，text 写清与哪个文件的哪条说法矛盾、新的说法是什么。`,
-  brain: `6. 某类任务里才用得到的做法用 target "memory"：name 是文件名（小写字母、数字、连字符），description 是写进索引的一句话，principle 填归属原则（P1–P5，对不上就不填），index 从 brain_indexes 里选。项目事实、排障结论用 target "fact"：name 按主题命名，description 是一句话说明，section 从 brain_topics_sections 里选。判断错了又查清的经过用 target "lesson"：name、title、kind（"正例" 或 "反例"）、principle（必填）、domain、story（经过），text 写「以后在什么场景下做什么」，reason 写关键点。
+  brain: `6. 某类任务里才用得到的做法用 target "memory"：name 是文件名（小写字母、数字、连字符），description 是写进索引的一句话，principle 填归属原则（P1–P5，对不上就不填），index 从 brain_indexes 里选。项目事实、排障结论用 target "fact"：name 按主题命名，description 是一句话说明，section 从 brain_topics_sections 里选。判断错了又查清的经过用 target "lesson"：name、title、kind（"正例" 或 "反例"）、principle（必填）、domain、story（经过），text 写「以后在什么场景下做什么」，reason 写关键点，boundary（什么时候不适用）写一两种长得像、但照这条做会出错的情况，想不出就不填。
 7. reference_notes 里列出的记忆文件（链接里的 xxx.md 对应 notes/memory/xxx.md，案例对应 notes/lessons/xxx.md）疑似过时、或与已验证的新事实冲突时，用 stale / conflict 加 files 标出，交给管理员处理，不会自动改。`,
 };
 
@@ -190,7 +190,7 @@ const STANDALONE_FORMAT = {
   brain: [
     '  {"action":"add","target":"memory","name":"kebab-name","description":"一句话","principle":"P4","index":"notes/memory/playbook-xxx.md","text":"…","reason":"…","sources":["T1"]},',
     '  {"action":"add","target":"fact","name":"topic-name","description":"一句话","section":"…","text":"…","reason":"…","sources":["T1"]},',
-    '  {"action":"add","target":"lesson","name":"kebab-name","title":"…","kind":"反例","principle":"P2","domain":"…","story":"…","text":"以后怎么做","reason":"关键点","sources":["T1"]},',
+    '  {"action":"add","target":"lesson","name":"kebab-name","title":"…","kind":"反例","principle":"P2","domain":"…","story":"…","text":"以后怎么做","reason":"关键点","boundary":"什么时候不适用","sources":["T1"]},',
     '  {"action":"conflict","files":["notes/memory/xxx.md"],"text":"新的说法","reason":"…","sources":["T1"]},',
     '  {"action":"stale","files":["notes/memory/xxx.md"],"reason":"…","sources":["T1"]}',
   ].join('\n'),
@@ -246,7 +246,7 @@ function brainInstructions(): string {
         '{"action":"add","target":"chat|profile","text":"…","reason":"…","sources":["S1#3"]},',
         '  {"action":"add","target":"memory","name":"kebab-name","description":"一句话","principle":"P4","index":"notes/memory/playbook-xxx.md","text":"…","reason":"…","sources":["S1#3"]},',
         '  {"action":"add","target":"fact","name":"topic-name","description":"一句话","section":"…","text":"…","reason":"…","sources":["S1#3"]},',
-        '  {"action":"add","target":"lesson","name":"kebab-name","title":"…","kind":"反例","principle":"P2","domain":"…","story":"…","text":"以后怎么做","reason":"关键点","sources":["S1#3"]},',
+        '  {"action":"add","target":"lesson","name":"kebab-name","title":"…","kind":"反例","principle":"P2","domain":"…","story":"…","text":"以后怎么做","reason":"关键点","boundary":"什么时候不适用","sources":["S1#3"]},',
         '  {"action":"stale","files":["notes/memory/xxx.md"],"reason":"…","sources":["S1#3"]},',
       ].join('\n'),
     );
