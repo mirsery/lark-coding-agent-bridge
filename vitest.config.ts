@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
 // Match tsup's `.html` text loader (tsup.config.ts) so `import html from
@@ -5,6 +6,8 @@ import { defineConfig } from "vitest/config";
 // vitest too. Without this, vite's import-analysis tries to parse the built
 // console HTML as JS and fails.
 export default defineConfig({
+  // Same alias as web/vite.config.ts, so tests can render console views.
+  resolve: { alias: { "@": fileURLToPath(new URL("./web/src", import.meta.url)) } },
   test: {
     // Keep the suite hermetic when run from inside a bridge-spawned agent.
     setupFiles: ["./tests/setup/clear-bridge-env.ts"],

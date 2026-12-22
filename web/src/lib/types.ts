@@ -153,6 +153,10 @@ export interface HostMetricsInfo {
   temperatureC?: number | null;
   memoryTotal: number;
   memoryNonFree: number;
+  /** Missing from an older backend, off macOS, or when sampling fails. */
+  memoryUsed?: number;
+  memoryCached?: number;
+  memoryPressureLevel?: number;
   uptimeSeconds: number;
   disk?: { total: number; used: number; available: number; availableIncludingPurgeable?: number };
   io?: { disk: { read: number; write: number } | null; network: { read: number; write: number } | null };
