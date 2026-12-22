@@ -20,13 +20,14 @@
   brain eval-new --id <用例 id> --skill <技能名> [--source notes/lessons/xxx.md]   # 被纠正后给技能加回归题：生成用例骨架
   brain eval --label baseline      # 结果文件名带标签
   brain eval --compare A.json B.json   # 对比两次结果
+  brain search 报错原文或系统名       # 一次搜完技能、记忆、案例、规则、事故报告、部门知识库；下结论说「没有 / 不行」之前先跑
 
 被测 bot 只能读本机文件（Read / Grep / Glob），不能执行命令、联网、调 MCP，
-所以跑用例不会发消息、改数据。评分由另一次 claude 调用按用例里的 expect / must_not 判定。
+所以跑用例不会发消息、改数据；claude 还读不到、搜不到题目文件和历次会话记录，免得照着预期答案答。评分由另一次 claude 调用按用例里的 expect / must_not 判定。
 """
-import argparse, concurrent.futures as cf, csv, datetime as dt, json, os, re, subprocess, sys, tempfile, time
+import argparse, collections, concurrent.futures as cf, csv, datetime as dt, json, math, os, re, subprocess, sys, tempfile, time
 
-TOOL_VERSION = '1.1.1'   # 改了随 bridge 分发的文件（bin/brain、hooks/brain-sync-ask.sh）就加
+TOOL_VERSION = '1.2.0'   # 改了随 bridge 分发的文件（bin/brain、hooks/brain-sync-ask.sh）就加
 
 if sys.version_info < (3, 11):   # tomllib 从 3.11 起自带
     sys.exit(f'brain 需要 Python 3.11 或更新的版本，现在用的是 {".".join(map(str, sys.version_info[:3]))}（{sys.executable}）。'
@@ -112,12 +113,22 @@ def wrap_prompt(case, members):
             '<user_input>\n' + json.dumps({'text': case['prompt']}, ensure_ascii=False) + '\n</user_input>')
 
 
+def hidden_from_eval():
+    """被测 claude 不能读的文件：题目和结果（按文件名认，大脑仓库的其他 clone、worktree 里的也挡住），
+    以及会话记录（写题、跑题的会话里有题目和预期答案）。Read 的拒绝规则对 Grep、Glob 同样生效。"""
+    cases = [f'Read(//**/evals/cases/{f})' for f in sorted(os.listdir(CASES)) if f.endswith('.json')]
+    return cases + ['Read(//**/evals/results/20*.json)', 'Read(~/.claude/projects/**/*.jsonl)',
+                    'Read(~/.claude/projects/**/tool-results/**)', 'Read(//private/tmp/claude-*/**)', 'Read(//tmp/claude-*/**)']
+
+
 def run_claude(prompt, cwd, model=None, tools=READ_ONLY_TOOLS, timeout=600):
     # 工具只给只读的三个（或完全不给），所以放开权限确认也不会改任何东西；
     # 不放开的话，-p 模式读工作目录以外的文件（大脑仓库）会被拒
     cmd = ['claude', '-p', '--output-format', 'json', '--no-session-persistence',
            '--tools', tools, '--permission-mode', 'bypassPermissions',
            '--strict-mcp-config', '--mcp-config', NO_MCP]
+    if tools:   # 评分那次不给工具，不用挡
+        cmd += ['--settings', json.dumps({'permissions': {'deny': hidden_from_eval()}})]
     if model:
         cmd += ['--model', model]
     env = {k: v for k, v in os.environ.items() if k != 'CLAUDECODE'}
@@ -294,6 +305,8 @@ def cmd_eval(args):
         args.label = f'skill-{args.skill}'
 
     print(f'跑 {len(cases)} 个用例，agent={args.agent}，并发 {args.jobs}', file=sys.stderr)
+    if args.agent == 'codex':
+        print('  注意：codex 的只读沙箱挡不住读题目文件，得分可能偏高', file=sys.stderr)
     results = []
     with cf.ThreadPoolExecutor(args.jobs) as ex:
         futs = {ex.submit(run_case, c, args, members): c['id'] for c in cases}
@@ -307,7 +320,7 @@ def cmd_eval(args):
             print(f'  {r["id"]:<40} {s}', file=sys.stderr)
     results.sort(key=lambda r: r['id'])
     out = {'at': dt.datetime.now().isoformat(timespec='seconds'), 'agent': args.agent, 'model': args.model, 'cwd': args.cwd,
-           'brain_rev': git_rev(), 'label': args.label, 'summary': summarize(results), 'results': results}
+           'brain_rev': git_rev(), 'cases_hidden': args.agent == 'claude', 'label': args.label, 'summary': summarize(results), 'results': results}
     os.makedirs(RESULTS, exist_ok=True)
     name = f"{dt.date.today()}-{args.agent}{'-' + args.label if args.label else ''}.json"
     path = os.path.join(RESULTS, name)
@@ -327,6 +340,110 @@ def cmd_compare(a, b):
         print(f'{k:<40} {x!s:>6} {y!s:>6}{flag}')
     print('A', A['summary'])
     print('B', B['summary'])
+
+# ---------------------------------------------------------------- search
+
+# 大脑仓库之外、默认也搜的位置；同一份文件有好几个镜像时只留先找到的
+SEARCH_OUTSIDE = [
+    ('技能', [g.format(name='*') for g in SKILL_GLOBS]),
+    ('事故报告', ['~/workspace/*/docs/incidents/**/*.md']),
+    ('知识库', ['~/.local/share/brain/knowledge/*/**/*.md', '~/.lark-channel/profiles/*/knowledge-libraries/*/**/*.md']),
+]
+WORD = re.compile(r'[a-z0-9][a-z0-9_.-]*[a-z0-9]')
+CJK = re.compile(r'[\u4e00-\u9fff]+')
+FILLER = re.compile(r'怎么|什么|为什么|哪里|哪个|[的了吗呢吧把被在和与或是请帮我你他它这那就都也还很做成]')   # 不当搜索词的虚词
+
+
+def search_sources():
+    """要搜的文件：[(类别, 路径)]。记忆、案例、规则的位置取自 brain.toml，[search] extra 可以再加 glob。"""
+    m = manifest()
+    mem = m.get('memory', {})
+    inside = [('记忆', [mem['dir'] + '/**/*.md'] if mem.get('dir') else []),
+              ('案例', [mem['lessons'] + '/**/*.md'] if mem.get('lessons') else []),
+              ('规则', m.get('instructions', []) + m.get('bridge_only', []))]
+    groups = [(k, [os.path.join(ROOT, p) for p in ps]) for k, ps in inside]
+    groups += SEARCH_OUTSIDE + [('其他', m.get('search', {}).get('extra', []))]
+    seen, out = set(), []
+    for kind, patterns in groups:
+        for p in patterns:
+            for f in sorted(glob.glob(os.path.expanduser(p), recursive=True)):
+                # 镜像去重：技能看名字，知识库看库名和库内路径
+                key = os.path.realpath(f)
+                if os.path.basename(f) == 'SKILL.md':   # 知识库里镜像的同名技能也算同一个
+                    key = ('技能', os.path.basename(os.path.dirname(f)))
+                elif kind == '知识库':
+                    key = (kind, re.split(r'/knowledge(?:-libraries)?/', f, maxsplit=1)[-1])
+                if key not in seen and os.path.isfile(f):
+                    seen.add(key)
+                    out.append((kind, f))
+    return out
+
+
+def search_terms(text):
+    """拆成搜索词：英文、数字、错误码按词，中文按相邻两个字（不用分词，措辞略有出入也能搜到）。"""
+    text = text.lower()
+    terms = set(WORD.findall(text))
+    for run in CJK.findall(FILLER.sub(' ', text)):
+        terms |= {run[i:i + 2] for i in range(len(run) - 1)} or {run}
+    return terms
+
+
+def search_title(path, text):
+    head = re.search(r'^(?:#\s+|description:\s*"?)(.+?)"?\s*$', text, re.M)
+    return head.group(1) if head else os.path.basename(path)
+
+
+def search(query, sources=None):
+    """返回 (命中, 哪里都没出现的词)。命中按相关度排好：[(分数, 类别, 路径, 标题, 最相关的一行)]，
+    少见的词分量重，标题、文件名里出现的加倍，整句原样出现的排最前。"""
+    terms, phrase = search_terms(query), query.lower().strip()
+    docs = []
+    for kind, path in sources or search_sources():
+        try:
+            with open(path, encoding='utf-8', errors='replace') as f:
+                text = f.read()
+        except OSError:
+            continue
+        low = text.lower()
+        docs.append((kind, path, text, low, {t for t in terms if t in low}))
+    df = {t: sum(t in d[4] for d in docs) for t in terms}
+    weight = {t: math.log(1 + len(docs) / df[t]) for t in terms if df[t]}
+    total = sum(weight.values())
+    out = []
+    for kind, path, text, low, found in docs:
+        title = search_title(path, text)
+        # 目录名也算标题：技能叫 SKILL.md，事故报告常叫 README.md
+        name = (title + ' ' + '/'.join(path.split(os.sep)[-2:])).lower()
+        got = sum(weight[t] for t in found)
+        named = sum(weight[t] for t in found if t in name)
+        whole = len(terms) > 1 and phrase in low
+        if not found or (got < total * 0.4 and named < total * 0.2 and not whole):   # 只碰上几个常见词的不列
+            continue
+        score = got + named + (total if whole else 0)
+        lines = [x.strip() for x in text.splitlines() if x.strip()]
+        best = max(lines, key=lambda x: (phrase in x.lower(), sum(weight[t] for t in found if t in x.lower())))
+        at = min((best.lower().find(t) for t in found if t in best.lower()), default=0)
+        out.append((round(score, 2), kind, path, title[:90], best[max(0, at - 40):at + 120]))
+    return sorted(out, key=lambda x: (-x[0], x[2])), sorted(terms - weight.keys())
+
+
+def cmd_search(args):
+    query = ' '.join(args.query)
+    sources = search_sources()
+    hits, missing = search(query, sources)
+    count = lambda rows: '、'.join(f'{k} {n}' for k, n in collections.Counter(r[0] for r in rows).items())
+    if args.json:
+        print(json.dumps({'query': query, 'searched': collections.Counter(k for k, _ in sources), 'total': len(hits), 'missing': missing,
+                          'hits': [dict(zip(('score', 'kind', 'path', 'title', 'line'), h)) for h in hits[:args.limit]]},
+                         ensure_ascii=False, indent=1))
+        return
+    print(f'搜了 {len(sources)} 个文件（{count(sources)}），命中 {len(hits)} 个' + (f'，列前 {args.limit} 个' if len(hits) > args.limit else ''))
+    if missing:
+        print('哪里都没出现的词：' + '、'.join(missing))
+    for _, kind, path, title, line in hits[:args.limit]:
+        print(f'\n[{kind}] {title}\n  {home_path(path)}\n  … {line}')
+    if not hits:
+        print('没搜到。换英文 / 错误码 / 系统名再搜一次；仍没有，也只能说明这些文件里没写过，不等于没有这个工具或数据')
 
 # ---------------------------------------------------------------- install / sync / doctor
 
@@ -2128,6 +2245,10 @@ def main():
     en.add_argument('--principle', help='归属哪条原则')
     en.add_argument('--chat', default='p2p', choices=['p2p', 'group'])
     en.add_argument('--sender', help='提问人，默认是名单里的主人')
+    se = sub.add_parser('search', help='一次搜完技能、记忆、案例、规则、事故报告、部门知识库')
+    se.add_argument('query', nargs='+', help='报错原文、错误码、系统名，或一句话')
+    se.add_argument('--limit', type=int, default=12)
+    se.add_argument('--json', action='store_true')
     i = sub.add_parser('install', help='把大脑装进 CLI')
     i.add_argument('--agent', action='append', choices=['claude', 'codex'], help='可写两次；默认 claude')
     i.add_argument('-n', '--dry-run', action='store_true')
@@ -2167,6 +2288,8 @@ def main():
         return cmd_members(args)
     if args.cmd == 'whoami':
         return cmd_whoami(args)
+    if args.cmd == 'search':
+        return cmd_search(args)
     if args.cmd == 'eval-new':
         return cmd_eval_new(args)
     if args.cmd == 'eval':

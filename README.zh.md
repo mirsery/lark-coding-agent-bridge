@@ -609,7 +609,10 @@ Claude 和 Codex 读的是同一份 skill 索引，一个文件同时服务两�
 ```bash
 ~/.brain/bin/brain install --agent claude   # 装进 Claude Code；-n 只预览
 ~/.brain/bin/brain doctor                   # 检查缺什么
+~/.brain/bin/brain search 0x2603 表不存在    # 一次搜完技能、记忆、案例、规则、事故报告、部门知识库
 ```
+
+`search` 只读本机文件，一秒左右出结果；还想搜别的位置，在 `brain.toml` 的 `[search]` 里写 `extra = ["~/路径/**/*.md"]`。用 `brain eval` 跑回归题时，被测的 claude 读不到、也搜不到题目、历次结果和会话记录；codex 挡不住，得分可能偏高。
 
 这个脚本的源文件在 bridge 的 `brain/` 目录，大脑仓库里的是副本。更新 bridge 后看一眼副本要不要跟着更新：
 
