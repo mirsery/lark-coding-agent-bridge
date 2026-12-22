@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isSafeSkillName, parseSkillHeader, type MemoryEntry, type SkillSummary } from '../knowledge/store';
 import type { DreamSourceRef } from './prompt';
-import { BRAIN_FILE_RE, BRAIN_SLUG_RE, PRINCIPLE_RE } from './brain-layout';
+import { BRAIN_FILE_RE, BRAIN_SLUG_RE, brainMemoryPath, lineOfIndex, PRINCIPLE_RE } from './brain-layout';
 import { findSecret } from './secrets';
 
 /**
@@ -43,8 +43,10 @@ export interface MemoryAddition {
   description?: string;
   /** Method principle (`P1`–`P5`), for `memory` / `lesson`. */
   principle?: string;
-  /** Index page the line goes into, for `memory`. */
+  /** Index page the line goes into, for `memory`, and for a `fact` of one business line. */
   index?: string;
+  /** Business line whose directory holds the file, for `memory` / `fact`; absent: the shared directory. */
+  line?: string;
   /** TOPICS section the line goes under, for `fact`. */
   section?: string;
   lesson?: LessonFields;
@@ -158,6 +160,8 @@ export interface ValidateContext {
 export interface BrainContext {
   /** Index pages a `memory` line may go into (`notes/memory/playbook-*.md`, TOPICS). */
   indexes: readonly string[];
+  /** Entry pages of the business lines (`notes/memory/<line>/README.md`). */
+  lines?: readonly string[];
   /** `## ` headings of TOPICS a `fact` line may go under. */
   sections: readonly string[];
   /** Existing memory / lesson files a stale / conflict mark may name. */
@@ -379,16 +383,22 @@ ${typeof item.boundary === 'string' ? item.boundary : ''}`);
   if (!description) return { error: '缺少写进索引的一句话说明' };
   const secret = findSecret(description);
   if (secret) return { error: `疑似包含凭证（${secret}）` };
+  const index = typeof item.index === 'string' ? item.index.trim() : '';
+  const lines = brain.lines ?? [];
+  const line = homeLine(name, lines.includes(index) ? lineOfIndex(index) : undefined, brain);
   if (target === 'memory') {
-    const index = typeof item.index === 'string' ? item.index.trim() : '';
-    if (!brain.indexes.includes(index)) return { error: `index 不在可选的索引页里：${index.slice(0, 80)}` };
+    if (!brain.indexes.includes(index) && !lines.includes(index)) return { error: `index 不在可选的索引页里：${index.slice(0, 80)}` };
     return {
       ...base,
       description,
       ...(principle ? { principle } : {}),
       index,
+      ...(line ? { line } : {}),
       hash: hashOf(['add', target, name, key]),
     };
+  }
+  if (lines.includes(index)) {
+    return { ...base, description, index, ...(line ? { line } : {}), hash: hashOf(['add', target, name, key]) };
   }
   const section = typeof item.section === 'string' ? item.section.trim() : '';
   if (section && !brain.sections.includes(section)) return { error: `section 不在 TOPICS 的分节里：${section.slice(0, 80)}` };
@@ -396,8 +406,21 @@ ${typeof item.boundary === 'string' ? item.boundary : ''}`);
     ...base,
     description,
     ...(section ? { section } : {}),
+    ...(line ? { line } : {}),
     hash: hashOf(['add', target, name, key]),
   };
+}
+
+/**
+ * Where a memory or fact of this name goes: a file that already exists keeps
+ * its place whatever index was asked for, so one topic never ends up in two
+ * directories; a new one follows the index.
+ */
+function homeLine(name: string, asked: string | undefined, brain: BrainContext): string | undefined {
+  const known = (brain.lines ?? []).map(lineOfIndex);
+  const places = [asked, undefined, ...known];
+  const at = places.findIndex((line) => brain.files.has(brainMemoryPath(name, line)));
+  return at < 0 ? asked : places[at];
 }
 
 function validateSkillItem(raw: unknown, ctx: ValidateContext): SkillProposal | { error: string } {

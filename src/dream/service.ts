@@ -27,7 +27,7 @@ import type { SessionCatalog, SessionCatalogEntry } from '../session/catalog';
 import { BRAIN_REVIEW_FILE } from './brain-layout';
 import { acquireDreamLocks, type HeldDreamLocks } from './lock';
 import { buildDreamScopePrompt, buildStandaloneTasksPrompt, STANDALONE_SCOPE, type DreamScopePrompt, type ReferenceNote } from './prompt';
-import { loadBrainContext, loadReferenceNotes, localDate } from './reference';
+import { loadBrainContext, loadLinePages, loadReferenceNotes, localDate } from './reference';
 import { readDreamTaskList, standaloneTasks, standaloneTaskTurns, taskCost, tasksForScope, type DreamTask } from './tasks';
 import {
   parseDreamOutput,
@@ -1444,7 +1444,7 @@ export class DreamService {
       return this.finish(run.id, deferred.length > 0 && !resumed ? 'deferred' : 'succeeded', note);
     }
 
-    const [profileMemory, skills, referenceNotes] = await Promise.all([
+    const [profileMemory, skills, configuredNotes] = await Promise.all([
       this.deps.knowledge.listMemories({ kind: 'profile' }),
       this.deps.knowledge.listSkills(),
       loadReferenceNotes(this.deps.knowledge.dir, settings.referenceNotes),
@@ -1453,6 +1453,9 @@ export class DreamService {
       settings.layout === 'brain'
         ? await loadBrainContext(this.deps.knowledge.dir, settings.referenceNotes, settings.auto.timezone, this.now())
         : undefined;
+    // A line page that is also configured is read once, as configured.
+    const linePages = (brain?.lines ?? []).filter((path) => !settings.referenceNotes.includes(path));
+    const referenceNotes = [...configuredNotes, ...(await loadLinePages(this.deps.knowledge.dir, linePages))];
     const deadline = this.now() + settings.maxRunMinutes * 60_000;
     const additions: MemoryAddition[] = [];
     const flags: MemoryFlag[] = [];
@@ -1640,7 +1643,7 @@ export class DreamService {
       refine: ctx.refine,
       referenceNotes: ctx.referenceNotes,
       longTasks: ctx.longTasks,
-      ...(ctx.brain ? { brain: { indexes: ctx.brain.indexes, sections: ctx.brain.sections } } : {}),
+      ...(ctx.brain ? { brain: { indexes: ctx.brain.indexes, lines: ctx.brain.lines, sections: ctx.brain.sections } } : {}),
     });
     return this.propose(`dream:${batch}:${ordinal + 1}`, built, { scopeId: scope.scopeId }, ctx);
   }

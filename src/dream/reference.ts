@@ -5,8 +5,11 @@ import {
   BRAIN_FILE_RE,
   BRAIN_LESSONS_DIR,
   BRAIN_MEMORY_DIR,
+  BRAIN_MEMORY_INDEX,
   BRAIN_TOPICS,
   isBrainIndexPath,
+  lineOfIndex,
+  linkedLineIndexes,
   sectionHeadings,
 } from './brain-layout';
 import type { BrainContext } from './proposal';
@@ -16,6 +19,9 @@ import { maskSecrets } from './secrets';
 /** Per file and all files together: an index, not a library. */
 export const REFERENCE_FILE_CHARS = 12_000;
 export const REFERENCE_TOTAL_CHARS = 40_000;
+/** Entry pages of the business lines, on top of the configured notes. */
+export const LINE_PAGE_CHARS = 6_000;
+export const LINE_PAGES_TOTAL_CHARS = 24_000;
 
 /**
  * The `dreamTuning.referenceNotes` files from the local knowledge directory,
@@ -24,14 +30,28 @@ export const REFERENCE_TOTAL_CHARS = 40_000;
  * total budget is spent the rest are left out.
  */
 export async function loadReferenceNotes(dir: string, paths: readonly string[]): Promise<ReferenceNote[]> {
+  return loadNotes(dir, paths, REFERENCE_FILE_CHARS, REFERENCE_TOTAL_CHARS);
+}
+
+/** Brain layout: the entry pages of the business lines a proposal may point at. */
+export async function loadLinePages(dir: string, lines: readonly string[]): Promise<ReferenceNote[]> {
+  return loadNotes(dir, lines, LINE_PAGE_CHARS, LINE_PAGES_TOTAL_CHARS);
+}
+
+async function loadNotes(
+  dir: string,
+  paths: readonly string[],
+  fileChars: number,
+  totalChars: number,
+): Promise<ReferenceNote[]> {
   const out: ReferenceNote[] = [];
-  let budget = REFERENCE_TOTAL_CHARS;
+  let budget = totalChars;
   for (const path of paths) {
     if (budget <= 0) break;
     if (!isSafeReferenceNote(path)) continue;
     const raw = maskSecrets((await readKnowledgeFile(dir, path)) ?? '').trim();
     if (!raw) continue;
-    const limit = Math.min(REFERENCE_FILE_CHARS, budget);
+    const limit = Math.min(fileChars, budget);
     const text = raw.length > limit ? `${raw.slice(0, limit)}…` : raw;
     out.push({ path, text });
     budget -= text.length;
@@ -60,7 +80,8 @@ export async function readKnowledgeFile(dir: string, path: string): Promise<stri
 
 /**
  * Brain layout: what a proposal may point at — the index pages among the
- * reference notes (TOPICS when none is configured), the TOPICS sections, the
+ * reference notes (TOPICS when none is configured), the entry pages of the
+ * business lines the always-loaded index links to, the TOPICS sections, the
  * memory and lesson files that exist, and the run's local date.
  */
 export async function loadBrainContext(
@@ -72,15 +93,20 @@ export async function loadBrainContext(
   const indexes = referenceNotes.filter(isBrainIndexPath);
   const topics = await readKnowledgeFile(dir, BRAIN_TOPICS);
   if (indexes.length === 0 && topics !== undefined) indexes.push(BRAIN_TOPICS);
+  const lines: string[] = [];
+  for (const path of linkedLineIndexes((await readKnowledgeFile(dir, BRAIN_MEMORY_INDEX)) ?? '')) {
+    if ((await readKnowledgeFile(dir, path)) !== undefined) lines.push(path);
+  }
   const files = new Set<string>();
-  for (const sub of [BRAIN_MEMORY_DIR, BRAIN_LESSONS_DIR]) {
+  const lineDirs = lines.map((path) => `${BRAIN_MEMORY_DIR}/${lineOfIndex(path)}`);
+  for (const sub of [BRAIN_MEMORY_DIR, ...lineDirs, BRAIN_LESSONS_DIR]) {
     const names = await readdir(join(dir, ...sub.split('/'))).catch(() => [] as string[]);
     for (const name of names) {
       const path = `${sub}/${name}`;
       if (BRAIN_FILE_RE.test(path)) files.add(path);
     }
   }
-  return { indexes, sections: topics ? sectionHeadings(topics) : [], files, today: localDate(now, timezone) };
+  return { indexes, lines, sections: topics ? sectionHeadings(topics) : [], files, today: localDate(now, timezone) };
 }
 
 export function localDate(now: number, timezone: string): string {

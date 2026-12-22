@@ -1,7 +1,7 @@
 import { readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { parseMemoryEntries, sanitizeScopeId } from '../knowledge/store';
-import { BRAIN_FILE_RE, BRAIN_MEMORY_DIR, BRAIN_REVIEW_FILE } from './brain-layout';
+import { BRAIN_FILE_RE, BRAIN_MEMORY_DIR, BRAIN_REVIEW_FILE, lineIndexPath, lineOfIndex, markdownLinks, resolveLink } from './brain-layout';
 import { normalizeText } from './proposal';
 import { checkedFile } from './publish';
 import type { DreamReviewAction, DreamReviewItem, DreamReviewKind, DreamReviewStatus } from './state';
@@ -36,13 +36,15 @@ export function isReviewAction(value: string): value is DreamReviewAction {
  */
 export function isIndexPage(path: string): boolean {
   return (
-    /^notes\/memory\/(?:MEMORY|TOPICS|README|playbook-[^/]+)\.md$/.test(path) || path === 'notes/lessons/README.md'
+    /^notes\/memory\/(?:MEMORY|TOPICS|README|playbook-[^/]+)\.md$/.test(path) ||
+    lineOfIndex(path) !== undefined ||
+    path === 'notes/lessons/README.md'
   );
 }
 
 /** Memory files a stale mark may delete: one-file memories, never index pages or lessons (cases are kept as records). */
 function removableFiles(item: DreamReviewItem): string[] {
-  return (item.files ?? []).filter((file) => /^notes\/memory\/[^/]+\.md$/.test(file) && !isIndexPage(file));
+  return (item.files ?? []).filter((file) => file.startsWith(`${BRAIN_MEMORY_DIR}/`) && BRAIN_FILE_RE.test(file) && !isIndexPage(file));
 }
 
 /** Files a correction line may go into: memory and lesson files, not index pages. */
@@ -212,7 +214,7 @@ async function planIdEdits(
   return out;
 }
 
-/** Index pages under `notes/memory/` lose the lines that link to a deleted file. */
+/** Index pages under `notes/memory/`, business lines' entry pages included, lose the lines that link to a deleted file. */
 async function planIndexUnlinks(
   dir: string,
   removed: readonly string[],
@@ -220,27 +222,23 @@ async function planIndexUnlinks(
 ): Promise<Map<string, string> | { error: string }> {
   const out = new Map<string, string>();
   if (removed.length === 0) return out;
-  const names = removed.map((rel) => basename(rel));
-  const links = names.map((name) => new RegExp(`\\]\\((?:\\./)?${escapeRegExp(name)}(?:#[^)]*)?\\)`));
   // Each page is read through the path guard; the listing itself only names candidates.
   const entries = await readdir(join(dir, ...BRAIN_MEMORY_DIR.split('/'))).catch(() => [] as string[]);
-  for (const name of entries.sort()) {
-    const rel = `${BRAIN_MEMORY_DIR}/${name}`;
-    if (!isIndexPage(rel)) continue;
+  const pages = entries
+    .sort()
+    .map((name) => (name.endsWith('.md') ? `${BRAIN_MEMORY_DIR}/${name}` : lineIndexPath(name)))
+    .filter(isIndexPage);
+  for (const rel of pages) {
     const current = await read(rel);
     if ('error' in current) return current;
     if (current.text === undefined) continue;
     const next = current.text
       .split('\n')
-      .filter((line) => !links.some((link) => link.test(line)))
+      .filter((line) => !markdownLinks(line).some((href) => removed.includes(resolveLink(rel, href))))
       .join('\n');
     if (next !== current.text) out.set(rel, next);
   }
   return out;
-}
-
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 // ---------------------------------------------------------------------------

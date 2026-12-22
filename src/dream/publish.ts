@@ -18,6 +18,8 @@ import {
   insertInSection,
   insertIndexRow,
   isBrainIndexPath,
+  isReferenceSection,
+  lineOfIndex,
   isPlaybookSection,
   lessonIndexRow,
   renderLesson,
@@ -51,11 +53,11 @@ const GH_TIMEOUT_MS = 60_000;
 
 /**
  * `MEMORY.md`, `chats/<scope>.md`, `notes/<scope>/<topic>.md`, and in the brain
- * layout `notes/memory/<name>.md`, `notes/lessons/<date>-<name>.md`, the lessons
+ * layout `notes/memory/[<line>/]<name>.md`, `notes/lessons/<date>-<name>.md`, the lessons
  * index and the review file — nothing else in the knowledge repo.
  */
 const KNOWLEDGE_PATH_RE =
-  /^(?:MEMORY\.md|chats\/[\w.-]+\.md|notes\/[\w.-]+\/[a-z0-9][a-z0-9-]*\.md|notes\/memory\/[A-Za-z0-9][\w-]*\.md|notes\/lessons\/(?:\d{4}-\d{2}-\d{2}-[a-z0-9][a-z0-9-]*|README)\.md|notes\/dream-review\.md)$/;
+  /^(?:MEMORY\.md|chats\/[\w.-]+\.md|notes\/[\w.-]+\/[a-z0-9][a-z0-9-]*\.md|notes\/memory\/(?:[a-z0-9][a-z0-9-]*\/)?[A-Za-z0-9][\w-]*\.md|notes\/lessons\/(?:\d{4}-\d{2}-\d{2}-[a-z0-9][a-z0-9-]*|README)\.md|notes\/dream-review\.md)$/;
 
 export function dreamBranch(batchId: string): string {
   return `dream/${batchId}`;
@@ -261,7 +263,7 @@ async function writeBrainAddition(
       body: `${addition.text}\n\n**Why:** ${addition.reason}\n\n来源：梦境整理批次 ${batchId}（${refs}）`,
     });
     indexRel = addition.index!;
-    if (!isBrainIndexPath(indexRel)) return { error: `索引页不合法：${indexRel}` };
+    if (!isBrainIndexPath(indexRel) && !lineOfIndex(indexRel)) return { error: `索引页不合法：${indexRel}` };
     const line = indexLine(addition.description!, hrefFromIndex(indexRel, rel), `${addition.principle ? `${addition.principle}；` : ''}梦境整理 ${batchId}`);
     update = (text) => insertInSection(text, isPlaybookSection, line);
   } else {
@@ -273,18 +275,20 @@ async function writeBrainAddition(
       batchId,
       body: `梦境整理归纳的项目事实，按主题追加。\n\n- [${randomBytes(3).toString('hex')}] ${addition.text}`,
     });
-    indexRel = BRAIN_TOPICS;
+    const ofLine = addition.index !== undefined && lineOfIndex(addition.index) !== undefined;
+    indexRel = ofLine ? addition.index! : BRAIN_TOPICS;
     const line = indexLine(addition.description!, hrefFromIndex(indexRel, rel), `梦境整理 ${batchId}`);
     const section = addition.section;
-    update = (text) => insertInSection(text, (heading) => heading === section, line);
+    update = (text) => insertInSection(text, ofLine ? isReferenceSection : (heading) => heading === section, line);
   }
   const indexFile = await checkedFile(dir, indexRel);
   if (!indexFile) return { error: `路径越界：${indexRel}` };
-  const indexText = (await readIfExists(indexFile)) ?? '';
+  const indexText = await readIfExists(indexFile);
+  if (indexText === undefined && lineOfIndex(indexRel)) return { error: `最新基线里没有业务线入口页：${indexRel}` };
   await mkdir(dirname(file), { recursive: true });
   await writeFile(file, content, 'utf8');
   await mkdir(dirname(indexFile), { recursive: true });
-  await writeFile(indexFile, update(indexText), 'utf8');
+  await writeFile(indexFile, update(indexText ?? ''), 'utf8');
   return { files: [rel, indexRel] };
 }
 
@@ -367,10 +371,10 @@ async function applyFlag(dir: string, flag: MemoryFlag): Promise<{ file: string 
 }
 
 export function knowledgePath(
-  addition: Pick<MemoryAddition, 'target' | 'scopeId' | 'note' | 'name' | 'lesson' | 'reviewFile'>,
+  addition: Pick<MemoryAddition, 'target' | 'scopeId' | 'note' | 'name' | 'line' | 'lesson' | 'reviewFile'>,
 ): string {
   if (addition.reviewFile) return BRAIN_REVIEW_FILE;
-  if (addition.target === 'memory' || addition.target === 'fact') return brainMemoryPath(addition.name ?? '');
+  if (addition.target === 'memory' || addition.target === 'fact') return brainMemoryPath(addition.name ?? '', addition.line);
   if (addition.target === 'lesson') return brainLessonPath(addition.lesson?.date ?? '', addition.name ?? '');
   if (addition.target === 'profile') return 'MEMORY.md';
   const scope = sanitizeScopeId(addition.scopeId);
