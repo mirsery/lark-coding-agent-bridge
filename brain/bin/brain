@@ -25,7 +25,7 @@
 被测 bot 只能读本机文件（Read / Grep / Glob），不能执行命令、联网、调 MCP，
 所以跑用例不会发消息、改数据；claude 还读不到、搜不到题目文件和历次会话记录，免得照着预期答案答。评分由另一次 claude 调用按用例里的 expect / must_not 判定。
 """
-import argparse, collections, concurrent.futures as cf, csv, datetime as dt, json, math, os, re, subprocess, sys, tempfile, time
+import argparse, collections, concurrent.futures as cf, csv, datetime as dt, json, math, os, re, subprocess, sys, tempfile, threading, time
 
 TOOL_VERSION = '1.2.0'   # 改了随 bridge 分发的文件（bin/brain、hooks/brain-sync-ask.sh）就加
 
@@ -928,6 +928,9 @@ def merge_codex_hooks(path, m, plan):
     return ours
 
 
+CODEX_WAIT = 60   # 秒。升级后第一次启动要过 macOS 的安全检查，实测十几秒
+
+
 class CodexRPC:
     """codex app-server 的最小 JSON-RPC 客户端，用于管理钩子信任和插件开关。"""
 
@@ -950,15 +953,23 @@ class CodexRPC:
     def call(self, method, params):
         self.i += 1
         self.send({'jsonrpc': '2.0', 'id': self.i, 'method': method, 'params': params})
-        while True:
-            line = self.p.stdout.readline()
-            if not line:
-                raise RuntimeError('codex app-server 提前退出')
-            msg = json.loads(line)
-            if msg.get('id') == self.i:
-                if 'error' in msg:
-                    raise RuntimeError(f'{method}: {msg["error"]}')
-                return msg.get('result', {})
+        expired = threading.Event()
+        # 到点先记下再杀进程，readline 随之读到结尾
+        timer = threading.Timer(CODEX_WAIT, lambda: (expired.set(), self.p.kill()))
+        timer.start()
+        try:
+            while True:
+                line = self.p.stdout.readline()
+                if not line:
+                    raise RuntimeError(f'codex app-server {CODEX_WAIT} 秒没有响应，先跑 codex --version 看能不能启动'
+                                       if expired.is_set() else 'codex app-server 提前退出')
+                msg = json.loads(line)
+                if msg.get('id') == self.i:
+                    if 'error' in msg:
+                        raise RuntimeError(f'{method}: {msg["error"]}')
+                    return msg.get('result', {})
+        finally:
+            timer.cancel()
 
     def close(self):
         self.p.kill()
