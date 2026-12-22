@@ -33,5 +33,6 @@
 | MEET-01 | 已配置的会议智能体按会议区分实时会话和产物，各会议独立收集上下文。 | [多会议测试](../../tests/unit/meeting/multi-meeting.test.ts) |
 | BOARD-01 | 编码看板按工作区汇总编码任务、构建与 PR 的状态。终端视图与控制台以看板的快照为输入。 | [看板快照](../../tests/unit/coding-board/snapshot.test.ts)、[命令和看板说明](../../README.zh.md) |
 | BOARD-02 | 按开发方案登记的项目（里程碑和切片）在看板上显示整体与各里程碑进度、进行中 / 等确认 / 阻塞的切片、下一项和逾期数。项目有自动挡和手动挡，默认自动挡；命令行、终端看板（`m`）和控制台都能切换，开发 skill 在每个检查点用 `coding-board project mode` 读取。重新登记只更新方案结构，保留挡位和已有切片的状态。项目文件损坏时跳过该项目并提示，不覆盖。全部完成（除 `cut` 外都已 `done`）的项目在最后一个切片改状态满 1 天后从看板隐藏（不改文件，重新打开切片会回来）；控制台项目卡片上可直接归档。 | [项目存储与汇总](../../tests/unit/coding-board/projects.test.ts)、[项目命令](../../tests/unit/cli/coding-board-project.test.ts)、[终端看板](../../tests/unit/terminal/coding-board.test.ts)、[控制台接口](../../tests/integration/ui/server.test.ts)、[命令说明](../../README.zh.md#编码任务看板) |
+| BOARD-03 | 编码看板列出 `build-queue` 会派活的每台编译机。给定机器池里配了远程机，当终端看板、控制台或 `coding-board status` 被打开时，则后台约每分钟用 `build-queue --status --json --probe` 探测一次，显示在线 / 离线、离线原因和最后在线时间、槽位占用、负载；探测不阻塞看板刷新，结果超过 3 分钟没更新就显示「检测中」。正在跑的构建标出在哪台机器上。没有配置远程机或脚本版本不支持时只显示本机；机器池配置有错时提示。看板数据不带主机地址。 | [编译机](../../tests/unit/coding-board/workers.test.ts)、[各槽位占用](../../tests/unit/coding-board/build-queue.test.ts)、[终端看板](../../tests/unit/terminal/coding-board.test.ts) |
 
 扩展规格：[飞书回复与确认卡主题](card-theme.md)。

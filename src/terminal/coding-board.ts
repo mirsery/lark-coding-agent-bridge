@@ -1,4 +1,4 @@
-import type { BoardJob, BoardProject, BoardWorktree, CodingBoardSnapshot, CodingBoardTask, Phase } from '../coding-board/snapshot';
+import type { BoardJob, BoardProject, BoardWorker, BoardWorktree, CodingBoardSnapshot, CodingBoardTask, Phase } from '../coding-board/snapshot';
 import { clean, fit, width } from './text';
 import { foreground, type MonitorTheme } from './theme';
 
@@ -44,6 +44,21 @@ export function prLabel(w: BoardWorktree): string {
   return `#${pr.number} ${state}${ci}`;
 }
 
+/** `离线` with why and since when, `在线` with slot use and load; `检测中` until a fresh probe is back. */
+export function workerLabel(w: BoardWorker, now: number): { state: string; detail: string; tone: 'on' | 'off' | 'unknown' } {
+  const parts: string[] = [];
+  if (w.online === false) {
+    parts.push(w.reason ?? '连不上', w.lastSeenAt ? `最后在线 ${clock(w.lastSeenAt, now)}` : '还没连上过');
+  } else {
+    if (w.online) parts.push(w.busy ? `构建中 ${w.busy}/${w.slots}` : `空闲 ${w.slots} 槽位`);
+    if (w.load !== undefined && w.cores) parts.push(`负载 ${w.load.toFixed(1)}/${w.cores} 核`);
+    if (w.memoryGb) parts.push(`内存 ${w.memoryGb}G`);
+  }
+  if (w.downUntil) parts.push(`${clock(w.downUntil, now)} 前不派活`);
+  return { state: w.online === null ? '检测中' : w.online ? '在线' : '离线', detail: parts.join(' · '), tone: w.online === null ? 'unknown' : w.online ? 'on' : 'off' };
+}
+export const workerName = (w: BoardWorker) => w.type === 'local' ? '本机' : w.name;
+
 export function renderCodingBoard(s: { now: number; codingBoard?: CodingBoardSnapshot }, columns = 110, rows = 36, view: BoardView = { cursor: 0, expanded: false }, color = true, theme: MonitorTheme = 'terminal'): string {
   const usable = Math.max(1, columns - 1);
   const indent = columns >= 40 ? '  ' : '';
@@ -64,6 +79,16 @@ export function renderCodingBoard(s: { now: number; codingBoard?: CodingBoardSna
     const choosing = many && selected !== undefined;
     projects.forEach(p => out.push(...projectLines(p, choosing && projects.filter(x => !x.error)[selected!] === p, choosing)));
   }
+  if (board?.workers?.length) {
+    const online = board.workers.filter(x => x.online).length;
+    out.push(heading(`编译机  ${online}/${board.workers.length} 在线`));
+    for (const m of board.workers) {
+      const l = workerLabel(m, now);
+      const code = l.tone === 'on' ? 92 : l.tone === 'off' ? 91 : 90;
+      out.push(`${paint(l.tone === 'on' ? '●' : l.tone === 'off' ? '✗' : '◌', code)} ${cell(workerName(m), 16)}  ${cell(l.state, 6, code)}  ${cell(l.detail, Math.max(0, w - 28), 90)}`);
+    }
+    if (board.workersError) out.push(cell(board.workersError, w, 91));
+  }
   out.push(heading(`编码任务  ${counts || '无进行中任务'}`));
   if (!board) { out.push(cell('读取中…', w, 90)); }
   else {
@@ -72,8 +97,9 @@ export function renderCodingBoard(s: { now: number; codingBoard?: CodingBoardSna
     if (board.queue.length) {
       for (const q of board.queue) {
         const tag = q.state === 'running' ? paint('▶ 持锁', 36) : paint('◌ 排队', 93);
+        const where = q.worker && q.worker !== 'local' ? `[${q.worker}] ` : '';
         const tail = q.state === 'running' ? (q.startedAt ? elapsed(now - q.startedAt) : '') : `第 ${q.position ?? '?'} 位`;
-        out.push(`${tag}  ${cell(q.name, 22)}  ${cell(q.cmd ?? '', Math.max(0, w - 46))}  ${cell(tail, 10, q.state === 'running' ? 36 : 90)}`);
+        out.push(`${tag}  ${cell(q.name, 22)}  ${cell(`${where}${q.cmd ?? ''}`, Math.max(0, w - 46))}  ${cell(tail, 10, q.state === 'running' ? 36 : 90)}`);
       }
     }
     // Column widths: name, branch, gates, PR, session; the branch column absorbs the slack.

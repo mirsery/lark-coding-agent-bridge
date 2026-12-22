@@ -2,11 +2,12 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import type { MonitorBot } from '../terminal/snapshot';
-import { readBuildQueue } from './build-queue';
+import { queueLock, readBuildQueue, type QueueSlot } from './build-queue';
 import { createRefresher } from './cache';
 import { readBuildJobs, tailLog, type BuildJob } from './jobs';
 import { codingRoots, jiraKey, readConfiguredRoots, listRepoPrs, listRepos, readRepo, readSessionScopes, readWorktreeState, type RepoInfo, type RepoPr, type WorktreeState } from './sources';
 import { readTasks, type CodingTask } from './store';
+import { currentWorker, localWorker, readBuildWorkers, type BuildWorker, type WorkerPool } from './workers';
 import { readBoardProjects, type BoardProject } from './projects';
 
 export type { BoardProject, BoardProjectItem, BoardProjectMilestone, ProjectCounts } from './projects';
@@ -42,13 +43,23 @@ export interface CodingBoardTask {
   key: string; jira?: string; title: string; repo: string; phase: Phase; activityAt?: number;
   worktrees: BoardWorktree[]; ledger?: string; nextStep?: string;
 }
-export interface BoardQueueEntry { name: string; path: string; state: 'running' | 'waiting'; position?: number; cmd?: string; startedAt?: number; label?: string }
+export interface BoardQueueEntry { name: string; path: string; state: 'running' | 'waiting'; position?: number; cmd?: string; startedAt?: number; label?: string; worker?: string }
+/** A build machine on the board: slot count instead of lock paths. */
+export interface BoardWorker extends Omit<BuildWorker, 'slots'> {
+  slots: number;
+  /** Builds holding its slots right now. */
+  busy: number;
+}
 export interface CodingBoardSnapshot {
   observedAt: number;
   tasks: CodingBoardTask[];
   /** Every worktree merged or closed but still on disk: candidates for `worktree-clean`. */
   merged: Array<{ key: string; title: string; worktrees: string[] }>;
   queue: BoardQueueEntry[];
+  /** Machines builds are dispatched to, in dispatch order (BOARD-03). */
+  workers: BoardWorker[];
+  /** The machine list could not be read; `workers` then holds this host only. */
+  workersError?: string;
   counts: Partial<Record<Phase, number>>;
   /** Worktrees hidden as idle: no PR, no build, no running session, nothing uncommitted. */
   idle: number;
@@ -61,10 +72,10 @@ export interface CodingBoardSnapshot {
 
 const expand = (p: string) => p.startsWith('~/') ? join(homedir(), p.slice(2)) : p;
 
-export function jobState(job: BuildJob, queue: { running?: string; waiting: Map<string, number> }): BoardJob['state'] {
+export function jobState(job: BuildJob, queue: { running: ReadonlySet<string>; waiting: Map<string, number> }): BoardJob['state'] {
   if (job.exitCode !== undefined) return job.exitCode === 0 ? 'passed' : 'failed';
   if (job.interrupted) return 'interrupted';
-  return queue.running === job.cwd ? 'running' : 'waiting';
+  return queue.running.has(job.cwd) ? 'running' : 'waiting';
 }
 
 /**
@@ -112,7 +123,8 @@ export interface CodingBoardReaderOptions {
   readWorktree?: (path: string) => Promise<WorktreeState | undefined>;
   listPrs?: (slug: string) => Promise<RepoPr[]>;
   readJobs?: (now: number) => Promise<BuildJob[]>;
-  readQueue?: (now: number) => ReturnType<typeof readBuildQueue>;
+  readQueue?: (now: number, slots?: QueueSlot[]) => ReturnType<typeof readBuildQueue>;
+  readWorkers?: () => Promise<WorkerPool>;
 }
 
 export function createCodingBoardReader(opts: CodingBoardReaderOptions = {}) {
@@ -122,7 +134,9 @@ export function createCodingBoardReader(opts: CodingBoardReaderOptions = {}) {
   const trees = createRefresher(path => (opts.readWorktree ?? readWorktreeState)(path), 10_000);
   const prs = createRefresher(slug => (opts.listPrs ?? listRepoPrs)(slug), 60_000, 2);
   const readJobs = opts.readJobs ?? ((now: number) => readBuildJobs(now));
-  const readQueue = opts.readQueue ?? ((now: number) => readBuildQueue(now));
+  const readQueue = opts.readQueue ?? ((now: number, slots?: QueueSlot[]) => readBuildQueue(now, queueLock(), slots));
+  // Probing waits on SSH, so it runs in the background; who holds a slot is read live below.
+  const pool = createRefresher(() => (opts.readWorkers ?? readBuildWorkers)(), 60_000, 1);
 
   const read = async (rootDir: string, now = Date.now(), bots: MonitorBot[] = [], tenants: Record<string, string | undefined> = {}): Promise<CodingBoardSnapshot> => {
     let registry: CodingTask[] = [];
@@ -130,8 +144,10 @@ export function createCodingBoardReader(opts: CodingBoardReaderOptions = {}) {
     try { registry = await readTasks(join(rootDir, 'coding-board', 'tasks.json')); }
     catch { error = '任务登记文件无法读取，已忽略手工登记'; }
 
-    const [jobs, queueSnap, scopes] = await Promise.all([readJobs(now), readQueue(now), readSessionScopes(rootDir)]);
-    const running = queueSnap.entries.find(e => e.state === 'running')?.path;
+    const known = pool.get('pool', now);
+    const machines = known?.workers ?? [localWorker()];
+    const [jobs, queueSnap, scopes] = await Promise.all([readJobs(now), readQueue(now, machines.flatMap(m => m.slots)), readSessionScopes(rootDir)]);
+    const running = new Set(queueSnap.entries.filter(e => e.state === 'running').map(e => e.path));
     const waiting = new Map(queueSnap.entries.filter(e => e.state === 'waiting').map(e => [e.path, e.position ?? 0]));
     const repoList = repos.get(rootDir, now);
     const infos = (repoList ?? []).map(p => repoInfo.get(p, now)).filter((r): r is RepoInfo => Boolean(r));
@@ -241,18 +257,24 @@ export function createCodingBoardReader(opts: CodingBoardReaderOptions = {}) {
 
     const counts: Partial<Record<Phase, number>> = {};
     for (const t of tasks) counts[t.phase] = (counts[t.phase] ?? 0) + 1;
+    const workerOf = new Map(machines.flatMap(m => m.slots.map(s => [s.id, m.name] as const)));
     const queue: BoardQueueEntry[] = queueSnap.entries.map(e => {
       const job = [...jobs].reverse().find(j => j.cwd === e.path && j.exitCode === undefined);
       return { name: basename(e.path), path: e.path, state: e.state, ...(e.position ? { position: e.position } : {}),
+        ...(e.slot && workerOf.has(e.slot) ? { worker: workerOf.get(e.slot) } : {}),
         ...(job ? { cmd: job.cmd, startedAt: job.startedAt, label: job.label } : {}) };
     });
+    const workers: BoardWorker[] = machines.map(m => {
+      const { slots, ...rest } = currentWorker(m, now);
+      return { ...rest, slots: slots.length, busy: queue.filter(q => q.state === 'running' && q.worker === m.name).length };
+    });
     const projects = await readBoardProjects(rootDir, now);
-    return { observedAt: now, tasks, merged, queue, counts, idle, ...(loading ? { loading: true } : {}), ...(error ? { error } : {}), projects };
+    return { observedAt: now, tasks, merged, queue, workers, ...(known?.error ? { workersError: known.error } : {}), counts, idle, ...(loading ? { loading: true } : {}), ...(error ? { error } : {}), projects };
   };
   return Object.assign(read, {
     /** Wait for first-time probes (one-shot `--once` / `--json` output and tests). */
     async settle(rootDir: string, bots: MonitorBot[] = []): Promise<void> {
-      for (let i = 0; i < 4; i++) { await read(rootDir, Date.now(), bots); await repos.settle(); await repoInfo.settle(); await trees.settle(); await prs.settle(); }
+      for (let i = 0; i < 4; i++) { await read(rootDir, Date.now(), bots); await repos.settle(); await repoInfo.settle(); await trees.settle(); await prs.settle(); await pool.settle(); }
     },
   });
 }

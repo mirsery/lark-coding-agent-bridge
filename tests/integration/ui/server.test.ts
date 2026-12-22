@@ -497,7 +497,7 @@ describe('ui server (supervisor-backed)', () => {
   });
 
   it('exposes the shared coding board only to an authenticated client', async () => {
-    snapshot.codingBoard = { observedAt: 123, tasks: [{ key: 'ABC-1', jira: 'ABC-1', title: 'Example', repo: 'repo', phase: '等 review', worktrees: [] }], merged: [], queue: [], counts: { '等 review': 1 }, idle: 0, projects: [] };
+    snapshot.codingBoard = { observedAt: 123, tasks: [{ key: 'ABC-1', jira: 'ABC-1', title: 'Example', repo: 'repo', phase: '等 review', worktrees: [] }], merged: [], queue: [], workers: [], counts: { '等 review': 1 }, idle: 0, projects: [] };
     expect((await get('/api/monitor')).status).toBe(401);
     const result = await json(await get('/api/monitor', handle.token));
     expect(result.codingBoard).toMatchObject({ observedAt: 123, tasks: [{ key: 'ABC-1', jira: 'ABC-1', phase: '等 review' }] });
