@@ -5,9 +5,11 @@ import type { EffortLevel } from '../config/schema';
  *
  * It ends an answer with a line `[[EFFORT: xhigh]]`; the bridge strips the
  * line from what the user sees and runs the next turn of the same
- * conversation at that level. One turn only: an answer without the marker
- * sends the conversation back to its default, so a forgotten downgrade never
- * leaves a chat stuck on an expensive level. The judgement is made after
+ * conversation at that level. Every answer is asked for the line, the default
+ * level included: told to leave it out when the default fits, the model all but
+ * stopped writing it. One turn only: an answer without the marker still sends
+ * the conversation back to its default, so a forgotten downgrade never leaves
+ * a chat stuck on an expensive level. The judgement is made after
  * reading the conversation, which a classifier in front of every message
  * could not do ("继续", "按刚才的改").
  */
@@ -62,12 +64,17 @@ export function autoEffortInstruction(input: {
   const effort = input.chooseCurrentTurn
     ? `默认推理强度（effort）是 ${base}。`
     : `本轮推理强度（effort）是 ${input.current ?? base}，默认是 ${base}。`;
-  const fallback = input.chooseCurrentTurn ? 'bridge 会结合新消息判断。' : '不写就回到默认。';
+  // `default` is no level: `effortRequest` drops it and the next turn runs at the CLI default.
+  const fallback = `[[EFFORT: ${input.base ?? 'default'}]]`;
   return (
     effort +
-    '如果你判断这个会话的下一条消息需要不同的档位——比如接下来要做跨模块排查、方案设计、难定位的 bug，需要更高档；' +
-    '只是确认、闲聊、发面板，用低档就够——在最终回复的最后单独一行写 ' +
-    `\`[[EFFORT: ${input.levels.join('|')}]]\`。该建议只对下一轮生效。${fallback}` +
-    '默认档位合适时不要写；最高档只留给极难的问题。这个标记对用户不可见，不要在正文里提到它。'
+    '每次最终回复的最后都单独写一行 ' +
+    `\`[[EFFORT: ${input.levels.join('|')}]]\`，` +
+    '给这个会话的下一条消息选档位；默认档合适也要写出来，不要省略。按对方最可能发来的下一条消息选：' +
+    '跨模块排查、方案设计、难定位的 bug 用更高档；接着追问一个状态或概念、改几句话用中档；只有几乎确定下一条是确认或闲聊时才用低档。' +
+    `事情刚做完、对方可能提新要求，你正等对方同意才动手（改代码、写数据、操作设备、对外发送），或者拿不准时，写 \`${fallback}\`。` +
+    '最高档只留给极难的问题。该建议只对下一轮生效' +
+    (input.chooseCurrentTurn ? '，bridge 会结合新消息判断' : '') +
+    '。整轮只输出 `[[NO_REPLY]]` 时不写。这个标记对用户不可见，不要在正文里提到它。'
   );
 }

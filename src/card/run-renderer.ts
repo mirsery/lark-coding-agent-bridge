@@ -167,7 +167,7 @@ function byline(meta: RunCardMeta | undefined): object[] {
     meta.agent ? `Agent: ${meta.agent}` : undefined,
     meta.model ? `Model: ${meta.model}${meta.stage ? `（阶段 ${meta.stage}）` : ''}` : undefined,
     meta.brain ? `Brain: ${meta.brain}` : undefined,
-    meta.effort ? `Effort: ${meta.effort}${meta.effortSource ? `（${EFFORT_SOURCE_LABELS[meta.effortSource]}）` : ''}` : undefined,
+    meta.effort ? `Effort: ${meta.effort}（${meta.effortSource ? EFFORT_SOURCE_LABELS[meta.effortSource] : '默认'}）` : undefined,
     meta.provider ? `Provider: ${meta.provider}` : undefined,
     meta.sponsor ? `Sponsor: ${meta.sponsor}` : undefined,
     meta.usage ? `Usage: ${meta.usage}` : undefined,

@@ -44,9 +44,8 @@ describe('run card byline effort source', () => {
     expect(auto).toContain('Effort: xhigh（自动）');
   });
 
-  it('shows the bare level when it is the preference', () => {
+  it('marks the level as the default when nothing changed it', () => {
     const card = JSON.stringify(renderCard(finished, { meta: { title: 'CC', effort: 'high' } }));
-    expect(card).toContain('Effort: high');
-    expect(card).not.toContain('Effort: high（');
+    expect(card).toContain('Effort: high（默认）');
   });
 });
