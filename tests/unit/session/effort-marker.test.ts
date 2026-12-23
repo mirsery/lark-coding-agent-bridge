@@ -57,4 +57,28 @@ describe('autoEffortInstruction', () => {
     expect(text).toContain('本轮推理强度（effort）是 xhigh，默认是 high');
     expect(text).toContain('[[EFFORT: low|high|xhigh]]');
   });
+
+  it('asks for a level in every answer, the default one included', () => {
+    const text = autoEffortInstruction({ levels: ['low', 'high'], base: 'high', chooseCurrentTurn: true });
+    expect(text).toContain('每次最终回复');
+    expect(text).toContain('默认档合适也要写出来');
+    expect(text).not.toContain('默认档位合适时不要写');
+    expect(text).toContain('写 `[[EFFORT: high]]`');
+  });
+
+  it('keeps the default level while the user may be about to approve or hand over work', () => {
+    const text = autoEffortInstruction({ levels: ['low', 'high'], base: 'high' });
+    expect(text).toContain('等对方同意才动手');
+    expect(text).toContain('事情刚做完、对方可能提新要求');
+  });
+
+  it('has no level to name when the CLI default is in use, and offers one the bridge reads as none', () => {
+    const text = autoEffortInstruction({ levels: ['low', 'high'], base: undefined });
+    expect(text).toContain('写 `[[EFFORT: default]]`');
+    expect(effortRequest('好\n[[EFFORT: default]]', ['low', 'high'])).toBeUndefined();
+  });
+
+  it('leaves a silent answer silent', () => {
+    expect(autoEffortInstruction({ levels: ['low', 'high'], base: 'high' })).toContain('整轮只输出 `[[NO_REPLY]]` 时不写');
+  });
 });
