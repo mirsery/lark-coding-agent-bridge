@@ -251,6 +251,66 @@ describe('scheduled job runs', () => {
     expect(record.ok).toBe(true);
     expect(sent).toHaveLength(0);
   });
+
+  const lookup: AgentEvent[] = [
+    { type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'scan' } },
+    { type: 'tool_result', id: 't1', output: '[]', isError: false },
+  ];
+
+  it('stays silent when the answer is [[NO_REPLY]], tool calls or not (SCHED-03)', async () => {
+    mocks.startRunFlow.mockResolvedValue(flowEmitting([
+      ...lookup,
+      { type: 'text', delta: '[[NO_REPLY]]\n' },
+      { type: 'done', terminationReason: 'normal' },
+    ]));
+
+    const record = await runScheduledJob(makeDeps(), job());
+
+    expect(record.ok).toBe(true);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('drops progress notes along with a closing [[NO_REPLY]] (SCHED-03)', async () => {
+    mocks.startRunFlow.mockResolvedValue(flowEmitting([
+      { type: 'text', delta: '扫描结果是空的，我核对一下。' },
+      ...lookup,
+      { type: 'text', delta: '[[NO_REPLY]]' },
+      { type: 'done', terminationReason: 'normal' },
+    ]));
+
+    await runScheduledJob(makeDeps(), job());
+
+    expect(sent).toHaveLength(0);
+  });
+
+  it('still delivers an answer that follows an earlier [[NO_REPLY]], without the marker (SCHED-03)', async () => {
+    mocks.startRunFlow.mockResolvedValue(flowEmitting([
+      { type: 'text', delta: '[[NO_REPLY]]' },
+      ...lookup,
+      { type: 'text', delta: '新建了 1 条待办' },
+      { type: 'done', terminationReason: 'normal' },
+    ]));
+
+    await runScheduledJob(makeDeps(), job());
+
+    expect(sent).toHaveLength(1);
+    expect(JSON.stringify(sent[0]?.payload)).toContain('新建了 1 条待办');
+    expect(JSON.stringify(sent[0]?.payload)).not.toContain('NO_REPLY');
+  });
+
+  it('reports a run that failed after writing [[NO_REPLY]] (SCHED-03)', async () => {
+    mocks.startRunFlow.mockResolvedValue(flowEmitting([
+      { type: 'text', delta: '[[NO_REPLY]]' },
+      { type: 'error', message: 'claude exited 1', terminationReason: 'failed' },
+    ]));
+
+    const record = await runScheduledJob(makeDeps(), job());
+
+    expect(record.ok).toBe(false);
+    expect(sent).toHaveLength(1);
+    expect(JSON.stringify(sent[0]?.payload)).toContain('claude exited 1');
+    expect(JSON.stringify(sent[0]?.payload)).not.toContain('NO_REPLY');
+  });
 });
 
 describe('scheduled runs and knowledge', () => {

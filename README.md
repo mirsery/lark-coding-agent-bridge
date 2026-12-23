@@ -665,6 +665,7 @@ Refs that arrive from chat are validated before they reach git, so a message can
 - **Delivery**: the result arrives as one finished message (card or markdown, following `/config`) rather than a live stream — nobody is necessarily watching when a job starts. A job created in a topic replies inside that topic.
 - **Access**: `/cron` is admin-only, and the creator's access is re-checked on every fire — revoking someone's access also disarms the jobs they left behind. Jobs are managed only from the chat that owns them.
 - **Timing**: only the process hosting the profile ticks the scheduler, so a job never double-fires; nothing runs while the bridge is down. A cron fire missed by more than 6 hours is skipped rather than replayed (a laptop that slept through 09:00 and woke at 10:00 still runs it); a one-shot always fires, even late.
+- **Nothing to report**: tell the job to answer only `[[NO_REPLY]]` when it has nothing to say. A run that finishes normally with just that marker as its last text sends no message; failed runs are still reported.
 - **Failures**: a failed run is reported in the chat, and five consecutive failures disable the job. `/cron resume <id>` re-arms it and clears the streak.
 - **Stopping**: `/cron pause <id>` and `/cron remove <id>` also interrupt that job's run if one is in flight — a scheduled run owns its own scope, so the chat's `/stop` does not reach it.
 

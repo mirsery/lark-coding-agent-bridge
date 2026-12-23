@@ -10,7 +10,7 @@ import type { AutoResumer } from '../bot/auto-resume';
 import { INTERRUPT_RESUME_DELAY_MS, isKilledExit } from '../bot/task-ledger';
 import { recordRunSessionEvent, startRunFlow } from '../bot/run-flow';
 import { renderCard, type RunCardRenderOptions } from '../card/run-renderer';
-import type { RunState } from '../card/run-state';
+import { endsInNoReply, stripControlMarkers, type RunState } from '../card/run-state';
 import { renderText } from '../card/text-renderer';
 import { promptSection, worklistSection } from '../agent/prompt';
 import { agentSessionGone } from '../agent/session-probe';
@@ -249,8 +249,16 @@ export async function runScheduledJob(
  * that created the job, which is the only way to land inside that topic.
  */
 async function deliver(deps: JobRunnerDeps, job: ScheduledJob, finished: RunState): Promise<void> {
-  // Same rule as a chat reply: English progress notes stay off a Chinese job's result.
-  const state = withoutOffLocaleProgress(finished, detectLocale([job.prompt]));
+  // A job with nothing to report ends on the marker. Nobody is watching a
+  // scheduled run, so its progress notes and tool calls are not worth a message
+  // either — unlike a chat reply, where they were already on screen.
+  if (endsInNoReply(finished)) {
+    log.info('scheduler', 'deliver-skip-no-reply', { jobId: job.id });
+    return;
+  }
+  // Same rules as a chat reply: control markers are never shown, and English
+  // progress notes stay off a Chinese job's result.
+  const state = withoutOffLocaleProgress(stripControlMarkers(finished), detectLocale([job.prompt]));
   const body = renderText(state);
   if (!body.trim()) {
     log.info('scheduler', 'deliver-skip-empty', { jobId: job.id });
