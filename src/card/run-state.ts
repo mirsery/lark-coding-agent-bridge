@@ -299,6 +299,18 @@ export function isNoReplyText(text: string): boolean {
   return t === NO_REPLY_MARKER || (t.startsWith('[[') && NO_REPLY_MARKER.startsWith(t));
 }
 
+/**
+ * True when a run finished normally on the marker: its last text is exactly
+ * `[[NO_REPLY]]`. Earlier text is progress notes on the way to "nothing to
+ * say". A run that failed or was cut short is never silent.
+ */
+export function endsInNoReply(state: RunState): boolean {
+  if (state.terminal !== 'done') return false;
+  const texts = state.blocks.flatMap((b) => (b.kind === 'text' ? [b.content] : []));
+  const answer = state.finalText ?? texts.at(-1);
+  return answer?.trim() === NO_REPLY_MARKER;
+}
+
 /** Drop marker-only text (blocks and final text) so every reply path sees an empty answer. */
 export function stripNoReply(state: RunState): RunState {
   const blocks = state.blocks.filter((b) => !(b.kind === 'text' && isNoReplyText(b.content)));
