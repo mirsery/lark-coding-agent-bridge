@@ -7,7 +7,7 @@ import { createRefresher } from './cache';
 import { readBuildJobs, tailLog, type BuildJob } from './jobs';
 import { codingRoots, jiraKey, readConfiguredRoots, listRepoPrs, listRepos, readRepo, readSessionScopes, readWorktreeState, type RepoInfo, type RepoPr, type WorktreeState } from './sources';
 import { readTasks, type CodingTask } from './store';
-import { currentWorker, localWorker, readBuildWorkers, type BuildWorker, type WorkerPool } from './workers';
+import { currentWorker, localWorker, readBuildWorkers, withLiveSwitch, type BuildWorker, type WorkerPool } from './workers';
 import { readBoardProjects, type BoardProject } from './projects';
 
 export type { BoardProject, BoardProjectItem, BoardProjectMilestone, ProjectCounts } from './projects';
@@ -45,7 +45,7 @@ export interface CodingBoardTask {
 }
 export interface BoardQueueEntry { name: string; path: string; state: 'running' | 'waiting'; position?: number; cmd?: string; startedAt?: number; label?: string; worker?: string }
 /** A build machine on the board: slot count instead of lock paths. */
-export interface BoardWorker extends Omit<BuildWorker, 'slots'> {
+export interface BoardWorker extends Omit<BuildWorker, 'slots' | 'pauseFile'> {
   slots: number;
   /** Builds holding its slots right now. */
   busy: number;
@@ -145,7 +145,7 @@ export function createCodingBoardReader(opts: CodingBoardReaderOptions = {}) {
     catch { error = '任务登记文件无法读取，已忽略手工登记'; }
 
     const known = pool.get('pool', now);
-    const machines = known?.workers ?? [localWorker()];
+    const machines = await Promise.all((known?.workers ?? [localWorker()]).map(m => withLiveSwitch(m, now)));
     const [jobs, queueSnap, scopes] = await Promise.all([readJobs(now), readQueue(now, machines.flatMap(m => m.slots)), readSessionScopes(rootDir)]);
     const running = new Set(queueSnap.entries.filter(e => e.state === 'running').map(e => e.path));
     const waiting = new Map(queueSnap.entries.filter(e => e.state === 'waiting').map(e => [e.path, e.position ?? 0]));
@@ -265,7 +265,7 @@ export function createCodingBoardReader(opts: CodingBoardReaderOptions = {}) {
         ...(job ? { cmd: job.cmd, startedAt: job.startedAt, label: job.label } : {}) };
     });
     const workers: BoardWorker[] = machines.map(m => {
-      const { slots, ...rest } = currentWorker(m, now);
+      const { slots, pauseFile: _file, ...rest } = currentWorker(m, now);
       return { ...rest, slots: slots.length, busy: queue.filter(q => q.state === 'running' && q.worker === m.name).length };
     });
     const projects = await readBoardProjects(rootDir, now);

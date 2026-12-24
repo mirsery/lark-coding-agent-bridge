@@ -231,7 +231,7 @@ macOS 上安装 `osx-cpu-temp`（`brew install osx-cpu-temp`）后，面板还�
 
 - **worktree**：扫描配置目录下各仓库的 linked worktree（分支、未提交改动数、最近提交时间）。目录在飞书 `/config` 或 Web 配置页的「编码看板扫描目录」里设置，可填仓库本身（如 `~/workspace/antelope`）或放仓库的目录，多个用逗号分隔；留空时扫描该 profile 的工作目录。看板汇总所有 profile 的扫描目录；临时调试可用环境变量 `LARK_CODING_ROOTS`（`:` 分隔）覆盖。
 - **构建与门禁**：读取 `build-queue` 的锁、排队记录和任务目录（`~/.cache/build-queue.lock.jobs/`，可用 `BUILD_QUEUE_LOCK` 改位置），展示正在构建、排队位置、最近 7 天每次门禁的退出码；进程已退出却没有退出码的标为中断，不当作成功。
-- **编译机**：列出 `build-queue` 机器池里的每台机器（`~/.config/build-queue/workers.toml`，没有这个文件就只有本机）：在线 / 离线、离线原因和最后在线时间、槽位占用、负载，正在跑的构建标出在哪台机器上。打开看板时后台约每分钟探测一次。脚本默认取 `~/.brain/bin/build-queue`，可用 `BUILD_QUEUE_BIN` 改位置。
+- **编译机**：列出 `build-queue` 机器池里的每台机器（`~/.config/build-queue/workers.toml`，没有这个文件就只有本机）：在线 / 离线、离线原因和最后在线时间、槽位占用、负载，正在跑的构建标出在哪台机器上。打开看板时后台约每分钟探测一次。远程机显示最近一次派活前测的网速；Web 页上每台远程机有「接单」开关（默认接单），关掉后正在跑的跑完、不再派新的，显示「已排空」就可以关机带走，命令行对应 `build-queue --pause <机器> [--until 08:30]` / `--resume <机器>`。脚本默认取 `~/.brain/bin/build-queue`，可用 `BUILD_QUEUE_BIN` 改位置。
 - **PR**：对有 GitHub 远端的仓库调用 `gh pr list --author @me`，展示 review 状态和 CI 通过/失败/进行中数量。
 - **会话**：构建记录里的 agent 会话 ID 对应到 bridge 的会话，展示群名或私聊、最近一次提问和任务台账「下一步」，可直接跳回飞书会话。
 

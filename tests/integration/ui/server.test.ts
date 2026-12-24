@@ -519,6 +519,30 @@ describe('ui server (supervisor-backed)', () => {
     expect(await readProject(dir, 'ems-sim-p1')).toMatchObject({ mode: 'manual', modeChangedBy: 'web' });
   });
 
+  it('BOARD-05 switches a build machine from the console with auth, validation and the refusal reason', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ui-workers-'));
+    const bin = join(dir, 'build-queue'), log = join(dir, 'log');
+    await writeFile(bin, `#!/bin/bash\n[ "$2" = mac ] || { echo "[build-queue] 机器池里没有 $2" >&2; exit 2; }\necho "$*" >> ${log}\n`);
+    const before = process.env.BUILD_QUEUE_BIN;
+    process.env.BUILD_QUEUE_BIN = bin;
+    try {
+      const unauth = await fetch(`${base}/api/coding/workers/mac/accepting`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ accepting: false }) });
+      expect(unauth.status).toBe(401);
+      expect((await post('/api/coding/workers/mac/accepting', handle.token, { accepting: 'no' })).status).toBe(400);
+      expect((await post('/api/coding/workers/..%2Fetc/accepting', handle.token, { accepting: false })).status).toBe(404);
+      expect((await post('/api/coding/workers/--until/accepting', handle.token, { accepting: false })).status).toBe(404);
+      const refused = await post('/api/coding/workers/nope/accepting', handle.token, { accepting: false });
+      expect(refused.status).toBe(409);
+      expect(JSON.stringify(await json(refused))).toContain('机器池里没有 nope');
+      expect(await json(await post('/api/coding/workers/mac/accepting', handle.token, { accepting: false }))).toEqual({ name: 'mac', accepting: false });
+      expect(await json(await post('/api/coding/workers/mac/accepting', handle.token, { accepting: true }))).toEqual({ name: 'mac', accepting: true });
+      expect(await readFile(log, 'utf8')).toBe('--pause mac\n--resume mac\n');
+    } finally {
+      if (before === undefined) delete process.env.BUILD_QUEUE_BIN; else process.env.BUILD_QUEUE_BIN = before;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('archives and restores a plan project from the console', async () => {
     const { projectsDir, readProject, registerProject } = await import('../../../src/coding-board/projects');
     const dir = projectsDir(resolveAppPaths({ rootDir }).rootDir);
