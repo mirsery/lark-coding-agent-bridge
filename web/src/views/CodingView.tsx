@@ -4,6 +4,7 @@ import { apiGet, apiPost } from "@/lib/api";
 import type { CodingBoardInfo, CodingJob, CodingPhase, CodingProject, CodingProjectItem, CodingTask, CodingWorker, CodingWorktree, MonitorInfo, ProjectItemState, ProjectMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Card, CardContent } from "@/components/ui/card";
+import { Switch } from "@/components/ui/switch";
 
 /** Sidebar selection sentinel for the coding board (profile names never contain ':'). */
 export const CODING_VIEW = "::coding";
@@ -360,10 +361,21 @@ function ProjectsSection({ projects, reload }: { projects: CodingProject[]; relo
   );
 }
 
-/** 编码任务: discovered worktrees, builds, PRs and sessions, grouped by Jira key. */
-/** Build machines: online or not, what they are building, and why one is offline. */
-function WorkersSection({ workers, queue, error, now }: { workers: CodingWorker[]; queue: CodingBoardInfo["queue"]; error?: string; now: number }) {
+/** Build machines: online or not, what they are building, the 接单 switch and the last speed test (BOARD-03, BOARD-05). */
+export function WorkersSection({ workers, queue, error, now, reload }: { workers: CodingWorker[]; queue: CodingBoardInfo["queue"]; error?: string; now: number; reload: () => Promise<void> }) {
+  const [pending, setPending] = useState<Record<string, boolean>>({});
+  const [errors, setErrors] = useState<Record<string, string>>({});
   if (!workers.length && !error) return null;
+  const change = async (name: string, accepting: boolean) => {
+    setPending((x) => ({ ...x, [name]: accepting }));
+    setErrors(({ [name]: _, ...rest }) => rest);
+    try { await apiPost(`/api/coding/workers/${encodeURIComponent(name)}/accepting`, { accepting }); }
+    catch (e) { setErrors((x) => ({ ...x, [name]: `切换接单失败：${String((e as Error).message ?? e)}` })); }
+    finally {
+      await reload();
+      setPending(({ [name]: _, ...rest }) => rest);
+    }
+  };
   return (
     <section aria-label="编译机" className="space-y-2">
       <h3 className="text-sm font-medium">编译机 <span className="text-xs font-normal text-muted-foreground">{workers.filter((w) => w.online).length}/{workers.length} 在线</span></h3>
@@ -371,6 +383,7 @@ function WorkersSection({ workers, queue, error, now }: { workers: CodingWorker[
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         {workers.map((w) => {
           const jobs = queue.filter((q) => q.state === "running" && q.worker === w.name);
+          const accepting = pending[w.name] ?? w.accepting;
           const spec = [w.load !== undefined && w.cores ? `负载 ${w.load.toFixed(1)}/${w.cores} 核` : "", w.memoryGb ? `内存 ${w.memoryGb}G` : ""].filter(Boolean).join(" · ");
           return (
             <Card key={w.name}><CardContent className="space-y-1 p-3">
@@ -383,7 +396,19 @@ function WorkersSection({ workers, queue, error, now }: { workers: CodingWorker[
                 ? <p className="text-xs text-muted-foreground">{w.reason ?? "连不上"} · {w.lastSeenAt ? `最后在线 ${clock(w.lastSeenAt, now)}` : "还没连上过"}</p>
                 : <p className="text-xs text-muted-foreground">{[w.online ? (w.busy ? `构建中 ${w.busy}/${w.slots}` : `空闲 ${w.slots} 槽位`) : "", spec].filter(Boolean).join(" · ") || "等待首次探测"}</p>}
               {jobs.map((q) => <p key={q.path} className="truncate text-xs text-sky-600 dark:text-sky-400">▶ {q.name}{q.startedAt ? ` ${elapsed(now - q.startedAt)}` : ""}</p>)}
-              {w.downUntil && <p className="text-xs text-amber-600 dark:text-amber-400">{clock(w.downUntil, now)} 前不派活</p>}
+              {w.network && <p className="text-xs text-muted-foreground">网络 <span className={w.network.state === "fast" ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400"}>{w.network.state === "fast" ? "正常" : "太慢"}</span> · {w.network.detail} · {clock(w.network.checkedAt, now)} 测</p>}
+              {accepting !== undefined && (
+                <label className="flex items-center gap-2 pt-1 text-xs">
+                  <Switch aria-label={`${w.name} 接单`} checked={accepting} disabled={w.name in pending} onCheckedChange={(on) => void change(w.name, on)} />
+                  {w.name in pending
+                    ? <span className="text-muted-foreground">切换中…</span>
+                    : accepting
+                    ? <span>接单</span>
+                    : <span className="text-amber-600 dark:text-amber-400">拒绝接单{w.pausedUntil ? `，到 ${clock(w.pausedUntil, now)}` : ""} · {w.busy ? `还有 ${w.busy} 个在跑，跑完就空了` : "已排空"}</span>}
+                </label>
+              )}
+              {accepting !== false && w.downUntil && <p className="text-xs text-amber-600 dark:text-amber-400">{clock(w.downUntil, now)} 前不派活</p>}
+              {errors[w.name] && <p role="alert" className="text-xs text-destructive">{errors[w.name]}</p>}
             </CardContent></Card>
           );
         })}
@@ -392,6 +417,7 @@ function WorkersSection({ workers, queue, error, now }: { workers: CodingWorker[
   );
 }
 
+/** 编码任务: discovered worktrees, builds, PRs and sessions, grouped by Jira key. */
 export function CodingView() {
   const [info, setInfo] = useState<MonitorInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -440,7 +466,7 @@ export function CodingView() {
           {board.error && <p className="text-sm text-destructive">{board.error}</p>}
           {board.loading && <p className="text-sm text-muted-foreground">首次扫描仓库中，稍后自动刷新…</p>}
           <ProjectsSection projects={board.projects ?? []} reload={load} />
-          <WorkersSection workers={board.workers ?? []} queue={board.queue} error={board.workersError} now={now} />
+          <WorkersSection workers={board.workers ?? []} queue={board.queue} error={board.workersError} now={now} reload={load} />
           <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
             {[
               { n: board.tasks.length, label: "进行中任务", tone: "" },

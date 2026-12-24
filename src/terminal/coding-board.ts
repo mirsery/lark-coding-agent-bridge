@@ -54,7 +54,9 @@ export function workerLabel(w: BoardWorker, now: number): { state: string; detai
     if (w.load !== undefined && w.cores) parts.push(`负载 ${w.load.toFixed(1)}/${w.cores} 核`);
     if (w.memoryGb) parts.push(`内存 ${w.memoryGb}G`);
   }
-  if (w.downUntil) parts.push(`${clock(w.downUntil, now)} 前不派活`);
+  if (w.accepting === false) parts.push(`拒绝接单${w.pausedUntil ? `到 ${clock(w.pausedUntil, now)}` : ''}${w.busy ? '，跑完不再派' : ''}`);
+  else if (w.downUntil) parts.push(`${clock(w.downUntil, now)} 前不派活`);
+  if (w.network) parts.push(`网络${w.network.state === 'fast' ? '正常' : '太慢'}（${clock(w.network.checkedAt, now)} 测）`);
   return { state: w.online === null ? '检测中' : w.online ? '在线' : '离线', detail: parts.join(' · '), tone: w.online === null ? 'unknown' : w.online ? 'on' : 'off' };
 }
 export const workerName = (w: BoardWorker) => w.type === 'local' ? '本机' : w.name;

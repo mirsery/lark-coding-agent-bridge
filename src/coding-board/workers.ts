@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
 import { cpus, homedir, loadavg, totalmem } from 'node:os';
 import { join } from 'node:path';
 import { queueLock, type QueueSlot } from './build-queue';
@@ -18,6 +19,15 @@ export interface BuildWorker {
   cores?: number;
   memoryGb?: number;
   load?: number;
+  /** Takes new builds (接单). Absent: the host, or a script without the switch. */
+  accepting?: boolean;
+  pausedAt?: number;
+  /** Takes builds again from this time on; absent while paused means until someone resumes it. */
+  pausedUntil?: number;
+  /** Where the script keeps the switch; read on every refresh, never shown. */
+  pauseFile?: string;
+  /** Last speed test before a dispatch. It only runs when there is work to send, so it can be old. */
+  network?: { state: 'fast' | 'slow'; detail: string; checkedAt: number };
   slots: QueueSlot[];
 }
 export interface WorkerPool { workers: BuildWorker[]; error?: string }
@@ -51,6 +61,15 @@ export function parseWorkers(raw: string): BuildWorker[] | undefined {
     for (const key of ['cores', 'memoryGb', 'load'] as const) { const v = num(item[key]); if (v !== undefined) w[key] = v; }
     // The script writes epoch seconds.
     for (const key of ['checkedAt', 'lastSeenAt', 'downUntil'] as const) { const v = num(item[key]); if (v !== undefined) w[key] = v * 1000; }
+    if (w.type === 'ssh' && typeof item.accepting === 'boolean') {
+      w.accepting = item.accepting;
+      const file = str(item.pauseFile);
+      if (file) w.pauseFile = file;
+      if (!w.accepting) for (const key of ['pausedAt', 'pausedUntil'] as const) { const v = num(item[key]); if (v !== undefined) w[key] = v * 1000; }
+    }
+    const net = item.network as Record<string, unknown> | undefined;
+    const checkedAt = num(net?.checkedAt);
+    if (net && (net.state === 'fast' || net.state === 'slow') && checkedAt !== undefined) w.network = { state: net.state, detail: str(net.detail) ?? '', checkedAt: checkedAt * 1000 };
     out.push(w);
   }
   return out;
@@ -71,6 +90,33 @@ export async function readBuildWorkers(bin = buildQueueBin()): Promise<WorkerPoo
       if (err && err.code !== 127) return resolve({ workers: [localWorker()], error: PROBE_FAILED });
       const workers = err ? undefined : parseWorkers(stdout);
       resolve({ workers: workers?.length ? workers : [localWorker()] });
+    });
+  });
+}
+
+/** The switch as it is now: probes are up to a minute apart, a click should show at once. */
+export async function withLiveSwitch(w: BuildWorker, now: number): Promise<BuildWorker> {
+  if (w.accepting === undefined || !w.pauseFile) return w;
+  const { pausedAt: _at, pausedUntil: _until, downUntil, ...rest } = w;
+  let raw: string;
+  try { raw = await readFile(w.pauseFile, 'utf8'); } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return w;
+    // Resuming also clears the script's 不派活 mark, so one from before the switch was turned back on is outdated.
+    return { ...rest, accepting: true, ...(downUntil !== undefined && w.accepting ? { downUntil } : {}) };
+  }
+  const [until, at] = raw.trim().split(/\s+/).map(Number);
+  if (until === undefined || !Number.isInteger(until) || (until !== 0 && until * 1000 <= now)) return { ...rest, accepting: true, ...(downUntil !== undefined ? { downUntil } : {}) };
+  return { ...rest, ...(downUntil !== undefined ? { downUntil } : {}), accepting: false, ...(at ? { pausedAt: at * 1000 } : {}), ...(until ? { pausedUntil: until * 1000 } : {}) };
+}
+
+export class WorkerSwitchError extends Error {}
+
+/** 接单 / 拒绝接单. The script checks the machine name and owns the state; running builds are left to finish. */
+export async function setWorkerAccepting(name: string, accepting: boolean, bin = buildQueueBin()): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    execFile('/bin/bash', [bin, accepting ? '--resume' : '--pause', name], { timeout: 10_000 }, (err, _stdout, stderr) => {
+      if (!err) return resolve();
+      reject(new WorkerSwitchError(err.code === 127 ? '找不到 build-queue 脚本' : stderr.trim().replace(/^\[build-queue\] /, '') || '编译机开关设置失败'));
     });
   });
 }
