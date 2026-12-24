@@ -169,7 +169,7 @@ export interface CodingSession { profile: string; scope: string; chatId: string;
 export interface CodingPr { number: number; title: string; branch: string; state: "open" | "closed" | "merged"; url?: string; review?: string; updatedAt?: number; checks?: { passed: number; failed: number; pending: number; skipped: number } }
 export interface CodingWorktree { path: string; name: string; repo: string; branch?: string; dirty?: number; lastCommitAt?: number; phase: CodingPhase; jobs: CodingJob[]; pr?: CodingPr; sessions: CodingSession[]; activityAt?: number }
 export interface CodingTask { key: string; jira?: string; title: string; repo: string; phase: CodingPhase; activityAt?: number; worktrees: CodingWorktree[]; ledger?: string; nextStep?: string }
-export interface CodingWorker { name: string; type: "local" | "ssh"; online: boolean | null; reason?: string; checkedAt?: number; lastSeenAt?: number; downUntil?: number; accepting?: boolean; pausedAt?: number; pausedUntil?: number; network?: { state: "fast" | "slow"; detail: string; checkedAt: number }; cores?: number; memoryGb?: number; load?: number; slots: number; busy: number }
+export interface CodingWorker { name: string; type: "local" | "ssh"; online: boolean | null; reason?: string; checkedAt?: number; lastSeenAt?: number; downUntil?: number; accepting?: boolean; pausedAt?: number; pausedUntil?: number; network?: { state: "fast" | "slow"; detail: string; checkedAt: number }; cores?: number; memoryGb?: number; load?: number; web?: { ok: boolean; port: number; reason?: string }; slots: number; busy: number }
 export interface CodingBoardInfo {
   observedAt: number;
   tasks: CodingTask[];
@@ -196,6 +196,25 @@ export interface CodingProject {
   id: string; title: string; mode: ProjectMode; due?: string; plan?: string; ledger?: string; repo: string; updatedAt: number; error?: string;
   totals: CodingProjectCounts; milestones: CodingProjectMilestone[]; current: CodingProjectItem[]; next?: CodingProjectItem; overdue: number;
   completedAt?: number;
+}
+
+/** Mirrors `ClusterBoard` in src/coding-board/cluster.ts: what a build machine's own page gets (BOARD-06). */
+export type ClusterItem = Pick<CodingProjectItem, "id" | "title" | "state" | "due" | "pr">;
+export interface ClusterBoard {
+  version: 1;
+  observedAt: number;
+  host: { name: string; cores: number; load: number; cpuPercent?: number; memoryUsed?: number; memoryTotal?: number };
+  workers: CodingWorker[];
+  workersError?: string;
+  queue: { name: string; state: "running" | "waiting"; position?: number; startedAt?: number; worker?: string }[];
+  tasks: { key: string; title: string; repo: string; phase: CodingPhase; activityAt?: number; prs: Omit<CodingPr, "title" | "branch">[] }[];
+  projects: (Pick<CodingProject, "id" | "title" | "due" | "totals" | "overdue"> & { current: ClusterItem[]; next?: ClusterItem })[];
+}
+/** `GET /api/cluster` of build-queue-web. Times in `self` and `request` are epoch seconds on the build machine. */
+export interface ClusterInfo {
+  self: { name: string; ack: string; busy: number; accepting: boolean; pausedAt?: number; pausedUntil?: number; hostAt: number } | null;
+  board: ClusterBoard | null;
+  request: { id: string; accepting: boolean; at: number } | null;
 }
 
 export interface MonitorInfo {

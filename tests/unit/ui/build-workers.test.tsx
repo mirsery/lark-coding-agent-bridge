@@ -27,6 +27,11 @@ describe('BOARD-05 console build machine card', () => {
     expect(html).toContain('拒绝接单，到 19:01 · 已排空');
     expect(html).not.toContain('前不派活');
   });
+  it('says where the machine shows its own page, or why that page is behind (BOARD-06)', () => {
+    expect(render({ web: { ok: true, port: 27483 } })).toContain('localhost:27483');
+    expect(render({ web: { ok: false, port: 27483, reason: '编译机上没有 python3' } })).toContain('它的集群页没更新：编译机上没有 python3');
+    expect(render({})).not.toContain('localhost:');
+  });
   it('has no switch on this host or with an older script', () => {
     expect(render({ accepting: undefined })).not.toContain('role="switch"');
   });

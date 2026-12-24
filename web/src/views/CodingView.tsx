@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ExternalLink, MessageSquare } from "lucide-react";
 import { apiGet, apiPost } from "@/lib/api";
-import type { CodingBoardInfo, CodingJob, CodingPhase, CodingProject, CodingProjectItem, CodingTask, CodingWorker, CodingWorktree, MonitorInfo, ProjectItemState, ProjectMode } from "@/lib/types";
+import type { CodingBoardInfo, CodingJob, CodingPhase, CodingPr, CodingProject, CodingProjectItem, CodingTask, CodingWorker, CodingWorktree, MonitorInfo, ProjectItemState, ProjectMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Card, CardContent } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
@@ -37,22 +37,22 @@ const JOB_TONE: Record<CodingJob["state"], string> = {
 const JOB_TEXT: Record<CodingJob["state"], string> = { running: "进行中", waiting: "排队", passed: "通过", failed: "失败", interrupted: "中断" };
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
-function clock(ts: number, now: number): string {
+export function clock(ts: number, now: number): string {
   const d = new Date(ts);
   const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
   return d.toDateString() === new Date(now).toDateString() ? hm : `${d.getMonth() + 1}-${d.getDate()} ${hm}`;
 }
-function ago(ts: number | undefined, now: number): string {
+export function ago(ts: number | undefined, now: number): string {
   if (!ts) return "—";
   const m = Math.max(0, Math.floor((now - ts) / 60_000));
   return m < 1 ? "刚刚" : m < 60 ? `${m} 分钟前` : m < 1440 ? `${Math.floor(m / 60)} 小时前` : `${Math.floor(m / 1440)} 天前`;
 }
-function elapsed(ms: number): string {
+export function elapsed(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
   return s < 3600 ? `${Math.floor(s / 60)} 分 ${s % 60} 秒` : `${Math.floor(s / 3600)} 小时 ${Math.floor((s % 3600) / 60)} 分`;
 }
 
-function PhaseBadge({ phase }: { phase: CodingPhase }) {
+export function PhaseBadge({ phase }: { phase: CodingPhase }) {
   return <span className={cn("whitespace-nowrap rounded-md px-2 py-0.5 text-xs font-medium", PHASE_TONE[phase])}>{phase}</span>;
 }
 
@@ -67,8 +67,7 @@ function JobDots({ jobs, now }: { jobs: CodingJob[]; now: number }) {
   );
 }
 
-function PrCell({ w }: { w: CodingWorktree }) {
-  const pr = w.pr;
+export function PrCell({ pr }: { pr?: Omit<CodingPr, "title" | "branch"> }) {
   if (!pr) return <span className="text-muted-foreground">还没开 PR</span>;
   const state = pr.state === "merged" ? "已合并" : pr.state === "closed" ? "已关闭" : pr.review === "APPROVED" ? "已批准" : pr.review === "CHANGES_REQUESTED" ? "要修改" : "开着";
   const c = pr.state === "open" ? pr.checks : undefined;
@@ -110,7 +109,7 @@ function TaskRow({ task, now, selected, onSelect }: { task: CodingTask; now: num
               {w.dirty ? <span className="text-amber-600"> · {w.dirty} 处改动</span> : null}
             </span>
             <JobDots jobs={w.jobs} now={now} />
-            <PrCell w={w} />
+            <PrCell pr={w.pr} />
             <SessionCell w={w} />
           </div>
         ))}
@@ -189,7 +188,7 @@ function Detail({ task, now }: { task: CodingTask; now: number }) {
   );
 }
 
-const ITEM_STATE: Record<ProjectItemState, { label: string; tone: string }> = {
+export const ITEM_STATE: Record<ProjectItemState, { label: string; tone: string }> = {
   todo: { label: "待做", tone: "bg-muted text-muted-foreground" },
   doing: { label: "进行中", tone: "bg-sky-500/15 text-sky-700 dark:text-sky-300" },
   waiting: { label: "等你确认", tone: "bg-violet-500/20 text-violet-700 dark:text-violet-300" },
@@ -200,10 +199,10 @@ const ITEM_STATE: Record<ProjectItemState, { label: string; tone: string }> = {
 const GEARS: { mode: ProjectMode; label: string }[] = [{ mode: "auto", label: "自动挡" }, { mode: "manual", label: "手动挡" }];
 
 /** `done/denominator (percent%)`; cut items leave the denominator, as in the percent. */
-const progress = (c: { done: number; total: number; cut: number; percent: number }) => `${c.done}/${c.total - c.cut}（${c.percent}%）`;
+export const progress = (c: { done: number; total: number; cut: number; percent: number }) => `${c.done}/${c.total - c.cut}（${c.percent}%）`;
 const prHref = (pr: string) => { const m = /^([\w.-]+\/[\w.-]+)#(\d+)$/.exec(pr); return m ? `https://github.com/${m[1]}/pull/${m[2]}` : undefined; };
 
-function Bar({ percent, className }: { percent: number; className?: string }) {
+export function Bar({ percent, className }: { percent: number; className?: string }) {
   return (
     <div className={cn("h-2 overflow-hidden rounded-full bg-muted", className)} role="progressbar" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
       <div className="h-full rounded-full bg-emerald-500 transition-[width]" style={{ width: `${Math.max(0, Math.min(100, percent))}%` }} />
@@ -362,14 +361,19 @@ function ProjectsSection({ projects, reload }: { projects: CodingProject[]; relo
 }
 
 /** Build machines: online or not, what they are building, the 接单 switch and the last speed test (BOARD-03, BOARD-05). */
-export function WorkersSection({ workers, queue, error, now, reload }: { workers: CodingWorker[]; queue: CodingBoardInfo["queue"]; error?: string; now: number; reload: () => Promise<void> }) {
+export function WorkersSection({ workers, queue, error, now, reload, onSwitch, self }: {
+  workers: CodingWorker[]; queue: Pick<CodingBoardInfo["queue"][number], "name" | "state" | "startedAt" | "worker">[]; error?: string; now: number; reload: () => Promise<void>;
+  onSwitch?: (name: string, accepting: boolean) => Promise<unknown>;
+  /** Set on a build machine's own page (BOARD-06): only its own switch works, and the host is no longer 本机. */
+  self?: { name: string; host: string; unconfirmed: boolean };
+}) {
   const [pending, setPending] = useState<Record<string, boolean>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
   if (!workers.length && !error) return null;
   const change = async (name: string, accepting: boolean) => {
     setPending((x) => ({ ...x, [name]: accepting }));
     setErrors(({ [name]: _, ...rest }) => rest);
-    try { await apiPost(`/api/coding/workers/${encodeURIComponent(name)}/accepting`, { accepting }); }
+    try { await (onSwitch ? onSwitch(name, accepting) : apiPost(`/api/coding/workers/${encodeURIComponent(name)}/accepting`, { accepting })); }
     catch (e) { setErrors((x) => ({ ...x, [name]: `切换接单失败：${String((e as Error).message ?? e)}` })); }
     finally {
       await reload();
@@ -389,25 +393,28 @@ export function WorkersSection({ workers, queue, error, now, reload }: { workers
             <Card key={w.name}><CardContent className="space-y-1 p-3">
               <div className="flex items-center gap-2">
                 <span aria-hidden className={cn("size-2 rounded-full", w.online === null ? "bg-muted-foreground" : w.online ? "bg-emerald-500" : "bg-red-500")} />
-                <span className="min-w-0 truncate text-sm font-medium">{w.type === "local" ? "本机" : w.name}</span>
+                <span className="min-w-0 truncate text-sm font-medium">{w.type === "local" ? (self ? `主机 ${self.host}` : "本机") : w.name}{self?.name === w.name ? "（这台）" : ""}</span>
                 <span className={cn("ml-auto shrink-0 text-xs", w.online === null ? "text-muted-foreground" : w.online ? "text-emerald-600 dark:text-emerald-400" : "text-red-600 dark:text-red-400")}>{w.online === null ? "检测中" : w.online ? "在线" : "离线"}</span>
               </div>
               {w.online === false
                 ? <p className="text-xs text-muted-foreground">{w.reason ?? "连不上"} · {w.lastSeenAt ? `最后在线 ${clock(w.lastSeenAt, now)}` : "还没连上过"}</p>
                 : <p className="text-xs text-muted-foreground">{[w.online ? (w.busy ? `构建中 ${w.busy}/${w.slots}` : `空闲 ${w.slots} 槽位`) : "", spec].filter(Boolean).join(" · ") || "等待首次探测"}</p>}
-              {jobs.map((q) => <p key={q.path} className="truncate text-xs text-sky-600 dark:text-sky-400">▶ {q.name}{q.startedAt ? ` ${elapsed(now - q.startedAt)}` : ""}</p>)}
+              {jobs.map((q) => <p key={q.name} className="truncate text-xs text-sky-600 dark:text-sky-400">▶ {q.name}{q.startedAt ? ` ${elapsed(now - q.startedAt)}` : ""}</p>)}
               {w.network && <p className="text-xs text-muted-foreground">网络 <span className={w.network.state === "fast" ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400"}>{w.network.state === "fast" ? "正常" : "太慢"}</span> · {w.network.detail} · {clock(w.network.checkedAt, now)} 测</p>}
               {accepting !== undefined && (
                 <label className="flex items-center gap-2 pt-1 text-xs">
-                  <Switch aria-label={`${w.name} 接单`} checked={accepting} disabled={w.name in pending} onCheckedChange={(on) => void change(w.name, on)} />
+                  {(!self || self.name === w.name) && <Switch aria-label={`${w.name} 接单`} checked={accepting} disabled={w.name in pending} onCheckedChange={(on) => void change(w.name, on)} />}
                   {w.name in pending
                     ? <span className="text-muted-foreground">切换中…</span>
+                    : self?.name === w.name && self.unconfirmed
+                    ? <span className="text-amber-600 dark:text-amber-400">{accepting ? "接单" : "拒绝接单"}：已记下，等主机确认</span>
                     : accepting
                     ? <span>接单</span>
                     : <span className="text-amber-600 dark:text-amber-400">拒绝接单{w.pausedUntil ? `，到 ${clock(w.pausedUntil, now)}` : ""} · {w.busy ? `还有 ${w.busy} 个在跑，跑完就空了` : "已排空"}</span>}
                 </label>
               )}
               {accepting !== false && w.downUntil && <p className="text-xs text-amber-600 dark:text-amber-400">{clock(w.downUntil, now)} 前不派活</p>}
+              {w.web && <p className={cn("text-xs", w.web.ok ? "text-muted-foreground" : "text-amber-600 dark:text-amber-400")}>{w.web.ok ? `在那台机器上打开 localhost:${w.web.port} 可看集群` : `它的集群页没更新：${w.web.reason ?? "原因不明"}`}</p>}
               {errors[w.name] && <p role="alert" className="text-xs text-destructive">{errors[w.name]}</p>}
             </CardContent></Card>
           );
