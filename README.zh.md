@@ -884,6 +884,14 @@ agent 子进程的 PATH 最前面是 bridge 自带的 `lark-cli` 包装（`bin/l
 - 确实要在 1 小时内把同样内容再发一次：自己带一个不同的 `--idempotency-key`，包装不改已带 key 的命令。
 - 宿主环境设 `LARK_CHANNEL_SEND_DEDUP=0` 可整体关闭（包装原样转交）。
 
+### claude.ai Artifact 按需加载
+
+Claude 任务默认不加载 claude.ai 的 Artifact 工具（发布、读取 claude.ai 页面）和 claude.ai 账号自带的连接器：它们的说明占开场工具说明的一半以上，中途还会整段重发，却很少用到。本机配置的 MCP 服务（如 Jira）不受影响。
+
+- 消息、引用或群聊上下文里有 `claude.ai/artifact/…` 或 `claude.ai/code/artifact/…` 链接时，这一轮自动加载，可以直接读那个页面。要发布新页面，在消息里写上 `claude.ai/artifact` 即可。
+- 任务运行中途补充的链接不会让已启动的进程加载它，等这一轮结束再发一次。
+- 宿主环境里设的值优先：`CLAUDE_CODE_ARTIFACT=1` 每轮都加载 Artifact 工具，`0` 始终不加载；`ENABLE_CLAUDEAI_MCP_SERVERS` 同理控制账号连接器。
+
 ## 工作目录
 
 每个 profile 都可以有一个默认工作目录：`workspaces.default`。新建 profile 时可以传 `--workspace <path>` 作为初始目录；没传时 bridge 会创建一个 profile 托管的默认工作目录。

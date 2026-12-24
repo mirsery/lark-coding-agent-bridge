@@ -771,6 +771,14 @@ Agent processes get the bridge's own `lark-cli` wrapper (`bin/lark-cli-shim/`) f
 - To send the same content again within the hour on purpose, pass your own `--idempotency-key`; commands that carry one are left as they are.
 - Set `LARK_CHANNEL_SEND_DEDUP=0` in the host environment to turn the wrapper into a plain pass-through.
 
+### claude.ai Artifacts on demand
+
+Claude runs start without claude.ai's Artifact tools (publishing and reading claude.ai pages) and without the connectors of the claude.ai account: their definitions are over half of the tool text a run starts with, get sent again mid-run, and are rarely used. MCP servers configured on this machine (Jira, for example) are not affected.
+
+- When the message, a quoted message or the chat context carries a `claude.ai/artifact/…` or `claude.ai/code/artifact/…` link, that run loads them and can read the page. To publish a new page, write `claude.ai/artifact` in the message.
+- A link added while a run is in progress does not load them into the running process; send it again after the run ends.
+- Values set in the host environment win: `CLAUDE_CODE_ARTIFACT=1` loads the Artifact tools in every run and `0` in none; `ENABLE_CLAUDEAI_MCP_SERVERS` does the same for the account connectors.
+
 ## Working directories
 
 Each profile may define a default working directory through `workspaces.default`. New profiles may be created with `--workspace <path>`; if omitted, the bridge creates a profile-managed default working directory.

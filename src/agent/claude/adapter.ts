@@ -167,7 +167,7 @@ export class ClaudeAdapter implements AgentAdapter {
       // IM-04: `lark-cli` resolves to the bridge's shim (idempotent sends).
       env: withLarkCliShim(
         mergeProcessEnv(process.env, {
-          ...claudeArtifactEnv(process.env),
+          ...claudeArtifactEnv(process.env, opts.prompt),
           ...buildLarkChannelEnv(this.larkChannel),
           ...requesterEnv(opts.requester),
           ...(guard?.env ?? {}),
@@ -641,15 +641,27 @@ function writeSystemPromptFile(content: string): { path: string; cleanup: () => 
 }
 
 /**
- * Turns on Claude Code's claude.ai Artifact tools (`Artifact`, `ArtifactData`,
- * `ArtifactComments`). `-p` makes the CLI's entrypoint `sdk-cli`, and on SDK
- * entrypoints Claude Code leaves these tools out unless `CLAUDE_CODE_ARTIFACT`
- * is set — so a run had no way to read a claude.ai/artifact link someone
- * pasted (WebFetch only gets the empty page shell). A value already in the
- * bridge's environment wins, so `CLAUDE_CODE_ARTIFACT=0` still turns them off.
+ * CFG-03: claude.ai's Artifact tools and account connectors, only for a run
+ * whose message carries an artifact link. Their definitions are over half of
+ * the tool text a run starts with, and Claude Code sends them again mid-run
+ * once the claude.ai Artifact server connects, while almost no run uses them.
+ * With a link they are needed: WebFetch only gets the empty page shell.
+ * `-p` leaves the Artifact tools out unless `CLAUDE_CODE_ARTIFACT` is set, so
+ * they are asked for explicitly. MCP servers configured on this machine are
+ * not affected. Values already in the bridge's environment win.
  */
-export function claudeArtifactEnv(base: NodeJS.ProcessEnv): Record<string, string> {
-  return base.CLAUDE_CODE_ARTIFACT === undefined ? { CLAUDE_CODE_ARTIFACT: '1' } : {};
+export function claudeArtifactEnv(base: NodeJS.ProcessEnv, prompt: string): Record<string, string> {
+  const wanted = hasArtifactLink(prompt);
+  return {
+    ...(base.CLAUDE_CODE_ARTIFACT === undefined ? { CLAUDE_CODE_ARTIFACT: wanted ? '1' : '0' } : {}),
+    ...(base.ENABLE_CLAUDEAI_MCP_SERVERS === undefined && !wanted ? { ENABLE_CLAUDEAI_MCP_SERVERS: 'false' } : {}),
+  };
+}
+
+/** The knowledge block goes with every run of a chat, so a link noted there says nothing about this one. */
+function hasArtifactLink(prompt: string): boolean {
+  const message = prompt.replace(/<bridge_knowledge>[\s\S]*?<\/bridge_knowledge>/, '');
+  return /\bclaude\.ai\/(?:code\/)?artifact\b/i.test(message);
 }
 
 /** A gated run whose approval hook could not be set up stays read-only (plan mode). */

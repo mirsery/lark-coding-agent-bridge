@@ -87,28 +87,48 @@ describe('ClaudeAdapter system prompt wiring', () => {
     expect(envOf(1).CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe(process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW);
   });
 
-  describe('claude.ai Artifact tools', () => {
+  // CFG-03
+  describe('claude.ai Artifact tools and connectors', () => {
+    beforeEach(() => {
+      vi.stubEnv('CLAUDE_CODE_ARTIFACT', undefined);
+      vi.stubEnv('ENABLE_CLAUDEAI_MCP_SERVERS', undefined);
+    });
     afterEach(() => {
       vi.unstubAllEnvs();
     });
 
-    const spawnedEnv = (): NodeJS.ProcessEnv => {
+    const spawnedEnv = (prompt = 'hi') => {
       spawnMock.spawnProcess.mockReturnValue(fakeChild());
-      new ClaudeAdapter().run({ runId: 'r1', prompt: 'hi', cwd: '/tmp' });
-      return (spawnMock.spawnProcess.mock.calls[0]?.[2] as { env: NodeJS.ProcessEnv }).env;
+      new ClaudeAdapter().run({ runId: 'r1', prompt, cwd: '/tmp' });
+      const { env } = spawnMock.spawnProcess.mock.lastCall?.[2] as { env: NodeJS.ProcessEnv };
+      return { artifact: env.CLAUDE_CODE_ARTIFACT, connectors: env.ENABLE_CLAUDEAI_MCP_SERVERS };
     };
 
-    // `-p` runs as the `sdk-cli` entrypoint, where Claude Code leaves the
-    // Artifact tools out unless CLAUDE_CODE_ARTIFACT asks for them: without
-    // it a pasted claude.ai/artifact link could not be read at all.
-    it('asks Claude Code for them, which `-p` leaves out by default', () => {
-      vi.stubEnv('CLAUDE_CODE_ARTIFACT', undefined);
-      expect(spawnedEnv().CLAUDE_CODE_ARTIFACT).toBe('1');
+    it('leaves both out of an ordinary run', () => {
+      expect(spawnedEnv()).toEqual({ artifact: '0', connectors: 'false' });
+      expect(spawnedEnv('claude.ai 上的 artifact 是什么')).toEqual({ artifact: '0', connectors: 'false' });
     });
 
-    it("keeps the bridge environment's own setting, so they can still be turned off", () => {
+    // Without the tools a pasted link only gets the empty page shell.
+    it.each([
+      'https://claude.ai/artifact/BoRoDDBciD1jahRCRx86qs 看下这个',
+      '<quoted_messages>[{"content":"https://claude.ai/code/artifact/0f6e8a0c-1234"}]</quoted_messages>\n怎么看',
+    ])('turns the tools on for a run whose message carries an artifact link: %s', (prompt) => {
+      expect(spawnedEnv(prompt)).toEqual({ artifact: '1', connectors: undefined });
+    });
+
+    it('ignores links in the knowledge block, which every run of the chat carries', () => {
+      const knowledge = '<bridge_knowledge>\n{"chatMemory":["见 https://claude.ai/artifact/x"]}\n</bridge_knowledge>';
+      expect(spawnedEnv(`${knowledge}\nhi`)).toEqual({ artifact: '0', connectors: 'false' });
+      expect(spawnedEnv(`${knowledge}\nhttps://claude.ai/artifact/y`)).toEqual({ artifact: '1', connectors: undefined });
+    });
+
+    it("keeps the bridge environment's own settings either way", () => {
+      vi.stubEnv('CLAUDE_CODE_ARTIFACT', '1');
+      vi.stubEnv('ENABLE_CLAUDEAI_MCP_SERVERS', 'true');
+      expect(spawnedEnv()).toEqual({ artifact: '1', connectors: 'true' });
       vi.stubEnv('CLAUDE_CODE_ARTIFACT', '0');
-      expect(spawnedEnv().CLAUDE_CODE_ARTIFACT).toBe('0');
+      expect(spawnedEnv('https://claude.ai/artifact/x').artifact).toBe('0');
     });
   });
 
