@@ -37,6 +37,14 @@ describe('BOARD-06 build machine page', () => {
     // `busy` is counted at the last contact; the board's own number can be older.
     expect(render(info({ request }, { ack: 'r2', accepting: false, busy: 1 }))).toContain('还有 1 个在跑');
   });
+  it('says a build is waiting for its own task instead of giving it a place in line', () => {
+    const i = info();
+    i.board!.queue.push({ name: 'antelope-1', state: 'waiting', sameTask: true }, { name: 'antelope-2', state: 'waiting', position: 1 });
+    const html = render(i);
+    expect(html).toContain('◌ 等同任务');
+    expect(html).toContain('◌ 排队第 1 位');
+    expect(html).not.toContain('第 ? 位');
+  });
   it('says so when the host has gone quiet and stops vouching for the other machines', () => {
     const html = render(info({}, { hostAt: now / 1000 - 600 }));
     expect(html).toContain('10 分 0 秒没更新');

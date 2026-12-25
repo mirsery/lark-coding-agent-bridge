@@ -176,7 +176,7 @@ export interface CodingBoardInfo {
   observedAt: number;
   tasks: CodingTask[];
   merged: { key: string; title: string; worktrees: string[] }[];
-  queue: { name: string; path: string; state: "running" | "waiting"; position?: number; cmd?: string; startedAt?: number; label?: string; worker?: string }[];
+  queue: { name: string; path: string; state: "running" | "waiting"; position?: number; sameTask?: boolean; cmd?: string; startedAt?: number; label?: string; worker?: string }[];
   /** Build machines (BOARD-03); absent from bridge versions before it. */
   workers?: CodingWorker[];
   workersError?: string;
@@ -208,7 +208,7 @@ export interface ClusterBoard {
   host: { name: string; cores: number; load: number; cpuPercent?: number; memoryUsed?: number; memoryTotal?: number };
   workers: CodingWorker[];
   workersError?: string;
-  queue: { name: string; state: "running" | "waiting"; position?: number; startedAt?: number; worker?: string }[];
+  queue: { name: string; state: "running" | "waiting"; position?: number; sameTask?: boolean; startedAt?: number; worker?: string }[];
   tasks: { key: string; title: string; repo: string; phase: CodingPhase; activityAt?: number; prs: Omit<CodingPr, "title" | "branch">[] }[];
   projects: (Pick<CodingProject, "id" | "title" | "due" | "totals" | "overdue"> & { current: ClusterItem[]; next?: ClusterItem })[];
 }

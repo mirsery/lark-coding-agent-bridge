@@ -100,8 +100,8 @@ export function renderCodingBoard(s: { now: number; codingBoard?: CodingBoardSna
       for (const q of board.queue) {
         const tag = q.state === 'running' ? paint('▶ 持锁', 36) : paint('◌ 排队', 93);
         const where = q.worker && q.worker !== 'local' ? `[${q.worker}] ` : '';
-        const tail = q.state === 'running' ? (q.startedAt ? elapsed(now - q.startedAt) : '') : `第 ${q.position ?? '?'} 位`;
-        out.push(`${tag}  ${cell(q.name, 22)}  ${cell(`${where}${q.cmd ?? ''}`, Math.max(0, w - 46))}  ${cell(tail, 10, q.state === 'running' ? 36 : 90)}`);
+        const tail = q.state === 'running' ? (q.startedAt ? elapsed(now - q.startedAt) : '') : q.sameTask ? '等同任务' : `第 ${q.position ?? '?'} 位`;
+        out.push(`${tag}  ${cell(q.name, 22)}  ${cell(`${where}${q.label && q.label !== q.name ? `${q.label}  ` : ''}${q.cmd ?? ''}`, Math.max(0, w - 46))}  ${cell(tail, 10, q.state === 'running' ? 36 : 90)}`);
       }
     }
     // Column widths: name, branch, gates, PR, session; the branch column absorbs the slack.
