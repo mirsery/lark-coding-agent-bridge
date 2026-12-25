@@ -1,4 +1,4 @@
-import { formatChars } from './schedule';
+import { formatChars, type DreamAutoStall } from './schedule';
 import type { DreamRevertResult, DreamStatusView } from './service';
 import type { DreamRun, DreamTarget } from './state';
 
@@ -96,6 +96,8 @@ function autoLines(view: DreamStatusView): string[] {
         : `- 上次检查（${formatTime(check.at)}）：没跑——${check.reason ?? check.block ?? '未知'}`,
     );
   }
+  const { stall } = auto.ledger;
+  if (stall) lines.push(`- 连续 ${stall.windows} 个时段没跑成：${stall.reason}`);
   if (auto.ledger.consecutiveFailures > 0) lines.push(`- 自动整理连续失败：${auto.ledger.consecutiveFailures} 次`);
   return lines;
 }
@@ -119,4 +121,21 @@ function formatTime(at: number): string {
   const d = new Date(at);
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** Tells the owner that 自动整理 has been held back several windows in a row, and by what. */
+export function buildDreamStallCard(stall: DreamAutoStall): object {
+  return {
+    schema: '2.0',
+    config: { summary: { content: `梦境整理连续 ${stall.windows} 晚没跑` } },
+    header: { title: { tag: 'plain_text', content: `梦境整理连续 ${stall.windows} 晚没跑` }, template: 'orange' },
+    body: {
+      elements: [
+        {
+          tag: 'markdown',
+          content: `**原因**：${stall.reason}\n\n没读到的会话还留着，恢复后接着读。\`/dream\` 看状态，\`/dream run\` 立即跑一轮。恢复之前不再重复提醒。`,
+        },
+      ],
+    },
+  };
 }

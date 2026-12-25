@@ -72,10 +72,12 @@ import {
 import {
   cheapDreamGate,
   dreamWindowAt,
+  isHeldBack,
   materialGate,
   type DreamAutoCheck,
   type DreamAutoLedger,
 } from './schedule';
+import { buildDreamStallCard } from './format';
 import { measureNewInput, selectDreamInputs, type DreamScopeInput } from './select';
 import {
   applyReviewDecision,
@@ -306,6 +308,8 @@ const KEEP_CHECKOUT_RUNS = 5;
 const AUTO_CHECK_MS = 30 * 60_000;
 const WATCHDOG_MS = 15_000;
 const UNKNOWN_QUOTA_BUDGET = 0.5;
+/** Windows in a row without a run, although there was a reason to look, before the owner is told. */
+const STALL_NOTICE_WINDOWS = 2;
 const AUTO_ACTOR: DreamActor = { id: 'dream-auto', name: '自动整理' };
 /** Branch for decisions on marks whose batch PR is no longer open; a fresh suffix when an old one is still around. */
 const REVIEW_BRANCH = 'dream/review-decisions';
@@ -563,10 +567,45 @@ export class DreamService {
    * which one held it back. The outcome is kept for status views.
    */
   async checkAuto(): Promise<DreamAutoCheck> {
-    this.checking ??= this.runAutoCheck().finally(() => {
-      this.checking = undefined;
-    });
+    this.checking ??= this.runAutoCheck()
+      .then(async (check) => {
+        await this.trackStall(check).catch((err: unknown) => log.fail('dream', err, { step: 'stall-notice' }));
+        return check;
+      })
+      .finally(() => {
+        this.checking = undefined;
+      });
     return this.checking;
+  }
+
+  /**
+   * Count the windows 自动整理 was held back in, and tell the owner once — after
+   * a window closed, not in the middle of the night — when it is the second in
+   * a row. Without it a gate stuck shut shows only in the log.
+   */
+  private async trackStall(check: DreamAutoCheck): Promise<void> {
+    const settings = getDreamAuto(this.deps.appConfig());
+    const { stall } = this.state.autoLedger();
+    if (!settings || check.block === 'material') {
+      if (stall) this.state.updateAuto({ stall: undefined });
+      return;
+    }
+    if (dreamWindowAt(check.at, settings.auto.window, settings.auto.timezone).inside) {
+      if (check.block && isHeldBack(check.block)) this.noteStall(check.at, settings.auto, check.reason ?? check.block);
+      return;
+    }
+    if (!stall || stall.notified || stall.windows < STALL_NOTICE_WINDOWS || !this.deps.notifyOwner) return;
+    await this.deps.notifyOwner(buildDreamStallCard(stall));
+    this.state.updateAuto({ stall: { ...stall, notified: true } });
+    log.info('dream', 'stall-notice', { windows: stall.windows, reason: stall.reason });
+  }
+
+  private noteStall(at: number, auto: DreamAutoSettings, reason: string): void {
+    const { key } = dreamWindowAt(at, auto.window, auto.timezone);
+    const { stall } = this.state.autoLedger();
+    if (stall?.lastKey === key && stall.reason === reason) return;
+    const windows = (stall?.windows ?? 0) + (stall?.lastKey === key ? 0 : 1);
+    this.state.updateAuto({ stall: { lastKey: key, windows, reason, ...(stall?.notified ? { notified: true } : {}) } });
   }
 
   // ---------------------------------------------------------------------------
@@ -1382,11 +1421,17 @@ export class DreamService {
     if (run.status === 'succeeded') {
       patch.consecutiveFailures = 0;
       patch.lastFailedAt = undefined;
+      patch.stall = undefined;
     } else if (run.trigger === 'auto' && (run.status === 'failed' || (run.status === 'deferred' && run.scopes > 0))) {
       patch.consecutiveFailures = this.state.autoLedger().consecutiveFailures + 1;
       patch.lastFailedAt = run.endedAt ?? this.now();
     }
     if (Object.keys(patch).length > 0) this.state.updateAuto(patch);
+    // The window is used up without a result: failed, or gave way to a user task.
+    const auto = getDreamAuto(this.deps.appConfig())?.auto;
+    if (auto && run.trigger === 'auto' && run.status !== 'succeeded' && !(run.status === 'deferred' && run.scopes === 0)) {
+      this.noteStall(run.startedAt, auto, `上一轮没跑完：${run.note ?? run.status}`);
+    }
   }
 
   private async execute(run: DreamRun, actor: DreamActor, current: CurrentRun, budget: number): Promise<void> {
@@ -2034,19 +2079,39 @@ export class DreamService {
   /** Retry every earlier draft stuck at `committed` / `pushed`. Returns a summary or ''. */
   private async resumePendingTargets(signal: AbortSignal): Promise<string> {
     let opened = 0;
+    let adopted = 0;
     let still = 0;
     for (const run of this.state.runs()) {
       for (const target of run.targets) {
         if (target.phase !== 'committed' && target.phase !== 'pushed') continue;
         if (signal.aborted) return '';
         if (!target.checkoutDir) continue;
+        // Opened by hand meanwhile, and maybe merged or closed since (its
+        // branch gone, so `gh pr create` would fail forever): that PR is this
+        // draft's, there is nothing left to push or open.
+        const known = await findPullRequestForBranch(target.checkoutDir, target.branch, 'all');
+        if (known?.url) {
+          this.saveTarget(run.id, {
+            ...target,
+            phase: 'pr-created',
+            prUrl: known.url,
+            ...(known.number ? { prNumber: known.number } : {}),
+            error: undefined,
+          });
+          adopted++;
+          continue;
+        }
         const result = await this.pushAndOpen(run.id, target);
         if (result.phase === 'pr-created') opened++;
         else still++;
       }
     }
-    if (opened === 0 && still === 0) return '';
-    return `补开了 ${opened} 个之前没开成的 PR${still > 0 ? `，还有 ${still} 个仍在等待` : ''}`;
+    const parts = [
+      ...(opened > 0 || still > 0 ? [`补开了 ${opened} 个之前没开成的 PR`] : []),
+      ...(adopted > 0 ? [`${adopted} 个之前没开成的 PR 已有人手动开过，不再重开`] : []),
+      ...(still > 0 ? [`还有 ${still} 个仍在等待`] : []),
+    ];
+    return parts.join('，');
   }
 
   private async revertTarget(

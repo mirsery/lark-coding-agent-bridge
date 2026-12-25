@@ -60,6 +60,27 @@ export interface DreamAutoLedger {
   /** End of the last run that read input and finished (PR opened or nothing worth submitting). */
   lastCompletedAt?: number;
   lastCheck?: DreamAutoCheck;
+  /** Windows in a row that ended without a finished run; gone once one succeeds or there is nothing to read. */
+  stall?: DreamAutoStall;
+}
+
+export interface DreamAutoStall {
+  /** {@link dreamWindowAt} key of the last window counted. */
+  lastKey: string;
+  windows: number;
+  /** What held the last one back, in words. */
+  reason: string;
+  /** The owner was told; once per stall. */
+  notified?: boolean;
+}
+
+/**
+ * Blocks that keep a run from happening although the window is open and the
+ * interval is over — as opposed to 'material' (nothing to do) or 'interval'
+ * and 'window-used' (just ran). Meaningful inside the window only.
+ */
+export function isHeldBack(block: DreamAutoBlock): boolean {
+  return ['paused', 'backoff', 'busy', 'recent-activity', 'no-remote', 'restricted', 'backlog', 'locked', 'quota'].includes(block);
 }
 
 const DAY_MS = 86_400_000;
