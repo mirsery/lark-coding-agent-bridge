@@ -1991,7 +1991,7 @@ async function handleDream(args: string, ctx: CommandContext): Promise<void> {
           '`/dream prs` — 整理开出的 PR 及审核状态',
           '`/dream diff [批次]` — 查看某个批次的差异（默认最近一次）',
           '`/dream revert <批次>` — 撤销一个已合并的批次（开一个撤销用的 Draft PR）',
-          '`/dream review` — 发确认卡片：过时 / 冲突 / 合并标记逐条点按钮处理，每次点击提交到 PR 分支；处理完可以在卡片底部「合并」这个 PR（仅主人）',
+          '`/dream review` — 发确认卡片：过时 / 冲突 / 合并标记逐条点按钮处理，每次点击提交到 PR 分支；处理完可以在卡片底部「合并」这个 PR；没有标记时，给每个还开着的整理 PR 发一张合并卡片（仅主人）',
           '`/dream review import` — 把知识库里卡片出现之前写下的标记导入卡片（仅主人）',
           '合并后 bridge 自动刷新：拉取知识库、同步改动的技能库、刷新终端插件、跑改动技能的回归题、标记梦境名单台账；进度显示在同一张卡片上，有步骤失败时可以点「重试刷新」。',
           '',
@@ -2016,8 +2016,11 @@ async function handleDreamReview(args: string[], ctx: CommandContext, dream: Dre
   if (!first) {
     const send = async (card: object) => ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
     const pending = await dream.sendReviewCard(send);
-    if (pending === 0 && !(await dream.resendHeldCard(send))) {
-      await reply(ctx, '没有待确认的标记。卡片出现之前写下的标记，可以先用 `/dream review import` 导入。');
+    if (pending > 0) return;
+    const { sent, error } = await dream.sendMergeCards(send);
+    if (error) await reply(ctx, `❌ 有 PR 读不到状态，可能没发全：${error}。稍后再发 \`/dream review\`。`);
+    else if (sent === 0) {
+      await reply(ctx, '没有待确认的标记，也没有等待合并的整理 PR。卡片出现之前写下的标记，可以先用 `/dream review import` 导入。');
     }
     return;
   }

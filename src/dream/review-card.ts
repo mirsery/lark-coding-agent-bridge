@@ -20,6 +20,7 @@ import type {
  * At the bottom, for the PR the card's decisions go into: 「合并」 (disabled
  * while a row is still pending) and 「先不合」, which arrive as
  * `/dream merge <PR number>` / `/dream hold <PR number>` from the card only.
+ * A batch without marks gets a card with only this part.
  *
  * Once merged, 「合并后刷新」 lists the bridge's refresh steps with where each
  * stands; when one did not finish, 「重试刷新」 (`/dream refresh <PR number>`,
@@ -75,11 +76,16 @@ export interface ReviewCardInput {
 export function buildReviewCard(input: ReviewCardInput): object {
   const pending = input.items.filter((item) => item.status === 'pending').length;
   const merged = input.merge?.state === 'merged';
+  const empty = input.items.length === 0;
   const title = merged
     ? '梦境整理：已合并'
-    : input.items.length === 0 || pending === 0
-      ? '梦境整理：已全部处理'
-      : `梦境整理：${pending} 条待确认`;
+    : empty
+      ? input.merge && !input.merge.state
+        ? '梦境整理：等待合并'
+        : '梦境整理：没有待确认的标记'
+      : pending === 0
+        ? '梦境整理：已全部处理'
+        : `梦境整理：${pending} 条待确认`;
   const elements: object[] = [];
   if (input.summary) elements.push(markdown(escapeMd(input.summary)));
   if (input.prUrl) {
@@ -90,7 +96,7 @@ export function buildReviewCard(input: ReviewCardInput): object {
       behaviors: [{ type: 'open_url', default_url: input.prUrl }],
     });
   }
-  if (input.items.length === 0) elements.push(markdown('没有待确认的标记。'));
+  if (empty && !input.summary) elements.push(markdown('没有待确认的标记。'));
   const shown = input.items.slice(0, REVIEW_CARD_MAX_ROWS);
   shown.forEach((item, index) => {
     if (index > 0 || elements.length > 0) elements.push({ tag: 'hr' });
@@ -100,9 +106,11 @@ export function buildReviewCard(input: ReviewCardInput): object {
   if (more > 0) {
     elements.push(markdown(`还有 ${more} 条没列出来；处理完上面这些，再发 \`/dream review\` 看剩下的。`, 'notation'));
   }
-  elements.push(
-    markdown('每个按钮都会往对应的 PR 分支提交一次改动，合并 PR 后才生效。「保留」只是去掉这条标记。', 'notation'),
-  );
+  if (!empty) {
+    elements.push(
+      markdown('每个按钮都会往对应的 PR 分支提交一次改动，合并 PR 后才生效。「保留」只是去掉这条标记。', 'notation'),
+    );
+  }
   if (input.merge) elements.push({ tag: 'hr' }, ...mergeSection(input.merge, pending));
   return {
     schema: '2.0',

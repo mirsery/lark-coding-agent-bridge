@@ -309,6 +309,8 @@ const AUTO_CHECK_MS = 30 * 60_000;
 const WATCHDOG_MS = 15_000;
 const UNKNOWN_QUOTA_BUDGET = 0.5;
 /** Windows in a row without a run, although there was a reason to look, before the owner is told. */
+/** How many recent batches `/dream review` checks for a PR still waiting to be merged. */
+const MERGE_CARD_LOOKBACK = 10;
 const STALL_NOTICE_WINDOWS = 2;
 const AUTO_ACTOR: DreamActor = { id: 'dream-auto', name: '自动整理' };
 /** Branch for decisions on marks whose batch PR is no longer open; a fresh suffix when an old one is still around. */
@@ -637,7 +639,8 @@ export class DreamService {
     const batches = [...new Set(shown.map((item) => item.batchId))];
     const prUrl = meta.prUrl ?? (batches.length === 1 ? this.knowledgePrUrl(batches[0]!) : undefined);
     const batchId = meta.batchId ?? (prUrl ? batches[0] : undefined);
-    const merge = batchId && prUrl ? await this.openBatchPr(batchId, prUrl) : undefined;
+    const open = batchId && prUrl ? await this.openBatchPr(batchId, prUrl) : undefined;
+    const merge = open && 'pr' in open ? open : undefined;
     const card = buildReviewCard({
       ...(batchId ? { batchId } : {}),
       ...(prUrl ? { prUrl } : {}),
@@ -660,14 +663,44 @@ export class DreamService {
   }
 
   /**
-   * Nothing pending, but a card was put on hold (先不合): send it again, with
-   * its PR's current head, so it can be merged. False when there is none.
+   * Nothing pending: a card for every PR still waiting to be merged — first
+   * the one most recently put on hold (先不合), then the other open batch PRs
+   * (KNOW-14), oldest first, the order they merge in with the fewest conflicts. `error`: a PR's state could not be read, so one may be missing.
    */
-  async resendHeldCard(send: (card: object) => Promise<{ messageId?: string } | void>): Promise<boolean> {
-    const held = this.state
+  async sendMergeCards(send: (card: object) => Promise<{ messageId?: string } | void>): Promise<{ sent: number; error?: string }> {
+    const cards = this.state.reviewCards();
+    const heldUrl = this.heldCard()?.pr?.url;
+    const resent = await this.resendHeldCard(send);
+    const done = new Set(cards.filter((card) => card.merge === 'merged').map((card) => card.pr?.url));
+    if (resent) done.add(heldUrl);
+    const waiting = this.runs()
+      .map((run) => ({ id: run.id, prUrl: this.knowledgePrUrl(run.id) }))
+      .filter((item): item is { id: string; prUrl: string } => Boolean(item.prUrl) && !done.has(item.prUrl))
+      .slice(0, MERGE_CARD_LOOKBACK);
+    const states = await Promise.all(waiting.map(async (item) => ({ ...item, open: await this.openBatchPr(item.id, item.prUrl) })));
+    let sent = resent ? 1 : 0;
+    let error: string | undefined;
+    for (const { id, open } of states.reverse()) {
+      if (!open) continue;
+      if ('error' in open) error ??= open.error;
+      else if (await this.sendBatchCard(id, open, send)) sent++;
+    }
+    return { sent, ...(error ? { error } : {}) };
+  }
+
+  private heldCard(): DreamReviewCard | undefined {
+    return this.state
       .reviewCards()
       .reverse()
       .find((card) => card.merge === 'held' && card.pr);
+  }
+
+  /**
+   * Send the card put on hold (先不合) again, with its PR's current head, so
+   * it can be merged. False when there is none.
+   */
+  async resendHeldCard(send: (card: object) => Promise<{ messageId?: string } | void>): Promise<boolean> {
+    const held = this.heldCard();
     if (!held?.pr) return false;
     const view = await viewPullRequestForMerge(this.deps.workDir, held.pr.repo, held.pr.number);
     if ('error' in view || view.state !== 'OPEN' || !view.headRefOid) return false;
@@ -691,9 +724,11 @@ export class DreamService {
     // The link follows the PR the merge step is about; the batch label only fits the batch's own PR.
     const prUrl = sent?.pr?.url ?? sent?.prUrl;
     const batchLabel = sent?.batchId && prUrl === sent.prUrl ? sent.batchId : undefined;
+    const run = batchLabel && sent?.hashes.length === 0 ? this.state.run(batchLabel) : undefined;
     return buildReviewCard({
       ...(batchLabel ? { batchId: batchLabel } : {}),
       ...(prUrl ? { prUrl } : {}),
+      ...(run ? { summary: `批次 ${run.id} 整理了记忆 / 笔记 ${run.memoryItems} 条，没有需要逐条确认的。` } : {}),
       items,
       ...(sent?.pr
         ? {
@@ -1130,23 +1165,37 @@ export class DreamService {
     });
   }
 
-  /** The batch's knowledge PR, while it is open, with its branch head now. */
-  private async openBatchPr(batchId: string, prUrl: string): Promise<{ pr: DreamCardPr; head?: string } | undefined> {
+  /** The batch's knowledge PR, while it is open, with its branch head now; `error` when its state cannot be read. */
+  private async openBatchPr(
+    batchId: string,
+    prUrl: string,
+  ): Promise<{ pr: DreamCardPr; head?: string } | { error: string } | undefined> {
     const target = this.state.run(batchId)?.targets.find((item) => item.repo === 'knowledge');
     const ref = prRefFromUrl(prUrl);
     if (!target || target.prUrl !== prUrl || !ref) return undefined;
     await mkdir(this.deps.workDir, { recursive: true }).catch(() => undefined);
     const info = await pullRequestMergeInfo(this.deps.workDir, prUrl);
-    if ('error' in info || info.state !== 'OPEN') return undefined;
+    if ('error' in info) return { error: info.error };
+    if (info.state !== 'OPEN') return undefined;
     const url = await knowledgeRemoteUrl(this.deps.knowledge).catch(() => undefined);
     const head = url ? await remoteBranchHead(this.deps.workDir, url, target.branch) : undefined;
     return { pr: { url: prUrl, number: ref.number, repo: ref.repo, branch: target.branch }, ...(head ? { head } : {}) };
   }
 
+  /** The card of a batch PR without marks: nothing to settle, only 「合并」 / 「先不合」. */
+  private async sendBatchCard(
+    batchId: string,
+    open: { pr: DreamCardPr; head?: string },
+    send: (card: object) => Promise<{ messageId?: string } | void>,
+  ): Promise<boolean> {
+    const card: DreamReviewCard = { messageId: '', hashes: [], batchId, prUrl: open.pr.url, sentAt: this.now(), pr: open.pr };
+    return Boolean(await this.resendCard(card, open.head, send));
+  }
+
   /** Send `old`'s rows again as a new card for the same PR, vouching for `head`. Returns the new message id. */
   private async resendCard(
     old: DreamReviewCard,
-    head: string,
+    head: string | undefined,
     send: (card: object) => Promise<{ messageId?: string } | void>,
   ): Promise<string | undefined> {
     const fresh: DreamReviewCard = {
@@ -1156,7 +1205,7 @@ export class DreamService {
       ...(old.prUrl ? { prUrl: old.prUrl } : {}),
       sentAt: this.now(),
       ...(old.pr ? { pr: { ...old.pr } } : {}),
-      headAtSend: head,
+      ...(head ? { headAtSend: head } : {}),
     };
     const sent = await send(this.drawCard(fresh, this.cardItems(old)));
     if (!sent?.messageId) return undefined;
@@ -1164,14 +1213,31 @@ export class DreamService {
     return sent.messageId;
   }
 
-  /** After a run opened its knowledge PR with marks in it, put the card in front of the owner. */
+  /**
+   * After a batch's knowledge PR was opened, put its card in front of the
+   * owner: with the marks to settle, or (brain layout, KNOW-14) only the merge
+   * step when there are none — 合并后刷新 runs from the card, so a batch
+   * without one would have to be merged elsewhere and skip it.
+   */
   private async notifyReviews(id: string): Promise<void> {
     const notify = this.deps.notifyOwner;
     if (!notify) return;
     const target = this.state.run(id)?.targets.find((item) => item.repo === 'knowledge' && item.phase === 'pr-created');
     if (!target?.prUrl) return;
     const fresh = this.pendingReviews().filter((item) => item.batchId === id).length;
-    if (fresh === 0) return;
+    if (fresh === 0) {
+      if (resolveDreamSettings(this.deps.appConfig().preferences?.dreamTuning).layout !== 'brain') return;
+      const open = await this.openBatchPr(id, target.prUrl);
+      const ref = prRefFromUrl(target.prUrl);
+      if (!open || !ref) return;
+      // Opened a moment ago but unreadable now: what the bridge pushed is what the card vouches for.
+      const pr =
+        'pr' in open
+          ? open
+          : { pr: { url: target.prUrl, number: ref.number, repo: ref.repo, branch: target.branch }, head: target.commit };
+      if (await this.sendBatchCard(id, pr, notify)) log.info('dream', 'review-card-sent', { batch: id, pending: 0 });
+      return;
+    }
     const total = await this.sendReviewCard(notify, {
       batchId: id,
       prUrl: target.prUrl,
@@ -2102,8 +2168,14 @@ export class DreamService {
           continue;
         }
         const result = await this.pushAndOpen(run.id, target);
-        if (result.phase === 'pr-created') opened++;
-        else still++;
+        if (result.phase !== 'pr-created') {
+          still++;
+          continue;
+        }
+        opened++;
+        if (target.repo === 'knowledge') {
+          await this.notifyReviews(run.id).catch((err: unknown) => log.fail('dream', err, { step: 'review-card', batch: run.id }));
+        }
       }
     }
     const parts = [
