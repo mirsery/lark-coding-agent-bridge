@@ -232,6 +232,7 @@ macOS 上安装 `osx-cpu-temp`（`brew install osx-cpu-temp`）后，面板还�
 - **worktree**：扫描配置目录下各仓库的 linked worktree（分支、未提交改动数、最近提交时间）。目录在飞书 `/config` 或 Web 配置页的「编码看板扫描目录」里设置，可填仓库本身（如 `~/workspace/antelope`）或放仓库的目录，多个用逗号分隔；留空时扫描该 profile 的工作目录。看板汇总所有 profile 的扫描目录；临时调试可用环境变量 `LARK_CODING_ROOTS`（`:` 分隔）覆盖。
 - **构建与门禁**：读取 `build-queue` 的锁、排队记录和任务目录（`~/.cache/build-queue.lock.jobs/`，可用 `BUILD_QUEUE_LOCK` 改位置），展示正在构建、排队位置、最近 7 天每次门禁的退出码；进程已退出却没有退出码的标为中断，不当作成功。
 - **编译机**：列出 `build-queue` 机器池里的每台机器（`~/.config/build-queue/workers.toml`，没有这个文件就只有本机）：在线 / 离线、离线原因和最后在线时间、槽位占用、负载，正在跑的构建标出在哪台机器上。打开看板时后台约每分钟探测一次。远程机显示最近一次派活前测的网速；Web 页上每台远程机有「接单」开关（默认接单），关掉后正在跑的跑完、不再派新的，显示「已排空」就可以关机带走，命令行对应 `build-queue --pause <机器> [--until 08:30]` / `--resume <机器>`。脚本默认取 `~/.brain/bin/build-queue`，可用 `BUILD_QUEUE_BIN` 改位置。
+- **管理编译机**（Web 页）：「编译机」标题旁可以新增，每台远程机可以检查环境、编辑、停用、删除。新加的机器默认不接单，检查通过后再打开。有构建在跑时不能删除或改地址。改动写进 `~/.config/build-queue/workers.toml`，注释保留，旧文件备份在同目录 `backups/`。自定义的 ssh 参数和 shell 只能改文件。需要支持 `--pool` 的 `build-queue`。
 - **编译机上的集群页**：控制台在运行时，每台远程机可以在自己的浏览器打开 `http://localhost:27483`，看主机、各编译机、构建队列、编码任务和项目进度，并开关自己这台的接单。只监听 127.0.0.1，不含 profile、会话、额度、命令和日志，也不能改别的。网页由主机经 ssh 推过去，编译机只要有 `python3`；拨开关后显示「等主机确认」，主机约 1 分钟内执行。端口冲突时在机器池里写 `web_port`，不想开就写 `web = false`。需要支持 `--share` 的 `build-queue`。
 - **PR**：对有 GitHub 远端的仓库调用 `gh pr list --author @me`，展示 review 状态和 CI 通过/失败/进行中数量。
 - **会话**：构建记录里的 agent 会话 ID 对应到 bridge 的会话，展示群名或私聊、最近一次提问和任务台账「下一步」，可直接跳回飞书会话。

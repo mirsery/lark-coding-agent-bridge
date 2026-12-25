@@ -7,7 +7,7 @@ import { createRefresher } from './cache';
 import { readBuildJobs, tailLog, type BuildJob } from './jobs';
 import { codingRoots, jiraKey, readConfiguredRoots, listRepoPrs, listRepos, readRepo, readSessionScopes, readWorktreeState, type RepoInfo, type RepoPr, type WorktreeState } from './sources';
 import { readTasks, type CodingTask } from './store';
-import { currentWorker, localWorker, readBuildWorkers, withLiveSwitch, type BuildWorker, type WorkerPool } from './workers';
+import { currentWorker, localWorker, readBuildWorkers, withLiveSwitch, workerPoolVersion, type BuildWorker, type WorkerPool } from './workers';
 import { readBoardProjects, type BoardProject } from './projects';
 
 export type { BoardProject, BoardProjectItem, BoardProjectMilestone, ProjectCounts } from './projects';
@@ -137,6 +137,7 @@ export function createCodingBoardReader(opts: CodingBoardReaderOptions = {}) {
   const readQueue = opts.readQueue ?? ((now: number, slots?: QueueSlot[]) => readBuildQueue(now, queueLock(), slots));
   // Probing waits on SSH, so it runs in the background; who holds a slot is read live below.
   const pool = createRefresher(() => (opts.readWorkers ?? readBuildWorkers)(), 60_000, 1);
+  let poolVersion = workerPoolVersion();
 
   const read = async (rootDir: string, now = Date.now(), bots: MonitorBot[] = [], tenants: Record<string, string | undefined> = {}): Promise<CodingBoardSnapshot> => {
     let registry: CodingTask[] = [];
@@ -144,6 +145,8 @@ export function createCodingBoardReader(opts: CodingBoardReaderOptions = {}) {
     try { registry = await readTasks(join(rootDir, 'coding-board', 'tasks.json')); }
     catch { error = '任务登记文件无法读取，已忽略手工登记'; }
 
+    // Added, edited or removed in the console (BOARD-07): probe again now, not at the next minute.
+    if (poolVersion !== workerPoolVersion()) { poolVersion = workerPoolVersion(); pool.expire('pool'); }
     const known = pool.get('pool', now);
     const machines = await Promise.all((known?.workers ?? [localWorker()]).map(m => withLiveSwitch(m, now)));
     const [jobs, queueSnap, scopes] = await Promise.all([readJobs(now), readQueue(now, machines.flatMap(m => m.slots)), readSessionScopes(rootDir)]);

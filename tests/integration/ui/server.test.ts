@@ -543,6 +543,41 @@ describe('ui server (supervisor-backed)', () => {
     }
   });
 
+  it('BOARD-07 lists, adds, edits, checks and removes build machines with auth and validation', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ui-pool-'));
+    const bin = join(dir, 'build-queue'), log = join(dir, 'log');
+    await writeFile(bin, `#!/bin/bash
+[ "$1" = --status ] && { echo '{"version":1,"manage":true,"workers":[]}'; exit; }
+[ "$1" = --check ] && { echo "[$2] 可连接"; exit; }
+[ "$2" = list ] && { echo '{"version":1,"workers":[{"name":"mac","host":"me@box"}]}'; exit; }
+[ "$3" = busy ] && { echo "[build-queue] busy 上还有 1 个构建在跑" >&2; exit 1; }
+echo "$* $(cat)" >> ${log}
+`);
+    const before = process.env.BUILD_QUEUE_BIN;
+    process.env.BUILD_QUEUE_BIN = bin;
+    try {
+      expect((await fetch(`${base}/api/coding/workers`)).status).toBe(401);
+      for (const path of ['', '/mac', '/mac/remove', '/mac/check']) expect((await fetch(`${base}/api/coding/workers${path}`, { method: 'POST', body: '{}' })).status).toBe(401);
+      expect(await json(await fetch(`${base}/api/coding/workers`, { headers: { 'x-ui-token': handle.token } }))).toEqual({ supported: true, workers: [{ name: 'mac', host: 'me@box' }] });
+      expect((await post('/api/coding/workers', handle.token, { host: 'b' })).status).toBe(400);
+      expect((await post('/api/coding/workers', handle.token, { name: 'x', host: 'b', ssh: ['sh'] })).status).toBe(400);
+      expect((await post('/api/coding/workers/mac', handle.token, {})).status).toBe(400);
+      expect((await post('/api/coding/workers/--x/remove', handle.token, {})).status).toBe(404);
+      expect((await post('/api/coding/workers/..%2Fx', handle.token, { slots: 2 })).status).toBe(404);
+      expect(await json(await post('/api/coding/workers', handle.token, { name: 'x', host: 'b' }))).toEqual({ name: 'x' });
+      expect((await post('/api/coding/workers/x', handle.token, { envFile: null })).status).toBe(200);
+      expect(await json(await post('/api/coding/workers/x/check', handle.token, {}))).toEqual({ ok: true, output: '[x] 可连接' });
+      expect((await post('/api/coding/workers/x/remove', handle.token, {})).status).toBe(200);
+      const refused = await post('/api/coding/workers/busy/remove', handle.token, {});
+      expect(refused.status).toBe(409);
+      expect(await json(refused)).toEqual({ error: 'busy 上还有 1 个构建在跑' });
+      expect(await readFile(log, 'utf8')).toBe('--pool add {"name":"x","host":"b"}\n--pool set x {"env_file":null}\n--pool remove x \n');
+    } finally {
+      if (before === undefined) delete process.env.BUILD_QUEUE_BIN; else process.env.BUILD_QUEUE_BIN = before;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('archives and restores a plan project from the console', async () => {
     const { projectsDir, readProject, registerProject } = await import('../../../src/coding-board/projects');
     const dir = projectsDir(resolveAppPaths({ rootDir }).rootDir);

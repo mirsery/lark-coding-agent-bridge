@@ -29,7 +29,7 @@ import { dreamView, mutateDream } from './dream';
 import { knowledgeView, mutateKnowledge, mutateSkills, skillsView } from './knowledge';
 import { listRuns, stopRun } from './runs';
 import { monitorView, type MonitorReader } from './monitor';
-import { setProjectArchivedView, setProjectModeView, setWorkerAcceptingView } from './coding';
+import { addPoolWorkerView, checkPoolWorkerView, poolWorkersView, removePoolWorkerView, setProjectArchivedView, setProjectModeView, setWorkerAcceptingView, updatePoolWorkerView } from './coding';
 import { createMonitorReader } from '../terminal/snapshot';
 import { onboardCreate, onboardState, onboardValidate } from './onboard';
 import { finishQrRegistration, qrStatus, startQrRegistration } from './qr-register';
@@ -190,6 +190,18 @@ async function route(
     let name: string;
     try { name = decodeURIComponent(workerAccepting[1]!); } catch { throw new HttpError(404, 'build machine not found'); }
     sendJson(res, 200, await setWorkerAcceptingView(name, await readJsonBody(req)));
+    return;
+  }
+  // --- build machines in the pool config: list, add, edit, remove, check (BOARD-07) ---
+  if (path === '/api/coding/workers' && (g || p)) {
+    sendJson(res, 200, g ? await poolWorkersView() : await addPoolWorkerView(await readJsonBody(req)));
+    return;
+  }
+  const poolWorker = /^\/api\/coding\/workers\/([^/]+)(\/remove|\/check)?$/.exec(path);
+  if (poolWorker && p) {
+    let name: string;
+    try { name = decodeURIComponent(poolWorker[1]!); } catch { throw new HttpError(404, 'build machine not found'); }
+    sendJson(res, 200, poolWorker[2] === '/remove' ? await removePoolWorkerView(name) : poolWorker[2] === '/check' ? await checkPoolWorkerView(name) : await updatePoolWorkerView(name, await readJsonBody(req)));
     return;
   }
 

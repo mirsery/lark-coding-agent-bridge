@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createCodingBoardReader } from '../../../src/coding-board/snapshot';
-import { currentWorker, parseWorkers, readBuildWorkers, setWorkerAccepting, withLiveSwitch, WORKER_STALE_MS, type BuildWorker } from '../../../src/coding-board/workers';
+import { currentWorker, parseWorkers, readBuildWorkers, setWorkerAccepting, withLiveSwitch, WORKER_STALE_MS, type BuildWorker, addPoolWorker, checkPoolWorker, listPoolWorkers, poolConfig, removePoolWorker, updatePoolWorker, workerPoolVersion } from '../../../src/coding-board/workers';
 
 const now = 1_800_000_000_000;
 const status = {
@@ -119,5 +119,61 @@ describe('build machine switch and network (BOARD-05)', () => {
     expect(await readFile(log, 'utf8')).toBe('--pause mac\n--resume mac\n');
     await expect(setWorkerAccepting('nope', false, bin)).rejects.toThrow(/^机器池里没有 nope$/);
     await expect(setWorkerAccepting('mac', false, join(dir, 'missing'))).rejects.toThrow('找不到 build-queue');
+  });
+});
+
+describe('managing build machines (BOARD-07)', () => {
+  const CAPABLE = `if [ "$1" = --status ]; then echo '{"version":1,"manage":true,"workers":[]}'; exit; fi`;
+
+  it('lists the config with console field names, disabled machines and hand-written settings included', async () => {
+    const list = { version: 1, workers: [{ name: 'mac', host: 'me@box', env_file: '~/env', web_port: 3000, enabled: false, custom: ['ssh'] }, { name: 'linux', host: 'box', custom: [] }] };
+    const bin = await script(`${CAPABLE}; [ "$*" = "--pool list" ] && echo '${JSON.stringify(list)}'`);
+    expect(await listPoolWorkers(bin)).toEqual([{ name: 'mac', host: 'me@box', envFile: '~/env', webPort: 3000, enabled: false, custom: ['ssh'] }, { name: 'linux', host: 'box' }]);
+  });
+
+  it('never sends --pool to a script that would queue it as a build', async () => {
+    const log = join(dir, 'old-log');
+    const bin = await script(`echo "$*" >> ${log}; echo '{"version":1,"share":true,"workers":[]}'`);
+    expect(await listPoolWorkers(bin)).toBeUndefined();
+    await expect(removePoolWorker('mac', bin)).rejects.toThrow('版本太旧');
+    await expect(checkPoolWorker('mac', bin)).rejects.toThrow('版本太旧');
+    expect(await readFile(log, 'utf8')).toBe('--status --json\n'.repeat(3));
+    expect(await listPoolWorkers(join(dir, 'missing'))).toBeUndefined();
+  });
+
+  it('passes fields on stdin, reports the refusal, and marks the pool changed only on success', async () => {
+    const log = join(dir, 'pool-log');
+    const bin = await script(`${CAPABLE}; [ "$3" = busy ] && { echo "[build-queue] busy 上还有 1 个构建在跑" >&2; exit 1; }; echo "$* $(cat)" >> ${log}`);
+    const before = workerPoolVersion();
+    await addPoolWorker({ name: 'x', host: 'b' }, bin);
+    await updatePoolWorker('x', { env_file: null }, bin);
+    await removePoolWorker('x', bin);
+    expect(await readFile(log, 'utf8')).toBe('--pool add {"name":"x","host":"b"}\n--pool set x {"env_file":null}\n--pool remove x \n');
+    expect(workerPoolVersion()).toBe(before + 3);
+    await expect(removePoolWorker('busy', bin)).rejects.toThrow(/^busy 上还有 1 个构建在跑$/);
+    expect(workerPoolVersion()).toBe(before + 3);
+  });
+
+  it('shows the check output whether or not the machine answered', async () => {
+    const bin = await script(`${CAPABLE}; [ "$2" = off ] && { echo "[off] 连不上"; exit 1; }; [ "$2" = nope ] && { echo "[build-queue] 机器池里没有远程机 nope" >&2; exit 2; }; echo "[$2] 可连接"`);
+    expect(await checkPoolWorker('mac', bin)).toEqual({ ok: true, output: '[mac] 可连接' });
+    expect(await checkPoolWorker('off', bin)).toEqual({ ok: false, output: '[off] 连不上' });
+    await expect(checkPoolWorker('nope', bin)).rejects.toThrow('没有远程机 nope');
+  });
+
+  it('only translates fields the console may set', () => {
+    expect(poolConfig({ envFile: 'a', webPort: 1 })).toEqual({ env_file: 'a', web_port: 1 });
+    for (const field of ['ssh', 'shell', 'env_file', 'toString', '__proto__x']) expect(poolConfig({ [field]: 'x' })).toBeUndefined();
+  });
+
+  it('probes again right after a change instead of at the next minute', async () => {
+    let probes = 0;
+    const read = createCodingBoardReader({ listRepos: async () => [], readJobs: async () => [], readQueue: async () => ({ observedAt: now, state: 'available', entries: [] }),
+      readWorkers: async () => { probes++; return { workers: [] }; } });
+    await read(dir); await read.settle(dir); await read(dir); await read.settle(dir);
+    expect(probes).toBe(1);
+    await addPoolWorker({ name: 'x', host: 'b' }, await script(`${CAPABLE}; cat >/dev/null`));
+    await read(dir); await read.settle(dir);
+    expect(probes).toBe(2);
   });
 });
