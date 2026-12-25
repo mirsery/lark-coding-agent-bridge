@@ -170,6 +170,8 @@ export interface CodingPr { number: number; title: string; branch: string; state
 export interface CodingWorktree { path: string; name: string; repo: string; branch?: string; dirty?: number; lastCommitAt?: number; phase: CodingPhase; jobs: CodingJob[]; pr?: CodingPr; sessions: CodingSession[]; activityAt?: number }
 export interface CodingTask { key: string; jira?: string; title: string; repo: string; phase: CodingPhase; activityAt?: number; worktrees: CodingWorktree[]; ledger?: string; nextStep?: string }
 export interface CodingWorker { name: string; type: "local" | "ssh"; online: boolean | null; reason?: string; checkedAt?: number; lastSeenAt?: number; downUntil?: number; accepting?: boolean; pausedAt?: number; pausedUntil?: number; network?: { state: "fast" | "slow"; detail: string; checkedAt: number }; cores?: number; memoryGb?: number; load?: number; web?: { ok: boolean; port: number; reason?: string }; slots: number; busy: number }
+/** Mirrors `PoolWorker` in src/coding-board/workers.ts: one `[[worker]]` of the pool config (BOARD-07). */
+export interface PoolWorker { name: string; host: string; slots?: number; dir?: string; paths?: string[]; envFile?: string; enabled?: boolean; web?: boolean; webPort?: number; custom?: string[] }
 export interface CodingBoardInfo {
   observedAt: number;
   tasks: CodingTask[];

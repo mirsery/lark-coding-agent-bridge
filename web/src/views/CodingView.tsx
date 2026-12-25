@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ExternalLink, MessageSquare } from "lucide-react";
+import { Activity, ExternalLink, MessageSquare, Pencil, Plus, Trash2 } from "lucide-react";
 import { apiGet, apiPost } from "@/lib/api";
-import type { CodingBoardInfo, CodingJob, CodingPhase, CodingPr, CodingProject, CodingProjectItem, CodingTask, CodingWorker, CodingWorktree, MonitorInfo, ProjectItemState, ProjectMode } from "@/lib/types";
+import type { CodingBoardInfo, CodingJob, CodingPhase, CodingPr, CodingProject, CodingProjectItem, CodingTask, CodingWorker, CodingWorktree, MonitorInfo, PoolWorker, ProjectItemState, ProjectMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Card, CardContent } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
+import { shownWorkers, useWorkerManager, type WorkerManager } from "./WorkerManage";
 
 /** Sidebar selection sentinel for the coding board (profile names never contain ':'). */
 export const CODING_VIEW = "::coding";
@@ -360,13 +361,27 @@ function ProjectsSection({ projects, reload }: { projects: CodingProject[]; relo
   );
 }
 
-/** Build machines: online or not, what they are building, the 接单 switch and the last speed test (BOARD-03, BOARD-05). */
-export function WorkersSection({ workers, queue, error, now, reload, onSwitch, self }: {
+const ICON_BUTTON = "cursor-pointer rounded-full p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground";
+function ManageButtons({ w, manage }: { w: PoolWorker; manage: WorkerManager }) {
+  return (
+    <span className="flex shrink-0 items-center">
+      <button type="button" className={ICON_BUTTON} aria-label={`检查 ${w.name}`} title="检查环境" onClick={() => manage.onCheck(w.name)}><Activity className="size-3.5" /></button>
+      <button type="button" className={ICON_BUTTON} aria-label={`编辑 ${w.name}`} title="编辑" onClick={() => manage.onEdit(w)}><Pencil className="size-3.5" /></button>
+      <button type="button" className={ICON_BUTTON} aria-label={`删除 ${w.name}`} title="删除" onClick={() => manage.onRemove(w)}><Trash2 className="size-3.5" /></button>
+    </span>
+  );
+}
+
+/** Build machines: online or not, what they are building, the 接单 switch, the last speed test, and managing them (BOARD-03, BOARD-05, BOARD-07). */
+export function WorkersSection({ workers: board, queue, error, now, reload, onSwitch, self, manage }: {
   workers: CodingWorker[]; queue: Pick<CodingBoardInfo["queue"][number], "name" | "state" | "startedAt" | "worker">[]; error?: string; now: number; reload: () => Promise<void>;
   onSwitch?: (name: string, accepting: boolean) => Promise<unknown>;
   /** Set on a build machine's own page (BOARD-06): only its own switch works, and the host is no longer 本机. */
   self?: { name: string; host: string; unconfirmed: boolean };
+  /** Only in the console, and only when the queue script can edit its config. */
+  manage?: WorkerManager;
 }) {
+  const { workers, disabled } = shownWorkers(board, manage?.pool);
   const [pending, setPending] = useState<Record<string, boolean>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
   if (!workers.length && !error) return null;
@@ -382,18 +397,23 @@ export function WorkersSection({ workers, queue, error, now, reload, onSwitch, s
   };
   return (
     <section aria-label="编译机" className="space-y-2">
-      <h3 className="text-sm font-medium">编译机 <span className="text-xs font-normal text-muted-foreground">{workers.filter((w) => w.online).length}/{workers.length} 在线</span></h3>
+      <div className="flex items-center gap-2">
+        <h3 className="text-sm font-medium">编译机 <span className="text-xs font-normal text-muted-foreground">{workers.filter((w) => w.online).length}/{workers.length} 在线</span></h3>
+        {manage && <button type="button" onClick={manage.onAdd} className="ml-auto flex cursor-pointer items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs hover:bg-accent"><Plus className="size-3.5" />新增编译机</button>}
+      </div>
       {error && <p className="text-sm text-destructive">{error}</p>}
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         {workers.map((w) => {
           const jobs = queue.filter((q) => q.state === "running" && q.worker === w.name);
           const accepting = pending[w.name] ?? w.accepting;
+          const config = manage?.pool.find((x) => x.name === w.name);
           const spec = [w.load !== undefined && w.cores ? `负载 ${w.load.toFixed(1)}/${w.cores} 核` : "", w.memoryGb ? `内存 ${w.memoryGb}G` : ""].filter(Boolean).join(" · ");
           return (
             <Card key={w.name}><CardContent className="space-y-1 p-3">
               <div className="flex items-center gap-2">
                 <span aria-hidden className={cn("size-2 rounded-full", w.online === null ? "bg-muted-foreground" : w.online ? "bg-emerald-500" : "bg-red-500")} />
                 <span className="min-w-0 truncate text-sm font-medium">{w.type === "local" ? (self ? `主机 ${self.host}` : "本机") : w.name}{self?.name === w.name ? "（这台）" : ""}</span>
+                {config && manage && <ManageButtons w={config} manage={manage} />}
                 <span className={cn("ml-auto shrink-0 text-xs", w.online === null ? "text-muted-foreground" : w.online ? "text-emerald-600 dark:text-emerald-400" : "text-red-600 dark:text-red-400")}>{w.online === null ? "检测中" : w.online ? "在线" : "离线"}</span>
               </div>
               {w.online === false
@@ -419,6 +439,17 @@ export function WorkersSection({ workers, queue, error, now, reload, onSwitch, s
             </CardContent></Card>
           );
         })}
+        {manage && disabled.map((w) => (
+          <Card key={w.name} className="opacity-60"><CardContent className="space-y-1 p-3">
+            <div className="flex items-center gap-2">
+              <span aria-hidden className="size-2 rounded-full bg-muted-foreground" />
+              <span className="min-w-0 truncate text-sm font-medium">{w.name}</span>
+              <ManageButtons w={w} manage={manage} />
+              <span className="ml-auto shrink-0 text-xs text-muted-foreground">已停用</span>
+            </div>
+            <p className="text-xs text-muted-foreground">不派活、不探测；点编辑可以重新启用</p>
+          </CardContent></Card>
+        ))}
       </div>
     </section>
   );
@@ -445,6 +476,7 @@ export function CodingView() {
   }, [load]);
 
   const board = info?.codingBoard;
+  const { manager, dialogs } = useWorkerManager((board?.workers ?? []).map((w) => w.name).join("\n"), load);
   const tasks = useMemo(() => (board?.tasks ?? []).filter((t) =>
     (!phase || t.phase === phase)
     && `${t.key} ${t.title} ${t.worktrees.map((w) => `${w.branch ?? ""} ${w.name}`).join(" ")}`.toLowerCase().includes(query.trim().toLowerCase())), [board, phase, query]);
@@ -473,7 +505,8 @@ export function CodingView() {
           {board.error && <p className="text-sm text-destructive">{board.error}</p>}
           {board.loading && <p className="text-sm text-muted-foreground">首次扫描仓库中，稍后自动刷新…</p>}
           <ProjectsSection projects={board.projects ?? []} reload={load} />
-          <WorkersSection workers={board.workers ?? []} queue={board.queue} error={board.workersError} now={now} reload={load} />
+          <WorkersSection workers={board.workers ?? []} queue={board.queue} error={board.workersError} now={now} reload={load} manage={manager} />
+          {dialogs}
           <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
             {[
               { n: board.tasks.length, label: "进行中任务", tone: "" },

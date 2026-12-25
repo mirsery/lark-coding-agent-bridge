@@ -135,3 +135,80 @@ export function currentWorker(w: BuildWorker, now: number): BuildWorker {
   const { reason: _reason, load: _load, ...known } = base as BuildWorker;
   return { ...known, online: null };
 }
+
+/** A remote machine as the pool config has it (BOARD-07). Holds the address: only for the signed-in console, never for the board. */
+export interface PoolWorker {
+  name: string; host: string; slots?: number; dir?: string; paths?: string[]; envFile?: string; enabled?: boolean; web?: boolean; webPort?: number;
+  /** Settings the console does not offer (`ssh`, `shell`): they run commands on this host, so they stay in the file. */
+  custom?: string[];
+}
+
+/** Console field → config key. The script checks the values. */
+const POOL_FIELDS = { name: 'name', host: 'host', slots: 'slots', dir: 'dir', paths: 'paths', envFile: 'env_file', enabled: 'enabled', web: 'web', webPort: 'web_port' } as const;
+
+export class WorkerPoolError extends Error {}
+
+let version = 0;
+/** Changes whenever this process edits the pool, so board readers know their probe is out of date. */
+export const workerPoolVersion = (): number => version;
+
+const runPool = (bin: string, args: string[], input?: unknown, timeout = 15_000) => new Promise<{ code: number; stdout: string; stderr: string }>((resolve, reject) => {
+  const child = execFile('/bin/bash', [bin, ...args], { timeout, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
+    if (err && typeof err.code !== 'number') return reject(new WorkerPoolError(err.killed ? 'build-queue 超时没有返回' : 'build-queue 没有运行起来'));
+    resolve({ code: err ? Number(err.code) : 0, stdout, stderr });
+  });
+  child.stdin?.on('error', () => { /* it exited without reading */ });
+  child.stdin?.end(input === undefined ? '' : JSON.stringify(input));
+});
+const why = (stderr: string, fallback: string) => stderr.trim().split('\n').at(-1)?.replace(/^\[build-queue\] /, '') || fallback;
+
+/** An older script would take `--pool` for a build label and queue it, so ask before every use. */
+async function canManage(bin: string): Promise<boolean> {
+  const r = await runPool(bin, ['--status', '--json']);
+  if (r.code === 127) return false;
+  if (r.code) throw new WorkerPoolError(why(r.stderr, '机器池配置读不了'));
+  try { return (JSON.parse(r.stdout) as { manage?: unknown }).manage === true; } catch { return false; }
+}
+async function pool(bin: string, args: string[], input?: unknown): Promise<string> {
+  if (!await canManage(bin)) throw new WorkerPoolError('build-queue 版本太旧，不能在网页上管理编译机');
+  const r = await runPool(bin, ['--pool', ...args], input);
+  if (r.code) throw new WorkerPoolError(why(r.stderr, '编译机配置没有改成功'));
+  return r.stdout;
+}
+
+/** Every remote machine in the config, disabled ones too. Undefined: the script cannot manage them. */
+export async function listPoolWorkers(bin = buildQueueBin()): Promise<PoolWorker[] | undefined> {
+  if (!await canManage(bin)) return undefined;
+  const r = await runPool(bin, ['--pool', 'list']);
+  if (r.code) throw new WorkerPoolError(why(r.stderr, '机器池配置读不了'));
+  const data = JSON.parse(r.stdout) as { workers?: Array<Record<string, unknown>> };
+  return (data.workers ?? []).map(w => ({
+    ...Object.fromEntries(Object.entries(POOL_FIELDS).flatMap(([field, key]) => w[key] === undefined ? [] : [[field, w[key]]])),
+    ...(Array.isArray(w.custom) && w.custom.length ? { custom: w.custom } : {}),
+  }) as unknown as PoolWorker);
+}
+
+/** Console fields to config keys; `undefined` when one is not a field the console may set. */
+export function poolConfig(fields: Record<string, unknown>): Record<string, unknown> | undefined {
+  const out: Record<string, unknown> = {};
+  for (const [field, value] of Object.entries(fields)) {
+    if (!Object.hasOwn(POOL_FIELDS, field)) return undefined;
+    out[POOL_FIELDS[field as keyof typeof POOL_FIELDS]] = value;
+  }
+  return out;
+}
+
+/** Add a machine. It refuses builds until someone turns 接单 on: nobody has checked its tools yet. */
+export async function addPoolWorker(config: Record<string, unknown>, bin = buildQueueBin()): Promise<void> { await pool(bin, ['add'], config); version++; }
+/** Change only the given keys; null goes back to the default. */
+export async function updatePoolWorker(name: string, config: Record<string, unknown>, bin = buildQueueBin()): Promise<void> { await pool(bin, ['set', name], config); version++; }
+/** Take a machine out of the config; nothing on the machine itself is touched. */
+export async function removePoolWorker(name: string, bin = buildQueueBin()): Promise<void> { await pool(bin, ['remove', name]); version++; }
+
+/** Connect once and list the tools builds need. The output is for people and names the address. */
+export async function checkPoolWorker(name: string, bin = buildQueueBin()): Promise<{ ok: boolean; output: string }> {
+  if (!await canManage(bin)) throw new WorkerPoolError('build-queue 版本太旧，不能在网页上检查编译机');
+  const r = await runPool(bin, ['--check', name], undefined, 60_000);
+  if (r.code > 1) throw new WorkerPoolError(why(r.stderr, '检查没有跑成'));
+  return { ok: r.code === 0, output: r.stdout.trim() };
+}
