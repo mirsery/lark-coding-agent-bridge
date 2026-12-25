@@ -580,6 +580,16 @@ function normalizeAuto(raw: unknown): DreamAutoLedger | undefined {
     ...(item.lastCheck && typeof item.lastCheck === 'object' && typeof item.lastCheck.at === 'number'
       ? { lastCheck: cloneCheck(item.lastCheck) }
       : {}),
+    ...(item.stall && typeof item.stall === 'object' && typeof item.stall.lastKey === 'string' && typeof item.stall.windows === 'number'
+      ? {
+          stall: {
+            lastKey: item.stall.lastKey,
+            windows: item.stall.windows,
+            reason: String(item.stall.reason ?? ''),
+            ...(item.stall.notified === true ? { notified: true } : {}),
+          },
+        }
+      : {}),
   };
 }
 

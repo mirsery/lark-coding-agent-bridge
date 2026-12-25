@@ -5,7 +5,7 @@ import { delimiter, join } from 'node:path';
  * A stand-in `gh` on PATH for 梦境整理's publishing: answers the handful of
  * calls it makes and logs each one. `permission` is what `repo view` reports;
  * `FAKE_GH_PR_VIEW` (JSON) replaces what `pr view` reports, `FAKE_GH_PR_URL`
- * the URL `pr create` prints. `pr ready` / `pr merge` succeed unless
+ * the URL `pr create` prints, `FAKE_GH_PR_LIST_ALL` (JSON) what `pr list --state all` finds. `pr ready` / `pr merge` succeed unless
  * `FAKE_GH_READY_FAIL` / `FAKE_GH_MERGE_FAIL` is set; after a merge, `pr view`
  * reports the PR merged at `FAKE_GH_MERGE_COMMIT`.
  */
@@ -24,7 +24,7 @@ const permission = process.env.FAKE_GH_PERMISSION || ${JSON.stringify(opts.permi
 if (args[0] === 'repo' && args[1] === 'view') {
   console.log(JSON.stringify({ viewerPermission: permission }));
 } else if (args[0] === 'pr' && args[1] === 'list') {
-  console.log('[]');
+  console.log((args.includes('all') && process.env.FAKE_GH_PR_LIST_ALL) || '[]');
 } else if (args[0] === 'pr' && args[1] === 'create') {
   if (process.env.FAKE_GH_CREATE_FAIL) { console.error('GraphQL: boom'); process.exit(1); }
   const body = fs.readFileSync(args[args.indexOf('--body-file') + 1], 'utf8');
@@ -71,6 +71,7 @@ if (args[0] === 'repo' && args[1] === 'view') {
       process.env.PATH = previous;
       delete process.env.FAKE_GH_PERMISSION;
       delete process.env.FAKE_GH_CREATE_FAIL;
+      delete process.env.FAKE_GH_PR_LIST_ALL;
       delete process.env.FAKE_GH_PR_VIEW;
       delete process.env.FAKE_GH_PR_URL;
       delete process.env.FAKE_GH_READY_FAIL;

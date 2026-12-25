@@ -635,6 +635,112 @@ describe('DreamService', { timeout: TIMEOUT }, () => {
     await h.service.idle();
   });
 
+  it('takes over a PR opened by hand for a draft it could not open, merged or closed since, and goes on', async () => {
+    for (const state of ['MERGED', 'CLOSED']) {
+      const h = await harness({
+        auto: { minScopes: 1, minIntervalDays: 1 },
+        answer: () => JSON.stringify({ memory: [{ action: 'add', target: 'chat', text: `一条事实 ${state}`, reason: 'r', sources: ['S1#1'] }] }),
+      });
+      talk(h, 'sess-1');
+      process.env.FAKE_GH_CREATE_FAIL = '1';
+      await h.service.start({ id: 'ou-admin' });
+      await h.service.idle();
+      const stuck = h.service.runs()[0]!;
+      expect(stuck.targets[0]).toMatchObject({ phase: 'pushed' });
+
+      // `gh pr create` keeps failing (the merged branch is gone), but the branch's PR is known
+      process.env.FAKE_GH_PR_LIST_ALL = JSON.stringify([{ number: 35, url: 'https://github.com/acme/repo/pull/35', state }]);
+      h.clock.now = NOW + 24 * HOUR;
+      talk(h, 'sess-2', 'oc_other');
+      const check = await h.service.checkAuto();
+      expect(check.started).toBeDefined();
+      await h.service.idle();
+      const target = h.service.runs().find((run) => run.id === stuck.id)!.targets[0]!;
+      expect(target).toMatchObject({ phase: 'pr-created', prNumber: 35, prUrl: 'https://github.com/acme/repo/pull/35' });
+      expect(target.error).toBeUndefined();
+      expect((await h.service.status()).pendingDrafts).toBe(1); // only the new run's own draft
+
+      delete process.env.FAKE_GH_CREATE_FAIL;
+      delete process.env.FAKE_GH_PR_LIST_ALL;
+      await h.service.dispose();
+      await rm(join(root, 'profile'), { recursive: true, force: true });
+      for (const name of ['knowledge', 'skills']) {
+        await rm(join(root, `${name}.git`), { recursive: true, force: true });
+        await rm(join(root, `${name}-seed`), { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('tells the owner once, after the window, when it was held back two windows in a row', async () => {
+    const DAY = 24 * HOUR;
+    let openPrs = 1;
+    let deliver = true;
+    const cards: string[] = [];
+    const h = await harness({
+      auto: { minScopes: 1, minIntervalDays: 1 },
+      openPrs: () => openPrs,
+      notifyOwner: async (card) => {
+        if (!deliver) throw new Error('send failed');
+        cards.push(JSON.stringify(card));
+      },
+      answer: () => JSON.stringify({ memory: [{ action: 'add', target: 'chat', text: '一条事实', reason: 'r', sources: ['S1#1'] }] }),
+    });
+    const stall = async () => (await h.service.status()).auto.ledger.stall;
+    const at = (day: number, hour = 0) => {
+      h.clock.now = NOW + day * DAY + hour * HOUR;
+      return h.service.checkAuto();
+    };
+
+    // nothing to read is not being held back
+    await at(0);
+    expect(await stall()).toBeUndefined();
+    talk(h, 'sess-1');
+    expect(await at(0)).toMatchObject({ block: 'backlog' });
+    await at(0); // the same window counts once
+    await at(0, 3);
+    expect(await stall()).toMatchObject({ windows: 1 });
+    expect(cards).toHaveLength(0);
+
+    expect(await at(1)).toMatchObject({ block: 'backlog' });
+    expect(cards).toHaveLength(0); // not in the middle of the window
+    deliver = false;
+    expect(await at(1, 3)).toMatchObject({ block: 'outside-window' });
+    deliver = true; // a card that did not go out is tried again
+    await at(1, 4);
+    await at(1, 5);
+    await at(2);
+    await at(2, 3);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toContain('连续 2 晚没跑');
+    expect(cards[0]).toContain('待审积压');
+
+    // it runs again: the count starts over
+    openPrs = 0;
+    expect((await at(3)).started).toBeDefined();
+    await h.service.idle();
+    expect(await stall()).toBeUndefined();
+  });
+
+  it('counts a window whose run failed as held back, across a restart', async () => {
+    const cards: string[] = [];
+    const h = await harness({
+      auto: { minScopes: 1 },
+      notifyOwner: async (card) => void cards.push(JSON.stringify(card)),
+      answer: () => '我整理不出来',
+    });
+    talk(h, 'sess-1');
+    expect((await h.service.checkAuto()).started).toBeDefined();
+    await h.service.idle();
+    h.clock.now = NOW + 24 * HOUR;
+    expect((await h.service.checkAuto()).started).toBeDefined();
+    await h.service.idle();
+    const again = await h.restart();
+    h.clock.now += 3 * HOUR;
+    await again.checkAuto();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toContain('上一轮没跑完');
+  });
+
   it('runs on a little input once the longest interval has passed, and on half the budget without a quota reading', async () => {
     const h = await harness({
       auto: { minScopes: 5 },

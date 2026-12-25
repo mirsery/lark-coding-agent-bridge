@@ -84,16 +84,21 @@ export async function readPullRequest(
   }
 }
 
-/** The PR (if any) for a branch — used to enrich `/status` and after a push. */
+/**
+ * The PR (if any) for a branch — used to enrich `/status` and after a push.
+ * Only an open one, unless `state` is `all`: then the newest, merged and
+ * closed ones included.
+ */
 export async function findPullRequestForBranch(
   cwd: string,
   branch: string,
+  state: 'open' | 'all' = 'open',
 ): Promise<PullRequestView | undefined> {
   if (!isSafeRef(branch)) return undefined;
   const result = await runCapture(
     'gh',
     cwd,
-    ['pr', 'list', '--head', branch, '--state', 'open', '--limit', '1', '--json', PR_FIELDS],
+    ['pr', 'list', '--head', branch, '--state', state, '--limit', '1', '--json', PR_FIELDS],
     { timeoutMs: 20_000 },
   );
   if (!result.ok) return undefined;
