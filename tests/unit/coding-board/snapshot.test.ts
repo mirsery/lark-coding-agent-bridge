@@ -119,3 +119,21 @@ it('reports a broken registry without hiding discovered tasks', async () => {
     expect(await read(root, 1)).toMatchObject({ tasks: [], error: expect.stringContaining('无法读取') });
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+it('tells several builds of one worktree apart by process, not by directory', async () => {
+  const now = new Date(2026, 11, 25, 16, 35).getTime();
+  const job = (id: string, pid: number, startedAt: number): BuildJob => ({ id, pid, label: id, cwd: '/w/sync', cmd: `mvnd -pl ${id}`, startedAt, logFile: '/nope' });
+  const read = createCodingBoardReader({
+    roots: ['/w'], listRepos: async () => ['/w/antelope'],
+    readRepo: async path => ({ path, slug: 'org/antelope', worktrees: [{ path: '/w/sync', branch: 'sync' }] }),
+    readWorktree: async () => ({ dirty: 0, lastCommitAt: now }), listPrs: async () => [],
+    readJobs: async () => [job('api', 11, now - 96_000), job('am', 12, now - 60_000), job('ate', 13, now - 5_000)],
+    readQueue: async () => ({ observedAt: now, state: 'available', entries: [
+      { pid: 12, path: '/w/sync', state: 'running', startedAt: now - 50_000 }, { pid: 11, path: '/w/sync', state: 'running' }, { pid: 13, path: '/w/sync', state: 'waiting', sameTask: true }] }),
+  });
+  await read.settle('/nope');
+  const board = await read('/nope', now);
+  expect(board.queue).toMatchObject([
+    { label: 'am', cmd: 'mvnd -pl am', startedAt: now - 50_000 }, { label: 'api', cmd: 'mvnd -pl api', startedAt: now - 96_000 }, { label: 'ate', state: 'waiting', sameTask: true }]);
+  expect(board.tasks[0]!.worktrees[0]!.jobs.map(j => [j.label, j.state])).toEqual([['api', 'running'], ['am', 'running'], ['ate', 'waiting']]);
+});

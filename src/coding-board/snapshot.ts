@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import type { MonitorBot } from '../terminal/snapshot';
-import { queueLock, readBuildQueue, type QueueSlot } from './build-queue';
+import { queueLock, readBuildQueue, type QueueEntry, type QueueSlot } from './build-queue';
 import { createRefresher } from './cache';
 import { readBuildJobs, tailLog, type BuildJob } from './jobs';
 import { codingRoots, jiraKey, readConfiguredRoots, listRepoPrs, listRepos, readRepo, readSessionScopes, readWorktreeState, type RepoInfo, type RepoPr, type WorktreeState } from './sources';
@@ -43,7 +43,7 @@ export interface CodingBoardTask {
   key: string; jira?: string; title: string; repo: string; phase: Phase; activityAt?: number;
   worktrees: BoardWorktree[]; ledger?: string; nextStep?: string;
 }
-export interface BoardQueueEntry { name: string; path: string; state: 'running' | 'waiting'; position?: number; cmd?: string; startedAt?: number; label?: string; worker?: string }
+export interface BoardQueueEntry { name: string; path: string; state: 'running' | 'waiting'; position?: number; sameTask?: boolean; cmd?: string; startedAt?: number; label?: string; worker?: string }
 /** A build machine on the board: slot count instead of lock paths. */
 export interface BoardWorker extends Omit<BuildWorker, 'slots' | 'pauseFile'> {
   slots: number;
@@ -72,10 +72,13 @@ export interface CodingBoardSnapshot {
 
 const expand = (p: string) => p.startsWith('~/') ? join(homedir(), p.slice(2)) : p;
 
-export function jobState(job: BuildJob, queue: { running: ReadonlySet<string>; waiting: Map<string, number> }): BoardJob['state'] {
+/** The queue names builds by process; the directory is only a fallback, because one directory can have several. */
+const isBuild = (e: QueueEntry, j: BuildJob) => e.pid && j.pid ? e.pid === j.pid : e.path === j.cwd;
+
+export function jobState(job: BuildJob, entry?: QueueEntry): BoardJob['state'] {
   if (job.exitCode !== undefined) return job.exitCode === 0 ? 'passed' : 'failed';
   if (job.interrupted) return 'interrupted';
-  return queue.running.has(job.cwd) ? 'running' : 'waiting';
+  return entry?.state === 'running' ? 'running' : 'waiting';
 }
 
 /**
@@ -150,8 +153,6 @@ export function createCodingBoardReader(opts: CodingBoardReaderOptions = {}) {
     const known = pool.get('pool', now);
     const machines = await Promise.all((known?.workers ?? [localWorker()]).map(m => withLiveSwitch(m, now)));
     const [jobs, queueSnap, scopes] = await Promise.all([readJobs(now), readQueue(now, machines.flatMap(m => m.slots)), readSessionScopes(rootDir)]);
-    const running = new Set(queueSnap.entries.filter(e => e.state === 'running').map(e => e.path));
-    const waiting = new Map(queueSnap.entries.filter(e => e.state === 'waiting').map(e => [e.path, e.position ?? 0]));
     const repoList = repos.get(rootDir, now);
     const infos = (repoList ?? []).map(p => repoInfo.get(p, now)).filter((r): r is RepoInfo => Boolean(r));
     const loading = !repoList || infos.length < (repoList?.length ?? 0);
@@ -189,9 +190,10 @@ export function createCodingBoardReader(opts: CodingBoardReaderOptions = {}) {
         const pr = branch ? repoPrs.filter(p => p.branch === branch).sort((a, b) => b.number - a.number)[0] : undefined;
         const own = jobs.filter(j => j.cwd === wt.path);
         const boardJobs = own.slice(-5).map((j): BoardJob => {
-          const s = jobState(j, { running, waiting });
-          return { id: j.id, label: j.label, cmd: j.cmd, startedAt: j.startedAt, state: s,
-            ...(j.exitCode !== undefined ? { exitCode: j.exitCode } : {}), ...(s === 'waiting' && waiting.has(j.cwd) ? { position: waiting.get(j.cwd) } : {}) };
+          const entry = j.exitCode === undefined ? queueSnap.entries.find(e => isBuild(e, j)) : undefined;
+          const s = jobState(j, entry);
+          return { id: j.id, label: j.label, cmd: j.cmd, startedAt: entry?.startedAt ?? j.startedAt, state: s,
+            ...(j.exitCode !== undefined ? { exitCode: j.exitCode } : {}), ...(s === 'waiting' && entry?.position ? { position: entry.position } : {}) };
         });
         const sessionKeys = new Map<string, BoardSession>();
         for (const j of own) { const s = j.session ? scopes.get(j.session) : undefined; if (s) sessionKeys.set(s.scope, session(s.profile, s.scope)); }
@@ -262,10 +264,10 @@ export function createCodingBoardReader(opts: CodingBoardReaderOptions = {}) {
     for (const t of tasks) counts[t.phase] = (counts[t.phase] ?? 0) + 1;
     const workerOf = new Map(machines.flatMap(m => m.slots.map(s => [s.id, m.name] as const)));
     const queue: BoardQueueEntry[] = queueSnap.entries.map(e => {
-      const job = [...jobs].reverse().find(j => j.cwd === e.path && j.exitCode === undefined);
-      return { name: basename(e.path), path: e.path, state: e.state, ...(e.position ? { position: e.position } : {}),
+      const job = [...jobs].reverse().find(j => j.exitCode === undefined && isBuild(e, j));
+      return { name: basename(e.path), path: e.path, state: e.state, ...(e.position ? { position: e.position } : {}), ...(e.sameTask ? { sameTask: true } : {}),
         ...(e.slot && workerOf.has(e.slot) ? { worker: workerOf.get(e.slot) } : {}),
-        ...(job ? { cmd: job.cmd, startedAt: job.startedAt, label: job.label } : {}) };
+        ...(job ? { cmd: job.cmd, startedAt: e.startedAt ?? job.startedAt, label: job.label } : {}) };
     });
     const workers: BoardWorker[] = machines.map(m => {
       const { slots, pauseFile: _file, ...rest } = currentWorker(m, now);

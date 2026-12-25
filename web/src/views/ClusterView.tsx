@@ -60,7 +60,7 @@ export function ClusterPage({ info, now, reload }: { info: ClusterInfo; now: num
         <Card><CardContent className="space-y-1.5 p-3 text-xs">
           {board.queue.map((q, i) => (
             <div key={i} className="flex items-center gap-2">
-              <span className={cn("w-24 shrink-0", q.state === "running" ? "text-sky-600 dark:text-sky-400" : "text-amber-600 dark:text-amber-400")}>{q.state === "running" ? "▶ 在跑" : `◌ 排队第 ${q.position ?? "?"} 位`}</span>
+              <span className={cn("w-24 shrink-0", q.state === "running" ? "text-sky-600 dark:text-sky-400" : "text-amber-600 dark:text-amber-400")}>{q.state === "running" ? "▶ 在跑" : q.sameTask ? "◌ 等同任务" : `◌ 排队第 ${q.position ?? "?"} 位`}</span>
               <span className="min-w-0 flex-1 truncate font-medium">{q.name}</span>
               {q.worker && <span className="rounded border px-1 text-muted-foreground">{q.worker === "local" ? `主机 ${host.name}` : q.worker}</span>}
               {q.state === "running" && q.startedAt && <span className="w-24 shrink-0 text-right text-muted-foreground">{elapsed(now - q.startedAt)}</span>}

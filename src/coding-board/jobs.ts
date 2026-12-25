@@ -16,6 +16,8 @@ export interface BuildJob {
   exitCode?: number;
   /** pid of the detached runner is gone without writing an exit code. */
   interrupted?: boolean;
+  /** The detached runner, which is also the process named in the queue's locks and tickets. */
+  pid?: number;
   logFile: string;
 }
 
@@ -47,7 +49,7 @@ export async function readBuildJobs(now = Date.now(), days = 7, dir = jobsDir())
     if (!meta.cwd || !Number.isFinite(startedAt) || now - startedAt > days * 86_400_000) continue;
     const rc = (await readFile(join(base, 'rc'), 'utf8').catch(() => '')).trim();
     const pid = Number((await readFile(join(base, 'pid'), 'utf8').catch(() => '')).trim());
-    const job: BuildJob = { id, label: meta.label ?? '', cwd: meta.cwd, cmd: meta.cmd ?? '', startedAt, logFile: join(base, 'log'), ...(meta.session ? { session: meta.session } : {}) };
+    const job: BuildJob = { id, label: meta.label ?? '', cwd: meta.cwd, cmd: meta.cmd ?? '', startedAt, logFile: join(base, 'log'), ...(pid > 0 ? { pid } : {}), ...(meta.session ? { session: meta.session } : {}) };
     if (/^-?\d+$/.test(rc)) job.exitCode = Number(rc);
     else if (!(pid > 0 && isAlive(pid))) job.interrupted = true;
     out.push(job);

@@ -532,10 +532,10 @@ export function CodingView() {
               </div>
               {board.queue.length > 0 && (
                 <div className="space-y-1 border-b border-border bg-muted/40 px-4 py-2 text-xs">
-                  {board.queue.map((q) => (
-                    <div key={`${q.path}:${q.state}:${q.worker ?? ""}`} className="flex items-center gap-2">
-                      <span className={q.state === "running" ? "text-sky-600" : "text-amber-600"}>{q.state === "running" ? "▶ 持锁" : `◌ 排队第 ${q.position ?? "?"} 位`}</span>
-                      <span className="font-medium">{q.name}</span>
+                  {board.queue.map((q, i) => (
+                    <div key={i} className="flex items-center gap-2">
+                      <span className={q.state === "running" ? "text-sky-600" : "text-amber-600"}>{q.state === "running" ? "▶ 持锁" : q.sameTask ? "◌ 等同任务" : `◌ 排队第 ${q.position ?? "?"} 位`}</span>
+                      <span className="font-medium">{q.name}{q.label && q.label !== q.name ? ` · ${q.label}` : ""}</span>
                       {q.worker && q.worker !== "local" && <span className="rounded border px-1 text-muted-foreground">{q.worker}</span>}
                       <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{q.cmd}</span>
                       {q.state === "running" && q.startedAt && <span className="text-sky-600">{elapsed(now - q.startedAt)}</span>}

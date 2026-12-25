@@ -17,7 +17,7 @@ export interface ClusterBoard {
   host: { name: string; cores: number; load: number; cpuPercent?: number; memoryUsed?: number; memoryTotal?: number };
   workers: Array<Omit<BoardWorker, 'web'>>;
   workersError?: string;
-  queue: Array<{ name: string; state: 'running' | 'waiting'; position?: number; startedAt?: number; worker?: string }>;
+  queue: Array<{ name: string; state: 'running' | 'waiting'; position?: number; sameTask?: boolean; startedAt?: number; worker?: string }>;
   tasks: Array<{
     key: string; title: string; repo: string; phase: Phase; activityAt?: number;
     prs: Array<{ number: number; state: 'open' | 'closed' | 'merged'; url?: string; review?: string; checks?: { passed: number; failed: number; pending: number; skipped: number } }>;
@@ -53,7 +53,7 @@ export function clusterBoard(snap: MonitorSnapshot): ClusterBoard {
       network: w.network && { state: w.network.state, detail: w.network.detail, checkedAt: w.network.checkedAt },
     })),
     ...(board?.workersError ? { workersError: board.workersError } : {}),
-    queue: (board?.queue ?? []).map(q => ({ name: q.name, state: q.state, position: q.position, startedAt: q.startedAt, worker: q.worker })),
+    queue: (board?.queue ?? []).map(q => ({ name: q.name, state: q.state, position: q.position, sameTask: q.sameTask, startedAt: q.startedAt, worker: q.worker })),
     tasks: (board?.tasks ?? []).map(t => ({
       key: t.key, title: t.title, repo: t.repo, phase: t.phase, activityAt: t.activityAt,
       prs: t.worktrees.flatMap(({ pr }) => pr ? [{ number: pr.number, state: pr.state, url: pr.url, review: pr.review,
