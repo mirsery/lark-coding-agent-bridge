@@ -173,6 +173,22 @@ describe('buildReviewCard', () => {
       expect(card.header.title.content).toBe('梦境整理：已全部处理');
     });
 
+    it('without any row still offers the merge, and does not claim something was settled', () => {
+      const card = buildReviewCard({ summary: '新增 109 条', items: [], merge: { prNumber: 60 } }) as {
+        header: { template: string; title: { content: string } };
+      };
+      expect(mergeButtons(card).map((b) => [b.label, b.disabled])).toEqual([
+        ['合并', undefined],
+        ['先不合', undefined],
+      ]);
+      expect(card.header.title.content).toBe('梦境整理：等待合并');
+      expect(card.header.template).toBe('blue');
+      expect(markdownOf(card)).toContain('新增 109 条');
+      expect(markdownOf(card)).not.toContain('每个按钮都会');
+      const held = buildReviewCard({ items: [], merge: { prNumber: 60, state: 'held' } }) as typeof card;
+      expect(held.header.title.content).toBe('梦境整理：没有待确认的标记');
+    });
+
     it('turns green with the merge commit and no buttons once merged', () => {
       const card = buildReviewCard({
         prUrl: 'https://github.com/acme/k/pull/7',

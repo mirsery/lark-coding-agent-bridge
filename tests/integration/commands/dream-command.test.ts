@@ -89,7 +89,7 @@ async function createHarness(opts: { autoOn?: boolean } = {}) {
         ? { item: {}, card: { schema: '2.0', decided: hash }, note: '已提交到 https://github.com/acme/k/pull/7' }
         : { error: '没有找到标记' },
     ),
-    resendHeldCard: vi.fn(async () => false),
+    sendMergeCards: vi.fn(async (): Promise<{ sent: number; error?: string }> => ({ sent: 0 })),
     refreshCalls: startRefresh,
     mergeReviewCard: vi.fn(async (req: { prNumber: number; send: (card: object) => Promise<unknown> }) => {
       if (req.prNumber === 8) {
@@ -340,12 +340,20 @@ describe('/dream', () => {
     expect(h.dream.refreshCalls).toHaveBeenCalledTimes(2);
   });
 
-  it('sends a held card again when /dream review finds nothing pending', async () => {
+  it('sends the cards of PRs waiting for a merge when /dream review finds nothing pending', async () => {
     const h = await createHarness();
-    h.dream.sendReviewCard.mockImplementationOnce(async () => 0);
-    h.dream.resendHeldCard.mockImplementationOnce(async () => true);
+    h.dream.sendReviewCard.mockImplementation(async () => 0);
+    h.dream.sendMergeCards.mockImplementationOnce(async () => ({ sent: 1 }));
     await h.run('/dream review', { senderId: 'ou-owner' });
-    expect(h.dream.resendHeldCard).toHaveBeenCalledTimes(1);
+    expect(h.dream.sendMergeCards).toHaveBeenCalledTimes(1);
     expect(texts(h.channel)).not.toContain('没有待确认的标记');
+
+    h.dream.sendMergeCards.mockImplementationOnce(async () => ({ sent: 0, error: 'gh 超时' }));
+    await h.run('/dream review', { senderId: 'ou-owner' });
+    expect(texts(h.channel)).toContain('gh 超时');
+    expect(texts(h.channel)).not.toContain('没有待确认的标记');
+
+    await h.run('/dream review', { senderId: 'ou-owner' });
+    expect(texts(h.channel)).toContain('没有待确认的标记');
   });
 });

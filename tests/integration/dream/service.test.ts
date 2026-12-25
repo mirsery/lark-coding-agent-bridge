@@ -956,6 +956,9 @@ describe('DreamService', { timeout: TIMEOUT }, () => {
       refresh?: boolean;
       pull?: () => Promise<RefreshOutcome>;
       tools?: (args: readonly string[]) => ToolResult;
+      /** The batch only adds memories: no mark for the owner to settle. */
+      clean?: boolean;
+      layout?: 'bridge' | 'brain';
     }
 
     async function cardBatch(opts: CardBatchOptions = {}) {
@@ -1000,7 +1003,7 @@ describe('DreamService', { timeout: TIMEOUT }, () => {
         };
       }
       const h = await harness({
-        tuning: { layout: 'brain', taskList: 'notes/dream-list.json' },
+        tuning: { layout: opts.layout ?? 'brain', taskList: 'notes/dream-list.json' },
         notifyOwner: send,
         ...(refresh
           ? {
@@ -1012,7 +1015,9 @@ describe('DreamService', { timeout: TIMEOUT }, () => {
           : {}),
         answer: () =>
           JSON.stringify({
-            memory: [{ action: 'stale', ids: [h.memoryIds.a], reason: '已经不这么做', sources: ['S1#2'] }],
+            memory: opts.clean
+              ? [{ action: 'add', target: 'chat', text: '一条事实', reason: 'r', sources: ['S1#1'] }]
+              : [{ action: 'stale', ids: [h.memoryIds.a], reason: '已经不这么做', sources: ['S1#2'] }],
             skills: [],
           }),
       });
@@ -1204,6 +1209,78 @@ describe('DreamService', { timeout: TIMEOUT }, () => {
       expect(JSON.stringify(b.sent[1]!.card)).toContain('"cmd":"dream.merge","arg":"7"');
       const merged = await b.merge('om_card2');
       expect(merged).toMatchObject({ merged: true });
+    });
+
+    describe('a batch without marks (KNOW-14)', () => {
+      const MERGE = '"cmd":"dream.merge","arg":"7"';
+
+      it('still sends the owner a card, and 「合并」 on it merges and refreshes', async () => {
+        const b = await cardBatch({ clean: true, refresh: true });
+        expect(b.h.service.pendingReviews()).toEqual([]);
+        expect(b.sent).toHaveLength(1);
+        const card = JSON.stringify(b.sent[0]!.card);
+        expect(card).toContain(MERGE);
+        expect(card).not.toContain('"disabled":true');
+        expect(card).toContain('1 条');
+        expect(card).toContain('没有需要逐条确认的');
+
+        await b.view({ files: [] });
+        const merged = await b.merge();
+        if ('error' in merged) throw new Error(merged.error);
+        expect((await b.ghCalls('merge')).map((call) => call.args?.at(-1))).toEqual([await b.head()]);
+        await merged.startRefresh!();
+        expect(b.pulls).toHaveLength(1);
+        expect(b.tools).toContainEqual(expect.arrayContaining(['dream-list', 'done', '~/.lark-channel/tasks/t1.md']));
+      });
+
+      it('sends it even when the PR just opened cannot be read back, vouching for the pushed commit', async () => {
+        process.env.FAKE_GH_PR_VIEW = 'not json';
+        const b = await cardBatch({ clean: true });
+        expect(b.sent).toHaveLength(1);
+        expect(JSON.stringify(b.sent[0]!.card)).toContain(MERGE);
+        await b.view();
+        expect(await b.merge()).toMatchObject({ merged: true });
+      });
+
+      it('is not sent on its own outside the brain layout', async () => {
+        const b = await cardBatch({ clean: true, layout: 'bridge' });
+        expect(b.run.targets.find((t) => t.repo === 'knowledge')?.phase).toBe('pr-created');
+        expect(b.sent).toEqual([]);
+      });
+
+      it('/dream review sends one for every batch PR still open, and none once merged', async () => {
+        const b = await cardBatch({ clean: true });
+        await b.view();
+        expect(await b.h.service.sendReviewCard(b.send)).toBe(0);
+        expect(await b.h.service.sendMergeCards(b.send)).toEqual({ sent: 1 });
+        expect(JSON.stringify(b.sent[1]!.card)).toContain(MERGE);
+        expect(await b.merge('om_card2')).toMatchObject({ merged: true });
+        expect(await b.h.service.sendMergeCards(b.send)).toEqual({ sent: 0 });
+        expect(b.sent).toHaveLength(2);
+      });
+
+      it('/dream review sends a held PR once, and says why when a PR cannot be read', async () => {
+        const b = await cardBatch({ clean: true });
+        b.h.service.holdReviewCard('om_card1', 7);
+        await b.view();
+        expect(await b.h.service.sendMergeCards(b.send)).toEqual({ sent: 1 });
+        expect(b.sent).toHaveLength(2);
+        process.env.FAKE_GH_PR_VIEW = 'not json';
+        expect(await b.h.service.sendMergeCards(b.send)).toMatchObject({ sent: 0, error: expect.any(String) });
+        await b.view({ state: 'CLOSED' });
+        expect(await b.h.service.sendMergeCards(b.send)).toEqual({ sent: 0 });
+      });
+
+      it('sends the card when the PR is only opened by a later round', async () => {
+        process.env.FAKE_GH_CREATE_FAIL = '1';
+        const b = await cardBatch({ clean: true });
+        expect(b.sent).toEqual([]);
+        delete process.env.FAKE_GH_CREATE_FAIL;
+        await b.h.service.start({ id: 'ou-admin' });
+        await b.h.service.idle();
+        expect(b.sent).toHaveLength(1);
+        expect(JSON.stringify(b.sent[0]!.card)).toContain(b.run.id);
+      });
     });
 
     describe('合并后刷新', () => {
