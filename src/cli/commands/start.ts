@@ -1,5 +1,6 @@
 import dns from 'node:dns';
 import os from 'node:os';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import pkg from '../../../package.json';
 import { ClaudeAdapter } from '../../agent/claude/adapter';
@@ -22,6 +23,9 @@ import { isComplete } from '../../config/schema';
 import { configureLogger, gcOldLogs, log, reportError } from '../../core/logger';
 import { loadTelemetryAdapter, telemetry } from '../../core/telemetry';
 import { gcMediaCache } from '../../media/cache';
+import { createClusterSharer } from '../../coding-board/cluster';
+import { createMonitorReader } from '../../terminal/snapshot';
+import clusterHtml from '../../ui/generated/cluster.html';
 import { startUiServer } from '../../ui/server';
 import { readUiSidecar, removeUiSidecar, writeUiSidecar } from '../../ui/sidecar';
 import type { UiServerHandle } from '../../ui/types';
@@ -208,7 +212,11 @@ async function runSupervisorConsole(opts: StartOptions): Promise<void> {
   // Single web console (host sidecar), backed by the supervisor.
   let uiServer: UiServerHandle | undefined;
   try {
-    uiServer = await startUiServer({ supervisor, version: pkg.version, rootDir: appPaths.rootDir });
+    const read = createMonitorReader(5_000);
+    const readMonitor = (rootDir: string, now: number) => read(rootDir, undefined, now);
+    uiServer = await startUiServer({ supervisor, version: pkg.version, rootDir: appPaths.rootDir, readMonitor });
+    // Build machines show the same board on their own localhost; shares the console's reader and its caches.
+    createClusterSharer({ dir: join(appPaths.rootDir, 'cluster-share'), html: clusterHtml, read: now => readMonitor(appPaths.rootDir, now) }).start();
     await writeUiSidecar(appPaths.hostUiFile, uiServer, new Date().toISOString());
     console.log(`✓ 控制台：${uiServer.url}`);
   } catch (err) {

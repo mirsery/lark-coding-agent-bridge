@@ -28,6 +28,8 @@ export interface BuildWorker {
   pauseFile?: string;
   /** Last speed test before a dispatch. It only runs when there is work to send, so it can be old. */
   network?: { state: 'fast' | 'slow'; detail: string; checkedAt: number };
+  /** The machine's own page (BOARD-06): how the last push went. Absent: never pushed. */
+  web?: { ok: boolean; port: number; reason?: string };
   slots: QueueSlot[];
 }
 export interface WorkerPool { workers: BuildWorker[]; error?: string }
@@ -70,6 +72,9 @@ export function parseWorkers(raw: string): BuildWorker[] | undefined {
     const net = item.network as Record<string, unknown> | undefined;
     const checkedAt = num(net?.checkedAt);
     if (net && (net.state === 'fast' || net.state === 'slow') && checkedAt !== undefined) w.network = { state: net.state, detail: str(net.detail) ?? '', checkedAt: checkedAt * 1000 };
+    const web = item.web as Record<string, unknown> | undefined;
+    const port = num(web?.port);
+    if (web && typeof web.ok === 'boolean' && port !== undefined) { const why = str(web.reason); w.web = { ok: web.ok, port, ...(why ? { reason: why } : {}) }; }
     out.push(w);
   }
   return out;
