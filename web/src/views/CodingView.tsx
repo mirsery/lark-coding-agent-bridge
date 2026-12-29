@@ -97,6 +97,7 @@ function TaskRow({ task, now, selected, onSelect }: { task: CodingTask; now: num
     >
       <div className="flex items-center gap-3">
         <span className="w-36 shrink-0 truncate font-mono text-[13px] font-semibold" title={task.key}>{task.jira ?? task.key.split("/").pop()}</span>
+        <span className="w-24 shrink-0 truncate text-xs text-muted-foreground" title={task.repo}>{task.repo}</span>
         <span className="min-w-0 flex-1 truncate font-medium">{task.title}</span>
         <PhaseBadge phase={task.phase} />
         <span className="w-20 shrink-0 text-right text-xs text-muted-foreground">{ago(task.activityAt, now)}</span>

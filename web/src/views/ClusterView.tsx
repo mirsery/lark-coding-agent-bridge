@@ -75,6 +75,7 @@ export function ClusterPage({ info, now, reload }: { info: ClusterInfo; now: num
           {board.tasks.map((t) => (
             <div key={t.key} className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border px-4 py-2.5 text-sm last:border-b-0">
               <span className="w-36 shrink-0 truncate font-mono text-[13px] font-semibold" title={t.key}>{t.key.split("/").pop()}</span>
+              <span className="w-24 shrink-0 truncate text-xs text-muted-foreground" title={t.repo}>{t.repo}</span>
               <span className="min-w-40 flex-1 truncate" title={t.title}>{t.title}</span>
               <span className="flex flex-wrap gap-x-3 text-xs">{t.prs.map((pr) => <PrCell key={pr.number} pr={pr} />)}</span>
               <PhaseBadge phase={t.phase} />

@@ -48,6 +48,7 @@ describe('coding board page', () => {
     expect(out).toContain('▶ 持锁');
     expect(out).toContain('01:29');
     expect(out).toContain('› ANTELOPE-8387');
+    expect(out).toContain('antelope · real-status 接入 EEBUS');
     expect(out).toContain('feature/ANTELOPE-8387-fields ±18');
     expect(out).toContain('#5559 开着');
     expect(out).toContain('已合并待清理 1：8404');

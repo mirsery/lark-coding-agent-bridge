@@ -137,3 +137,25 @@ it('tells several builds of one worktree apart by process, not by directory', as
     { label: 'am', cmd: 'mvnd -pl am', startedAt: now - 50_000 }, { label: 'api', cmd: 'mvnd -pl api', startedAt: now - 96_000 }, { label: 'ate', state: 'waiting', sameTask: true }]);
   expect(board.tasks[0]!.worktrees[0]!.jobs.map(j => [j.label, j.state])).toEqual([['api', 'running'], ['am', 'running'], ['ate', 'waiting']]);
 });
+
+it('names every repository a Jira key has work in', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'board-root-'));
+  try {
+    const now = new Date(2026, 10, 18, 13, 45).getTime();
+    const read = createCodingBoardReader({
+      roots: ['/w'],
+      listRepos: async () => ['/w/antelope', '/w/alphaq'],
+      readRepo: async path => ({ path, worktrees: [
+        { path: `${path}-ANTELOPE-1`, branch: 'feature/ANTELOPE-1' },
+        ...(path === '/w/alphaq' ? [{ path: '/w/alphaq-ANTELOPE-2', branch: 'feature/ANTELOPE-2' }] : []),
+      ] }),
+      readWorktree: async () => ({ dirty: 1, lastCommitAt: now }),
+      listPrs: async () => [],
+      readJobs: async () => [],
+      readQueue: async () => ({ observedAt: now, state: 'available', entries: [] }),
+    });
+    await read.settle(root, []);
+    const board = await read(root, now, []);
+    expect(Object.fromEntries(board.tasks.map(t => [t.key, t.repo.split(' / ').sort()]))).toEqual({ 'ANTELOPE-1': ['alphaq', 'antelope'], 'ANTELOPE-2': ['alphaq'] });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

@@ -45,6 +45,11 @@ describe('BOARD-06 build machine page', () => {
     expect(html).toContain('◌ 排队第 1 位');
     expect(html).not.toContain('第 ? 位');
   });
+  it('names the project of each task, since one Jira space covers several repositories', () => {
+    const i = info();
+    i.board!.tasks = [{ key: 'ANTELOPE-1', title: '改邮箱', repo: 'alphaq', phase: '等 review', prs: [] }];
+    expect(render(i)).toContain('>alphaq</span>');
+  });
   it('says so when the host has gone quiet and stops vouching for the other machines', () => {
     const html = render(info({}, { hostAt: now / 1000 - 600 }));
     expect(html).toContain('10 分 0 秒没更新');

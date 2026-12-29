@@ -113,7 +113,7 @@ export function renderCodingBoard(s: { now: number; codingBoard?: CodingBoardSna
       const sel = i === cursor;
       const mark = sel ? paint('›', 36) : ' ';
       const right = ago(task.activityAt, now);
-      out.push(`${mark} ${cell(task.key, nameW + 2, sel ? 36 : 37)}  ${paint(PHASE_ICON[task.phase] + ' ', PHASE_COLOR[task.phase])}${cell(task.phase, 9, PHASE_COLOR[task.phase])} ${cell(task.title, Math.max(0, w - nameW - 30 - 10))} ${cell(right, 10, 90)}`);
+      out.push(`${mark} ${cell(task.key, nameW + 2, sel ? 36 : 37)}  ${paint(PHASE_ICON[task.phase] + ' ', PHASE_COLOR[task.phase])}${cell(task.phase, 9, PHASE_COLOR[task.phase])} ${cell(task.jira ? `${task.repo} · ${task.title}` : task.title, Math.max(0, w - nameW - 30 - 10))} ${cell(right, 10, 90)}`);
       task.worktrees.forEach((wt, j) => {
         const branch = `${wt.branch ?? '(detached)'}${wt.dirty ? ` ±${wt.dirty}` : ''}`;
         const jobs = wt.jobs.slice(-3);
