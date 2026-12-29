@@ -178,7 +178,7 @@ export function createCodingBoardReader(opts: CodingBoardReaderOptions = {}) {
     for (const t of registry.filter(t => !t.archived)) for (const w of t.worktrees) forced.set(w, t);
     const titles = new Map(registry.filter(t => !t.archived && t.jira).map(t => [t.jira!, t.title]));
 
-    const groups = new Map<string, { jira?: string; repo: string; worktrees: BoardWorktree[]; title?: string }>();
+    const groups = new Map<string, { jira?: string; worktrees: BoardWorktree[]; title?: string }>();
     let idle = 0;
     for (const info of infos) {
       const repoName = basename(info.path);
@@ -206,7 +206,7 @@ export function createCodingBoardReader(opts: CodingBoardReaderOptions = {}) {
         const jira = forcedTask?.jira ?? jiraKey(branch, basename(wt.path));
         const key = jira ?? (forcedTask ? forcedTask.id : `${repoName}/${basename(wt.path)}`);
         if (jira && hidden.has(jira)) continue;
-        const g = groups.get(key) ?? { ...(jira ? { jira } : {}), repo: repoName, worktrees: [], ...(forcedTask ? { title: forcedTask.title } : {}) };
+        const g = groups.get(key) ?? { ...(jira ? { jira } : {}), worktrees: [], ...(forcedTask ? { title: forcedTask.title } : {}) };
         g.worktrees.push(worktree);
         groups.set(key, g);
       }
@@ -245,7 +245,7 @@ export function createCodingBoardReader(opts: CodingBoardReaderOptions = {}) {
       visible.sort((a, b) => rank(a.phase) - rank(b.phase) || (b.activityAt ?? 0) - (a.activityAt ?? 0));
       const activity = visible.map(w => w.activityAt ?? 0);
       tasks.push({
-        key, ...(g.jira ? { jira: g.jira } : {}), title, repo: g.repo, phase: visible[0]!.phase,
+        key, ...(g.jira ? { jira: g.jira } : {}), title, repo: [...new Set(visible.map(w => w.repo))].join(' / '), phase: visible[0]!.phase,
         ...(Math.max(...activity) > 0 ? { activityAt: Math.max(...activity) } : {}), worktrees: visible,
         ...(ledgerPath ? { ledger: ledgerPath } : {}), ...(ledger.nextStep ? { nextStep: ledger.nextStep } : {}),
       });
