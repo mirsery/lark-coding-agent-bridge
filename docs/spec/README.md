@@ -4,7 +4,7 @@
 
 | 规则 | 行为 | 验证位置 |
 | --- | --- | --- |
-| IM-01 | 同一飞书会话的消息依序处理。当前任务支持追加时，同一发起人或 bot 主人的显式补充进入当前任务。 | [消息流](../../tests/integration/bot/markdown-stream-startup-failure.test.ts) |
+| IM-01 | 同一飞书会话的消息依序处理。当前任务支持追加时，同一发起人或 bot 主人的显式补充进入当前任务。在当前任务所在的群话题里，其他人 @ bot 发的消息也进入当前任务，提示里注明不是发起人、不算授权；没 @ 的不进入（[BDR-0010](../bdr/0010-topic-supplement-anyone.md)）。 | [消息流](../../tests/integration/bot/markdown-stream-startup-failure.test.ts)、[补充规则](../../tests/unit/bot/supplement.test.ts) |
 | IM-02 | 每个 profile 可选择回复方式。普通回复、进度更新和最终结果按该选择发送。卡片更新失败时，回复仍应通过现有补发路径送达。 | [消息流](../../tests/integration/bot/markdown-stream-startup-failure.test.ts)、[飞书回复方式](../../README.zh.md#回复展示与-cot) |
 | IM-03 | 交互回复卡展示运行状态和最终结果。运行中可终止，适用时在最终卡提供代码复制。 | [运行卡测试](../../tests/unit/card/live-card.test.ts) |
 | IM-04 | agent 发飞书消息不因重跑而重复。给定 bridge 启动的 Claude、Codex 或 Antigravity 任务（含沙箱里的访客任务），当它或它跑的脚本用 `lark-cli` 发消息（`im +messages-send` / `+messages-reply`，或 `im messages create` / `reply`）且没带幂等 key 时，则按发送对象、消息类型、内容、身份和 profile 自动补 key，同样的发送在 1 小时内只出一条，重跑时提示已经发过。已带 key 的命令、其他 lark-cli 命令原样转交；输出格式类参数不影响 key；`LARK_CHANNEL_SEND_DEDUP=0` 整体关闭。 | [包装与环境测试](../../tests/unit/agent/lark-cli-shim.test.ts)、[Claude 进程](../../tests/process/claude-adapter.test.ts)、[Codex 进程](../../tests/process/codex-adapter.test.ts)、[沙箱读取](../../tests/unit/policy/owner-guard.test.ts)、[说明](../../README.zh.md#发消息自动去重) |
