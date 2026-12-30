@@ -213,7 +213,16 @@ import { ChatContextCursorStore, fetchChatContext, planChatContext, planTopicLea
 import { lookupMessageThreadId } from './thread-id';
 import { ForcedTopicJoiner, replyTargetOf, type ForcedTopic, type ForcedTopicMember } from './forced-topic';
 import { addDoneReaction, addSupplementReaction, addWorkingReaction, removeReaction } from './reaction';
-import { bypassesMentionGate, maySupplement, quotesRun, SUPPLEMENT_INSTRUCTION, supplementPreview, supplementSignal } from './supplement';
+import {
+  bypassesMentionGate,
+  isRunPrincipal,
+  maySupplement,
+  OTHERS_SUPPLEMENT_INSTRUCTION,
+  quotesRun,
+  SUPPLEMENT_INSTRUCTION,
+  supplementPreview,
+  supplementSignal,
+} from './supplement';
 import { mediaPlaceholders } from './media-placeholders';
 import { applyRecall, parseRecallEvent, RECALL_EVENT, RecalledMessages, settleEarlyRecalls } from './recall';
 import { detectLocale } from '../card/locale';
@@ -1846,8 +1855,9 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
  * Fold a follow-up into the run already going on this scope instead of
  * queueing it as a new question — only on an explicit signal (quote-reply to
  * the run, a 补充 / 追加 / + prefix, or posting in the run's own topic) and
- * only from the run's initiator or the owner. Everything else, including a run that can no longer take input,
- * keeps the queue-for-next-run behavior.
+ * only from the run's initiator or the owner, or from anyone who @s the bot in
+ * the run's own topic. Everything else, including a run that can no longer
+ * take input, keeps the queue-for-next-run behavior.
  */
 async function tryInjectSupplement(deps: {
   channel: LarkChannel;
@@ -1868,7 +1878,8 @@ async function tryInjectSupplement(deps: {
   const inTopic = mode === 'topic' && Boolean(msg.threadId);
   const signal = supplementSignal(msg.content, quoted, target, inTopic);
   if (!signal) return false;
-  if (!maySupplement(target, msg.senderId, isCreator(controls, msg.senderId))) {
+  const isOwner = isCreator(controls, msg.senderId);
+  if (!maySupplement(target, msg.senderId, isOwner, inTopic && msg.mentionedBot)) {
     log.info('supplement', 'skip-not-initiator', { scope, sender: msg.senderId.slice(-6) });
     return false;
   }
@@ -1885,7 +1896,9 @@ async function tryInjectSupplement(deps: {
     quote ? [quote] : [],
     undefined,
     channel.botIdentity,
-    [SUPPLEMENT_INSTRUCTION],
+    isRunPrincipal(target, msg.senderId, isOwner)
+      ? [SUPPLEMENT_INSTRUCTION]
+      : [SUPPLEMENT_INSTRUCTION, OTHERS_SUPPLEMENT_INSTRUCTION],
     undefined,
     isOwnerBatch(controls, [msg], (m) => senderTypeOf(m) === 'bot'),
     senderTypeOf(msg) !== 'bot' && canRunAdminCommand(controls.profileConfig, controls, msg.senderId).ok,

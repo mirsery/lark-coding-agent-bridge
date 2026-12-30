@@ -559,7 +559,44 @@ describe('markdown stream startup failures', () => {
       const run = h.agent.runs[0]!;
       await waitFor(() => run.injected.length === 1);
       expect(run.injected[0]).toContain('只看最近一小时');
+      expect(run.injected[0]).not.toContain('不是当前任务的发起人');
       await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(h.agent.runs).toHaveLength(1);
+    });
+
+    it('folds in anyone who @s the bot in the topic, marked as not the initiator', async () => {
+      const h = await createHarness({ ...paused(), chatMode: 'topic' });
+      h.profileConfig.access.allowedChats.push('oc_topic');
+      await startTestBridge(h);
+      await h.channel.handlers.message?.(topicMessage('om_task', '查一下 EUR 的日志'));
+      await waitFor(() => h.agent.runs.length === 1);
+      const run = h.agent.runs[0]!;
+
+      await h.channel.handlers.message?.({ ...topicMessage('om_other', '固件从这个接口下载'), senderId: 'ou_other' });
+      await waitFor(() => run.injected.length === 1);
+      expect(run.injected[0]).toContain('固件从这个接口下载');
+      expect(run.injected[0]).toContain('ou_other');
+      expect(run.injected[0]).toContain('不是当前任务的发起人');
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(h.agent.runs).toHaveLength(1);
+    });
+
+    it('does not fold in someone else\'s topic message without an @, file or not', async () => {
+      const h = await createHarness({ ...paused(), chatMode: 'topic' });
+      h.profileConfig.access.allowedChats.push('oc_topic');
+      await startTestBridge(h);
+      await h.channel.handlers.message?.(topicMessage('om_task', '查一下 EUR 的日志'));
+      await waitFor(() => h.agent.runs.length === 1);
+
+      const other = { senderId: 'ou_other', mentionedBot: false };
+      await h.channel.handlers.message?.({ ...topicMessage('om_chat', '我们先聊聊'), ...other });
+      await h.channel.handlers.message?.({
+        ...topicMessage('om_file', ''),
+        ...other,
+        resources: [{ type: 'file', fileKey: 'file_1', fileName: 'a.xlsx' }],
+      } as NormalizedMessage);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(h.agent.runs[0]!.injected).toHaveLength(0);
       expect(h.agent.runs).toHaveLength(1);
     });
 

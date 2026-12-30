@@ -13,3 +13,4 @@
 | [0007](0007-brain-autosync.md) | 终端机器可以按机器开启记忆自动同步 | 已采用 |
 | [0008](0008-worker-cluster-page.md) | 编译机的集群页由主机推送，编译机不连主机 | 已采用 |
 | [0009](0009-manage-build-machines.md) | 编译机的增删改由 build-queue 改文件，网页不开放能执行命令的字段 | 已采用 |
+| [0010](0010-topic-supplement-anyone.md) | 群话题里 @ bot 就能补进当前任务，不看发起人身份 | 已采用 |

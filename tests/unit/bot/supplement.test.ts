@@ -55,10 +55,14 @@ describe('supplementSignal', () => {
 });
 
 describe('maySupplement', () => {
-  it('allows the run initiator and the owner only', () => {
+  it('allows only the run initiator and the owner outside that', () => {
     expect(maySupplement(target(), 'ou_starter', false)).toBe(true);
     expect(maySupplement(target(), 'ou_owner', true)).toBe(true);
     expect(maySupplement(target(), 'ou_someone_else', false)).toBe(false);
+  });
+
+  it('allows anyone who @s the bot in the run\'s own topic', () => {
+    expect(maySupplement(target(), 'ou_someone_else', false, true)).toBe(true);
   });
 });
 
